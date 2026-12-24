@@ -891,7 +891,7 @@ fn verify_artifact(public_key: &[u8], path: &Path) -> Result<String, String> {
 mod job;
 mod live;
 use job::CANCELLED;
-pub use job::{configure, is_checking, shutdown};
+pub use job::{configure, is_checking, offer, shutdown};
 pub use live::{check_for_update, poll, run_manual_update_check, run_startup_work};
 
 fn hex(bytes: &[u8]) -> String {

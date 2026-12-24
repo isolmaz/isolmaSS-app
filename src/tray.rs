@@ -1,16 +1,23 @@
 use crate::settings::Settings;
-use std::path::PathBuf;
+use crate::updater::UpdateInfo;
+use rules::{NoticeAction, Refusal};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    BOOL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{_LI_METRIC, LIM_LARGE, LIM_SMALL, LoadIconMetric};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::{
+    _LI_METRIC, LIM_LARGE, LIM_SMALL, LoadIconMetric, LoadIconWithScaleDown,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
@@ -20,6 +27,8 @@ pub const WM_SHOW_EXISTING: u32 = WM_APP + 102;
 const TRAY_CLASS_NAME: PCWSTR = w!("isolmaSS_TrayClass");
 const TRAY_ICON_ID: u32 = 1001;
 const RESOURCE_ICON_ID: usize = 101;
+/// Timer of the tray window that tries again to show a missing icon.
+const ICON_TIMER: usize = 43;
 // The windows crate does not expose the SDK's `NIN_KEYSELECT` macro.
 const NIN_KEYSELECT_EVENT: u32 = NIN_SELECT + 1;
 
@@ -32,6 +41,8 @@ pub enum TrayCommand {
     Settings,
     CheckUpdates,
     OpenRecent(PathBuf),
+    /// Opens the folder of this file with the file selected.
+    ShowInFolder(PathBuf),
     OpenFolder,
     Exit,
 }
@@ -73,16 +84,12 @@ fn current_tooltip() -> String {
 
 /// Pushes the current tooltip text to the shell icon, if the icon exists.
 pub fn apply_tooltip() {
-    let raw = TRAY_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
+    if !icon_shown() {
         return;
     }
     let mut data = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: HWND(raw as *mut _),
-        uID: TRAY_ICON_ID,
         uFlags: NIF_TIP | NIF_SHOWTIP,
-        ..Default::default()
+        ..icon_identity(window_handle())
     };
     copy_wide(&mut data.szTip, &current_tooltip());
     if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
@@ -101,6 +108,7 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_FINISHED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 static CAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
 pub const WM_CANCEL_CAPTURE: u32 = WM_APP + 103;
+pub const WM_CAPTURE_REFUSED: u32 = WM_APP + 104;
 pub fn capture_finished() {
     *LAST_FINISHED
         .lock()
@@ -112,6 +120,14 @@ pub fn capture_pending() -> bool {
 }
 pub fn window_handle() -> HWND {
     HWND(TRAY_HWND.load(Ordering::Acquire) as *mut _)
+}
+
+/// Tells the user, from any thread, that a capture did not start because another window of the
+/// app is open.
+pub fn capture_refused() {
+    unsafe {
+        let _ = PostMessageW(window_handle(), WM_CAPTURE_REFUSED, WPARAM(0), LPARAM(0));
+    }
 }
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -196,12 +212,7 @@ fn cached_icon(slot: &AtomicIsize, metric: _LI_METRIC) -> HICON {
     if cached != 0 {
         return HICON(cached as *mut _);
     }
-    let instance = unsafe {
-        GetModuleHandleW(None)
-            .ok()
-            .map(|module| HINSTANCE(module.0))
-            .unwrap_or_default()
-    };
+    let instance = module_instance();
     let resource = PCWSTR(RESOURCE_ICON_ID as *const u16);
     let icon = unsafe {
         LoadIconMetric(instance, resource, metric)
@@ -214,31 +225,100 @@ fn cached_icon(slot: &AtomicIsize, metric: _LI_METRIC) -> HICON {
     icon
 }
 
-fn base_notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut data = NOTIFYICONDATAW {
+fn module_instance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None) }
+        .map(|module| HINSTANCE(module.0))
+        .unwrap_or_default()
+}
+
+/// The tray's own copy of the icon, 0 until one is loaded.
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+static ICON_SHOWN: AtomicBool = AtomicBool::new(false);
+static ICON_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the shell accepted the tray icon.
+pub fn icon_shown() -> bool {
+    ICON_SHOWN.load(Ordering::Acquire)
+}
+
+/// The icon at the size the taskbar draws now. The metrics behind [`app_icon_small`] keep the
+/// display scale of the sign-in, and window classes hold on to that icon, so it is not replaced.
+fn load_tray_icon() -> Option<HICON> {
+    unsafe {
+        let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let dpi = GetDpiForWindow(taskbar);
+        LoadIconWithScaleDown(
+            module_instance(),
+            PCWSTR(RESOURCE_ICON_ID as *const u16),
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+        )
+        .ok()
+    }
+}
+
+/// The fields that name the tray icon to the shell.
+fn icon_identity(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
-        uCallbackMessage: WM_TRAYICON,
-        hIcon: app_icon_small(),
         ..Default::default()
-    };
-    copy_wide(&mut data.szTip, &current_tooltip());
-    data
+    }
 }
 
-fn add_tray_icon(hwnd: HWND) -> Result<NOTIFYICONDATAW> {
-    let mut data = base_notify_data(hwnd);
-    if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
-        return Err(windows::core::Error::from_win32());
-    }
+/// Hands the icon to the shell; false when the shell does not take it.
+fn place_tray_icon(hwnd: HWND) -> bool {
+    let icon = load_tray_icon();
+    let mut data = NOTIFYICONDATAW {
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+        uCallbackMessage: WM_TRAYICON,
+        hIcon: icon.unwrap_or_else(app_icon_small),
+        ..icon_identity(hwnd)
+    };
+    copy_wide(&mut data.szTip, &current_tooltip());
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) }.as_bool() {
-        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-        return Err(windows::core::Error::from_win32());
+    // Windows also announces a new taskbar when the display scale changes. The icon is still
+    // there then and only takes the new size; adding it a second time would fail.
+    let placed = unsafe {
+        let shown = Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+            || Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        let current = shown && Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool();
+        if shown && !current {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+        current
+    };
+    if let Some(icon) = icon {
+        let previous = TRAY_ICON.swap(icon.0 as isize, Ordering::AcqRel);
+        if previous != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(previous as *mut _));
+            }
+        }
     }
-    Ok(data)
+    placed
+}
+
+/// Shows the tray icon, or tries again later: Explorer can still be starting after sign-in or
+/// after a restart. The app works without the icon meanwhile.
+fn ensure_tray_icon(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(hwnd, ICON_TIMER);
+    }
+    let placed = place_tray_icon(hwnd);
+    ICON_SHOWN.store(placed, Ordering::Release);
+    if placed {
+        ICON_FAILURES.store(0, Ordering::Release);
+        return;
+    }
+    let failures = ICON_FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
+    if failures == 1 {
+        crate::diagnostics::record("tray icon", "Windows did not take the icon; trying again.");
+    }
+    if unsafe { SetTimer(hwnd, ICON_TIMER, rules::icon_retry_delay(failures), None) } == 0 {
+        crate::diagnostics::record("tray icon", "Could not start the retry timer.");
+    }
 }
 
 pub fn capture_is_stale(triggered: Instant) -> bool {
@@ -261,10 +341,11 @@ fn queue_capture_command(triggered: Instant, command: TrayCommand) {
     if capture_is_stale(triggered) {
         return;
     }
-    if crate::hotkey::is_overlay_active()
-        || crate::hotkey::overlay_input_suspended()
-        || CAPTURE_PENDING.swap(true, Ordering::AcqRel)
-    {
+    if crate::hotkey::overlay_input_suspended() {
+        capture_refused();
+        return;
+    }
+    if crate::hotkey::is_overlay_active() || CAPTURE_PENDING.swap(true, Ordering::AcqRel) {
         return;
     }
     if !push_pending(command) {
@@ -277,6 +358,7 @@ fn queue_capture_command(triggered: Instant, command: TrayCommand) {
 enum TrayEventAction {
     Capture,
     ContextMenu,
+    NotificationClick,
 }
 
 fn decode_tray_event(wparam: usize, lparam: isize) -> (u32, u32, bool) {
@@ -298,6 +380,7 @@ fn tray_event_action(event: u32, icon_id: u32) -> Option<TrayEventAction> {
             Some(TrayEventAction::Capture)
         }
         WM_RBUTTONUP | WM_CONTEXTMENU => Some(TrayEventAction::ContextMenu),
+        NIN_BALLOONUSERCLICK => Some(TrayEventAction::NotificationClick),
         _ => None,
     }
 }
@@ -316,15 +399,8 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == TASKBAR_CREATED.load(Ordering::SeqCst) && msg != 0 {
-        if add_tray_icon(hwnd).is_err() {
-            crate::ui::error(
-                hwnd,
-                crate::i18n::t("Tray icon"),
-                crate::i18n::t(
-                    "The isolmaSS tray icon could not be restored after Explorer restarted.",
-                ),
-            );
-        }
+        ICON_FAILURES.store(0, Ordering::Release);
+        ensure_tray_icon(hwnd);
         return LRESULT(0);
     }
 
@@ -343,12 +419,21 @@ unsafe extern "system" fn tray_wnd_proc(
                         .flatten();
                     show_context_menu(hwnd, anchor);
                 }
+                Some(TrayEventAction::NotificationClick) => follow_notification(),
                 None => {}
             }
             LRESULT(0)
         }
         WM_CANCEL_CAPTURE => {
             queue_command(TrayCommand::CancelCapture);
+            LRESULT(0)
+        }
+        WM_CAPTURE_REFUSED => {
+            explain_refused_capture();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == ICON_TIMER => {
+            ensure_tray_icon(hwnd);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -387,6 +472,58 @@ unsafe extern "system" fn tray_wnd_proc(
 }
 
 pub(crate) mod menu;
+mod rules;
+
+/// Carries out what the clicked notification stands for.
+fn follow_notification() {
+    match rules::notice_clicked() {
+        Some(NoticeAction::ShowFile(path)) => queue_command(TrayCommand::ShowInFolder(path)),
+        Some(NoticeAction::OfferUpdate(update)) => crate::updater::offer(update),
+        None => {}
+    }
+}
+
+/// The dialog or window of the app that waits for the user.
+fn waiting_window() -> Option<HWND> {
+    unsafe extern "system" fn visit(window: HWND, found: LPARAM) -> BOOL {
+        let waits = unsafe {
+            rules::waits_for_user(
+                IsWindowVisible(window).as_bool(),
+                IsWindowEnabled(window).as_bool(),
+                WINDOW_EX_STYLE(GetWindowLongW(window, GWL_EXSTYLE) as u32),
+            )
+        };
+        if waits {
+            unsafe { *(found.0 as *mut HWND) = window };
+        }
+        // Stop at the first one.
+        BOOL::from(!waits)
+    }
+    let mut found = HWND::default();
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(visit),
+            LPARAM(std::ptr::from_mut(&mut found) as isize),
+        );
+    }
+    (!found.is_invalid()).then_some(found)
+}
+
+/// Shows why a capture did not start: the shortcut is taken from every other program, so
+/// silence would look like a broken app.
+fn explain_refused_capture() {
+    let suspended = crate::hotkey::overlay_input_suspended();
+    let menu_open = MENU_OPEN.load(Ordering::Acquire);
+    match rules::refusal(suspended, menu_open, waiting_window()) {
+        Refusal::Silent => {}
+        Refusal::Raise(window) => crate::ui::bring_to_front(window),
+        Refusal::Notify => show_notification(
+            crate::i18n::t("Capture not started"),
+            crate::i18n::t("Close the open isolmaSS window first, then capture again."),
+        ),
+    }
+}
 
 /// Opens Settings, or raises it when it is already open. The daemon loop is
 /// blocked inside the open window, so a queued command would only fire after
@@ -473,7 +610,6 @@ fn register_tray_class() -> Result<()> {
 
 pub struct TrayManager {
     hwnd: HWND,
-    nid: NOTIFYICONDATAW,
 }
 
 impl TrayManager {
@@ -500,24 +636,19 @@ impl TrayManager {
             )?
         };
         TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-        let nid = match add_tray_icon(hwnd) {
-            Ok(data) => data,
-            Err(error) => {
-                TRAY_HWND.store(0, Ordering::SeqCst);
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return Err(error);
-            }
-        };
-        Ok(Self { hwnd, nid })
+        ICON_FAILURES.store(0, Ordering::Release);
+        ensure_tray_icon(hwnd);
+        Ok(Self { hwnd })
     }
 }
 
 impl Drop for TrayManager {
     fn drop(&mut self) {
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &icon_identity(self.hwnd));
             let _ = DestroyWindow(self.hwnd);
         }
+        ICON_SHOWN.store(false, Ordering::Release);
         TRAY_HWND.store(0, Ordering::SeqCst);
     }
 }
@@ -530,44 +661,53 @@ pub fn set_update_activity(message: Option<&'static str>) {
 }
 
 pub fn show_notification(title: &str, message: &str) {
-    show_notification_with_mode(title, message, false);
+    notify(title, message, false, None);
 }
 
 pub fn show_update_notification(title: &str, message: &str) {
-    show_notification_with_mode(title, message, true);
+    notify(title, message, true, None);
 }
 
-fn show_notification_with_mode(title: &str, message: &str, user_requested: bool) {
-    let raw = TRAY_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return;
+/// Reports a saved screenshot; a click shows the file in its folder.
+pub fn show_saved_notification(path: &Path) {
+    notify(
+        crate::i18n::t("Screenshot saved"),
+        &path.display().to_string(),
+        false,
+        Some(NoticeAction::ShowFile(path.to_owned())),
+    );
+}
+
+/// Announces the `update` an automatic check found; a click opens the prompt. False when there
+/// is no tray icon to announce it.
+pub fn show_update_offer(update: UpdateInfo) -> bool {
+    notify(
+        &crate::i18n::tf("isolmaSS {} is available", &[&update.version]),
+        crate::i18n::t(
+            "Click here for your options, or choose Check for updates in the tray menu later.",
+        ),
+        false,
+        Some(NoticeAction::OfferUpdate(update)),
+    )
+}
+
+fn notify(title: &str, message: &str, user_requested: bool, action: Option<NoticeAction>) -> bool {
+    if !icon_shown() {
+        return false;
     }
+    rules::notice_shown(action);
     let mut data = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: HWND(raw as *mut _),
-        uID: TRAY_ICON_ID,
         uFlags: NIF_INFO,
         dwInfoFlags: if user_requested {
             NIIF_INFO
         } else {
             NIIF_INFO | NIIF_RESPECT_QUIET_TIME
         },
-        ..Default::default()
+        ..icon_identity(window_handle())
     };
     copy_wide(&mut data.szInfoTitle, title);
     copy_wide(&mut data.szInfo, message);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
-}
-
-pub fn request_exit() {
-    let raw = TRAY_HWND.load(Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
 }
 
 pub fn notify_tray_wakeup() {
@@ -579,9 +719,14 @@ pub fn notify_tray_wakeup() {
     }
 }
 
+/// Held by tests that use the tray's or the keyboard hook's process-wide state.
+#[cfg(test)]
+pub static TEST_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::test_env::lock;
 
     #[test]
     fn version_four_and_legacy_events_dispatch_for_our_icon() {
@@ -611,12 +756,64 @@ mod tests {
                 Some(TrayEventAction::ContextMenu)
             );
         }
+        assert_eq!(
+            decode_tray_event(0, (TRAY_ICON_ID << 16 | NIN_BALLOONUSERCLICK) as isize),
+            (NIN_BALLOONUSERCLICK, TRAY_ICON_ID, true)
+        );
+        assert_eq!(
+            tray_event_action(NIN_BALLOONUSERCLICK, TRAY_ICON_ID),
+            Some(TrayEventAction::NotificationClick)
+        );
         assert_eq!(tray_event_action(NIN_SELECT, TRAY_ICON_ID + 1), None);
         assert_eq!(tray_event_action(WM_CLOSE, TRAY_ICON_ID), None);
     }
 
     #[test]
+    fn a_click_on_a_saved_notification_shows_the_file_in_its_folder() {
+        let _serial = lock(&TEST_STATE);
+        take_commands();
+        let path = PathBuf::from(r"C:\Shots\one.png");
+        rules::notice_shown(Some(NoticeAction::ShowFile(path.clone())));
+        follow_notification();
+        follow_notification();
+        assert_eq!(take_commands(), [TrayCommand::ShowInFolder(path)]);
+    }
+
+    #[test]
+    fn a_capture_refused_by_an_open_dialog_is_reported() {
+        let _serial = lock(&TEST_STATE);
+        take_commands();
+        capture_finished();
+        let refused = || {
+            let mut msg = MSG::default();
+            unsafe {
+                PeekMessageW(
+                    &mut msg,
+                    None,
+                    WM_CAPTURE_REFUSED,
+                    WM_CAPTURE_REFUSED,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+        };
+        let dialog = crate::hotkey::OverlayInputSuspension::new();
+        queue_capture(Instant::now());
+        assert!(!has_commands());
+        assert!(refused(), "the tray window hears about it");
+        drop(dialog);
+        assert!(!capture_pending(), "the next capture is not blocked");
+
+        queue_capture(Instant::now());
+        assert!(capture_pending());
+        assert!(!refused());
+        take_commands();
+        capture_finished();
+    }
+
+    #[test]
     fn last_region_captures_queue_their_own_command() {
+        let _serial = lock(&TEST_STATE);
         take_commands();
         capture_finished();
         let triggered = Instant::now();
@@ -630,6 +827,7 @@ mod tests {
 
     #[test]
     fn queued_commands_are_reported_until_taken() {
+        let _serial = lock(&TEST_STATE);
         take_commands();
         assert!(!has_commands());
         assert!(push_pending(TrayCommand::Exit));
@@ -641,7 +839,6 @@ mod tests {
     #[test]
     fn the_tooltip_is_one_text_in_the_current_language() {
         use crate::i18n::{LanguagePreference, set_preference};
-        use crate::settings::test_env::lock;
         let _lock = lock(&crate::i18n::TEST_LANGUAGE_LOCK);
         let hotkey = |description: Option<&str>| {
             *lock(&ACTIVE_HOTKEY) = description.map(str::to_owned);
@@ -675,10 +872,13 @@ mod tests {
 
     #[test]
     fn test_tray_manager_lifecycle() {
+        let _serial = lock(&TEST_STATE);
         let manager = TrayManager::create();
         assert!(manager.is_ok(), "TrayManager::create should succeed");
+        assert!(icon_shown());
         notify_tray_wakeup();
         drop(manager);
         assert_eq!(TRAY_HWND.load(Ordering::SeqCst), 0);
+        assert!(!icon_shown());
     }
 }

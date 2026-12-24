@@ -17,12 +17,15 @@ pub(in crate::updater) fn exclusive() -> MutexGuard<'static, ()> {
         &AUTOMATIC,
         &CHECKING,
         &MANUAL_REQUESTED,
+        &PROMPT_OPEN,
     ] {
         flag.store(false, Ordering::Release);
     }
     *lock(&EVENT) = None;
     *lock(&READY) = None;
-    *lock(&RECHECK) = None;
+    *lock(&NEXT_CHECK) = None;
+    *lock(&OFFER) = None;
+    *lock(&REQUESTED) = None;
     guard
 }
 
@@ -49,7 +52,7 @@ fn pending() -> Option<Event> {
     lock(&EVENT).take()
 }
 
-fn ready() -> Option<(PathBuf, bool)> {
+fn ready() -> Option<PathBuf> {
     lock(&READY).clone()
 }
 
@@ -57,8 +60,22 @@ fn set_pending(event: Event) {
     *lock(&EVENT) = Some(event);
 }
 
-fn set_ready(path: &Path, automatic: bool) {
-    *lock(&READY) = Some((path.to_path_buf(), automatic));
+fn set_ready(path: &Path) {
+    *lock(&READY) = Some(path.to_path_buf());
+}
+
+fn next_check() -> Option<u64> {
+    *lock(&NEXT_CHECK)
+}
+
+fn update(version: &str) -> UpdateInfo {
+    UpdateInfo {
+        version: version.to_string(),
+        download_url: String::new(),
+        sha256: String::new(),
+        signature_url: String::new(),
+        release_url: String::new(),
+    }
 }
 
 /// A staged installer and its signature in `scratch`.
@@ -204,7 +221,7 @@ fn cancelled_work_is_discarded_together_with_its_staged_files() {
     let scratch = Scratch::new("job-cancelled");
     let installer = stage(&scratch, "9.9.9");
     let path = installer.clone();
-    let (release, work) = gated(move || Event::Downloaded(Ok(path), true));
+    let (release, work) = gated(move || Event::Downloaded(Ok(path)));
     assert!(start(true, false, work));
     CANCELLED.store(true, Ordering::Release);
     release.send(()).expect("release the worker");
@@ -218,19 +235,18 @@ fn discarding_a_downloaded_installer_spares_the_one_ready_to_install() {
     let _state = exclusive();
     let scratch = Scratch::new("job-discard");
     let (kept, dropped) = (stage(&scratch, "1.0.0"), stage(&scratch, "2.0.0"));
-    set_ready(&kept, true);
-    discard_event(Event::Downloaded(Ok(kept.clone()), true));
+    set_ready(&kept);
+    discard_event(Event::Downloaded(Ok(kept.clone())));
     assert!(staged(&kept));
-    discard_event(Event::Downloaded(Ok(dropped.clone()), false));
+    discard_event(Event::Downloaded(Ok(dropped.clone())));
     assert!(!staged(&dropped));
     // Events without a staged file leave everything alone.
-    discard_event(Event::Downloaded(
-        Err(DownloadError::network("offline".to_string())),
-        true,
-    ));
+    discard_event(Event::Downloaded(Err(DownloadError::network(
+        "offline".to_string(),
+    ))));
     discard_event(nothing());
     assert!(staged(&kept));
-    assert_eq!(ready(), Some((kept, true)));
+    assert_eq!(ready(), Some(kept));
 }
 
 #[test]
@@ -283,17 +299,14 @@ fn startup_sweeps_leftovers_before_checking_and_only_checks_when_enabled() {
 #[test]
 fn disabling_automatic_checks_cancels_and_clears_everything_automatic() {
     let _state = exclusive();
-    let scratch = Scratch::new("job-configure-off");
-    let (ready_path, event_path) = (stage(&scratch, "1.0.0"), stage(&scratch, "2.0.0"));
+    schedule_checks(true);
     AUTOMATIC.store(true, Ordering::Release);
-    set_ready(&ready_path, true);
-    set_pending(Event::Downloaded(Ok(event_path.clone()), true));
+    set_pending(nothing());
     configure(&settings(true), &settings(false));
     assert!(CANCELLED.load(Ordering::Acquire));
     assert!(pending().is_none());
-    assert!(ready().is_none());
-    assert!(!staged(&ready_path) && !staged(&event_path));
-    assert!(lock(&RECHECK).is_none());
+    assert_eq!(next_check(), None);
+    assert!(matches!(next_step(u64::MAX), Step::Idle), "never due again");
 }
 
 #[test]
@@ -302,12 +315,12 @@ fn disabling_automatic_checks_keeps_what_the_user_asked_for() {
     let scratch = Scratch::new("job-configure-manual");
     let ready_path = stage(&scratch, "1.0.0");
     AUTOMATIC.store(true, Ordering::Release);
-    set_ready(&ready_path, false);
+    set_ready(&ready_path);
     set_pending(Event::Checked(Ok(None), true));
     configure(&settings(true), &settings(false));
     assert!(!CANCELLED.load(Ordering::Acquire));
     assert!(matches!(pending(), Some(Event::Checked(Ok(None), true))));
-    assert_eq!(ready(), Some((ready_path.clone(), false)));
+    assert_eq!(ready(), Some(ready_path.clone()));
     assert!(staged(&ready_path));
 
     // A manual request recorded for the running check protects it as well.
@@ -326,9 +339,113 @@ fn an_unchanged_setting_leaves_the_updater_alone_and_enabling_schedules_a_check(
     configure(&settings(true), &settings(true));
     assert!(!CANCELLED.load(Ordering::Acquire));
     assert!(matches!(pending(), Some(Event::Checked(Ok(None), false))));
-    assert!(lock(&RECHECK).is_none());
+    assert_eq!(next_check(), None);
     configure(&settings(false), &settings(true));
-    assert_eq!(*lock(&RECHECK), Some(true));
+    assert!(matches!(next_step(uptime()), Step::Check), "due at once");
+}
+
+#[test]
+fn a_failed_check_is_retried_soon_and_a_successful_one_repeated_daily() {
+    let _state = exclusive();
+    let check = |result: Result<Option<UpdateInfo>, String>, manual: bool| {
+        let started = uptime();
+        assert!(start(
+            !manual,
+            true,
+            Box::new(move || Event::Checked(result, manual))
+        ));
+        wait_until_idle();
+        assert!(matches!(next_step(started), Step::Event(_)));
+        started
+    };
+
+    schedule_checks(true);
+    let started = check(Err("no network yet".to_string()), false);
+    let retry = next_check().expect("scheduled");
+    assert!(retry >= started + RETRY_AFTER);
+    assert!(matches!(next_step(retry - 1), Step::Idle));
+    assert!(matches!(next_step(retry), Step::Check));
+    // Sleep only moves the clock on: a check that fell due meanwhile runs after waking up.
+    assert!(matches!(next_step(retry + 10 * REPEAT_AFTER), Step::Check));
+
+    // A check the user asked for counts as well.
+    for manual in [false, true] {
+        let started = check(Ok(None), manual);
+        let repeat = next_check().expect("scheduled");
+        assert!(repeat >= started + REPEAT_AFTER);
+        assert!(matches!(next_step(repeat - 1), Step::Idle));
+        assert!(matches!(next_step(repeat), Step::Check));
+    }
+
+    // With the setting off, a check on request does not bring the schedule back.
+    schedule_checks(false);
+    check(Err("no network".to_string()), true);
+    assert_eq!(next_check(), None);
+}
+
+#[test]
+fn a_cancelled_check_does_not_postpone_the_one_that_replaces_it() {
+    let _state = exclusive();
+    schedule_checks(true);
+    let (release, work) = gated(|| Event::Checked(Err("cancelled".to_string()), false));
+    assert!(start(true, true, work));
+    configure(&settings(true), &settings(false));
+    configure(&settings(false), &settings(true));
+    assert!(
+        matches!(next_step(uptime()), Step::Busy),
+        "one check at a time"
+    );
+    release.send(()).expect("release the worker");
+    wait_until_idle();
+    assert!(matches!(next_step(uptime()), Step::Check));
+}
+
+#[test]
+fn a_clicked_offer_and_the_chosen_download_wait_for_their_turn() {
+    let _state = exclusive();
+    let (release, work) = gated(nothing);
+    assert!(start(true, true, work));
+    // The prompt does not need the worker, the download does.
+    offer(update("9.9.9"));
+    assert!(matches!(
+        next_step(0),
+        Step::Offer(update) if update.version == "9.9.9"
+    ));
+    request_download(update("9.9.9"));
+    assert!(matches!(next_step(0), Step::Busy));
+    release.send(()).expect("release the worker");
+    wait_until_idle();
+    assert!(matches!(
+        next_step(0),
+        Step::Download(update) if update.version == "9.9.9"
+    ));
+    assert!(matches!(next_step(0), Step::Event(_)));
+    assert!(matches!(next_step(0), Step::Idle));
+}
+
+#[test]
+fn nothing_else_happens_while_the_prompt_is_open() {
+    let _state = exclusive();
+    schedule_checks(true);
+    set_pending(Event::Checked(Ok(None), true));
+    let prompt = PromptOpen::new();
+    offer(update("9.9.9"));
+    assert!(matches!(next_step(u64::MAX), Step::Busy));
+    drop(prompt);
+    assert!(matches!(next_step(u64::MAX), Step::Offer(_)));
+    assert!(matches!(next_step(u64::MAX), Step::Event(_)));
+    assert!(matches!(next_step(u64::MAX), Step::Check));
+}
+
+#[test]
+fn no_check_is_due_while_a_verified_installer_waits() {
+    let _state = exclusive();
+    let scratch = Scratch::new("job-ready-waits");
+    schedule_checks(true);
+    set_ready(&stage(&scratch, "1.0.0"));
+    assert!(matches!(next_step(u64::MAX), Step::Idle));
+    take_ready(true);
+    assert!(matches!(next_step(u64::MAX), Step::Check));
 }
 
 #[test]
@@ -350,21 +467,17 @@ fn failures_are_worded_by_what_went_wrong() {
 }
 
 #[test]
-fn a_tick_waits_for_a_running_worker_then_rechecks_then_takes_the_result() {
+fn a_tick_waits_for_a_running_worker_then_takes_the_result() {
     let _state = exclusive();
     RUNNING.store(true, Ordering::Release);
-    *lock(&RECHECK) = Some(true);
     set_pending(nothing());
-    assert!(matches!(next_step(), Step::Busy));
-    assert!(lock(&RECHECK).is_some());
+    assert!(matches!(next_step(0), Step::Busy));
     RUNNING.store(false, Ordering::Release);
-    assert!(matches!(next_step(), Step::Recheck));
-    assert!(lock(&RECHECK).is_none());
     assert!(matches!(
-        next_step(),
-        Step::Event(Some(Event::Checked(Ok(None), false)))
+        next_step(0),
+        Step::Event(Event::Checked(Ok(None), false))
     ));
-    assert!(matches!(next_step(), Step::Event(None)));
+    assert!(matches!(next_step(0), Step::Idle));
 }
 
 #[test]
@@ -372,31 +485,40 @@ fn a_verified_installer_replaces_the_previous_one_and_waits_for_permission() {
     let _state = exclusive();
     let scratch = Scratch::new("job-ready");
     let (first, second) = (stage(&scratch, "1.0.0"), stage(&scratch, "2.0.0"));
-    stage_ready(first.clone(), true);
-    assert_eq!(ready(), Some((first.clone(), true)));
-    stage_ready(second.clone(), false);
-    assert_eq!(ready(), Some((second.clone(), false)));
+    stage_ready(first.clone());
+    assert_eq!(ready(), Some(first.clone()));
+    stage_ready(second.clone());
+    assert_eq!(ready(), Some(second.clone()));
     assert!(!staged(&first), "the replaced installer is deleted");
-    // The same installer again keeps its files and takes the new flag.
-    stage_ready(second.clone(), true);
-    assert_eq!(ready(), Some((second.clone(), true)));
+    // The same installer again keeps its files.
+    stage_ready(second.clone());
+    assert_eq!(ready(), Some(second.clone()));
     assert!(staged(&second));
 
     assert_eq!(take_ready(false), None);
-    assert_eq!(ready(), Some((second.clone(), true)));
-    assert_eq!(take_ready(true), Some((second, true)));
+    assert_eq!(ready(), Some(second.clone()));
+    assert_eq!(take_ready(true), Some(second));
     assert_eq!(take_ready(true), None);
 }
 
 #[test]
-fn only_the_skipped_version_is_skipped() {
+fn skipped_versions_stay_quiet_and_portable_copies_announce_each_version_once() {
     let skipping = Settings {
         skipped_update_version: Some("1.2.3".to_string()),
         ..Settings::default()
     };
-    assert!(is_skipped(&skipping, "1.2.3"));
-    assert!(!is_skipped(&skipping, "1.2.4"));
-    assert!(!is_skipped(&Settings::default(), "1.2.3"));
+    let announced = Settings {
+        announced_update_version: Some("1.2.3".to_string()),
+        ..Settings::default()
+    };
+    for installed in [true, false] {
+        assert!(should_announce(&Settings::default(), "1.2.3", installed));
+        assert!(!should_announce(&skipping, "1.2.3", installed));
+        assert!(should_announce(&skipping, "1.2.4", installed));
+        assert!(should_announce(&announced, "1.2.4", installed));
+    }
+    assert!(should_announce(&announced, "1.2.3", true));
+    assert!(!should_announce(&announced, "1.2.3", false));
 }
 
 #[test]
@@ -404,12 +526,12 @@ fn shutdown_cancels_the_worker_and_deletes_every_staged_installer() {
     let _state = exclusive();
     let scratch = Scratch::new("job-shutdown");
     let (ready_path, finished) = (stage(&scratch, "1.0.0"), stage(&scratch, "2.0.0"));
-    set_ready(&ready_path, false);
+    set_ready(&ready_path);
     let result = finished.clone();
     // Whether the worker publishes before or after the cancellation, nothing may survive.
     let work = move || {
         std::thread::sleep(Duration::from_millis(50));
-        Event::Downloaded(Ok(result), true)
+        Event::Downloaded(Ok(result))
     };
     assert!(start(true, false, Box::new(work)));
     shutdown();
@@ -425,7 +547,7 @@ fn shutdown_discards_an_unclaimed_result_and_survives_a_crashed_worker() {
     let _state = exclusive();
     let scratch = Scratch::new("job-shutdown-pending");
     let unclaimed = stage(&scratch, "1.0.0");
-    set_pending(Event::Downloaded(Ok(unclaimed.clone()), false));
+    set_pending(Event::Downloaded(Ok(unclaimed.clone())));
     shutdown();
     assert!(pending().is_none());
     assert!(!staged(&unclaimed));

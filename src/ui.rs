@@ -62,68 +62,55 @@ pub fn choose_color(owner: HWND, initial: [u8; 4]) -> Result<Option<[u8; 4]>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum UpdateChoice {
     Install,
+    /// Open the release page: the notes, and for a portable copy the download.
+    ReleasePage,
     Later,
     SkipVersion,
 }
 
-/// Three explicit outcomes; task-dialog failure never authorizes an install.
-pub fn ask_for_update(owner: HWND, version: &str) -> Result<UpdateChoice> {
-    use windows::Win32::UI::Controls::{
-        TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
-    };
+/// Explicit outcomes only; task-dialog failure never authorizes an install. A portable copy
+/// (`installed` is false) cannot install the update, so it offers the download page instead.
+pub fn ask_for_update(owner: HWND, version: &str, installed: bool) -> Result<UpdateChoice> {
+    const INSTALL: i32 = 100;
+    const LATER: i32 = 101;
+    const SKIP: i32 = 102;
+    const RELEASE_PAGE: i32 = 103;
     let _suspend = crate::hotkey::OverlayInputSuspension::new();
-    let title: Vec<u16> = crate::i18n::t("isolmaSS update")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let heading: Vec<u16> = crate::i18n::tf("isolmaSS {} is ready", &[&version])
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let content: Vec<u16> =
-        crate::i18n::t("Save your work first. After verification isolmaSS closes, installs the update and starts again. Continue?")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-    let labels: Vec<Vec<u16>> = [
-        crate::i18n::t("Install"),
-        crate::i18n::t("Later"),
-        crate::i18n::t("Skip this version"),
-    ]
-    .iter()
-    .map(|label| label.encode_utf16().chain(Some(0)).collect())
-    .collect();
-    let buttons = [
-        TASKDIALOG_BUTTON {
-            nButtonID: 100,
-            pszButtonText: PCWSTR(labels[0].as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: 101,
-            pszButtonText: PCWSTR(labels[1].as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: 102,
-            pszButtonText: PCWSTR(labels[2].as_ptr()),
-        },
-    ];
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
-        pszWindowTitle: PCWSTR(title.as_ptr()),
-        pszMainInstruction: PCWSTR(heading.as_ptr()),
-        pszContent: PCWSTR(content.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: 101,
-        ..Default::default()
+    let later = (LATER, crate::i18n::t("Later"));
+    let skip = (SKIP, crate::i18n::t("Skip this version"));
+    let (title, message, buttons) = if installed {
+        (
+            crate::i18n::tf("isolmaSS {} is ready", &[&version]),
+            crate::i18n::t(
+                "Save your work first. After verification isolmaSS closes, installs the update and starts again. Continue?",
+            ),
+            vec![
+                (INSTALL, crate::i18n::t("Install")),
+                (RELEASE_PAGE, crate::i18n::t("Release notes")),
+                later,
+                skip,
+            ],
+        )
+    } else {
+        (
+            crate::i18n::tf("isolmaSS {} is available", &[&version]),
+            crate::i18n::t(
+                "This portable copy does not update itself. The download page has the new portable ZIP and the release notes.",
+            ),
+            vec![
+                (RELEASE_PAGE, crate::i18n::t("Open download page")),
+                later,
+                skip,
+            ],
+        )
     };
-    let mut selected = 0;
-    unsafe { TaskDialogIndirect(&config, Some(&mut selected), None, None)? };
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    let selected = task_dialog(owner, &title, &message, PCWSTR::null(), &buttons, LATER)?;
     Ok(match selected {
-        100 => UpdateChoice::Install,
-        102 => UpdateChoice::SkipVersion,
+        INSTALL => UpdateChoice::Install,
+        RELEASE_PAGE => UpdateChoice::ReleasePage,
+        SKIP => UpdateChoice::SkipVersion,
         _ => UpdateChoice::Later,
     })
 }
@@ -222,6 +209,7 @@ fn tab_step(key: u32, ctrl: bool, shift: bool) -> Option<isize> {
 }
 
 pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
+    // Only dialogs show update results; nothing may open over the editor.
     let dialog = kind != WindowKind::Overlay;
     let mut msg = MSG::default();
     while unsafe { IsWindow(hwnd).as_bool() } {
@@ -236,7 +224,9 @@ pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
             }
             break;
         }
-        crate::updater::poll(hwnd, false);
+        if dialog {
+            crate::updater::poll(hwnd, false);
+        }
         // Central cache invalidation for every window this loop pumps; the
         // message is still dispatched so window procs keep their own arms.
         if msg.message == WM_SETTINGCHANGE {
@@ -276,7 +266,7 @@ pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
                 DispatchMessageW(&msg);
             }
         }
-        if unsafe { IsWindow(hwnd).as_bool() } {
+        if dialog && unsafe { IsWindow(hwnd).as_bool() } {
             crate::updater::poll(hwnd, false);
         }
     }

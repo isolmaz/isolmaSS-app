@@ -5,6 +5,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{PCWSTR, w};
 
+mod entry;
+
 const VALUE_NAME: PCWSTR = w!("isolmaSS");
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -58,15 +60,9 @@ impl StartupRegistration {
         Ok(Self(Some((kind, data))))
     }
 
-    /// True when the current Run-key bytes differ from what `enabled` would write,
-    /// so callers can skip rewriting an unchanged registration.
-    pub fn needs_update(&self, enabled: bool) -> Result<bool, String> {
-        let desired = startup_value(enabled)?;
-        Ok(match (&self.0, &desired) {
-            (None, None) => false,
-            (Some(current), Some(desired)) => current.0.0 != desired.0.0 || current.1 != desired.1,
-            _ => true,
-        })
+    /// Whether the entry has to be written or removed for the setting `enabled`.
+    pub fn needs_update(&self, enabled: bool) -> bool {
+        entry::needs_update(enabled, self.0.as_ref().map(|(_, data)| data.as_slice()))
     }
 
     pub fn restore(self) -> Result<(), String> {
@@ -137,6 +133,14 @@ fn startup_value(
     let bytes =
         unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) }.to_vec();
     Ok(Some((REG_SZ, bytes)))
+}
+
+/// Brings the entry in line with the setting at launch, leaving a working entry alone.
+pub fn repair(enabled: bool) -> Result<(), String> {
+    if StartupRegistration::read()?.needs_update(enabled) {
+        set_start_with_windows(enabled)?;
+    }
+    Ok(())
 }
 
 pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {

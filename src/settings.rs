@@ -74,6 +74,9 @@ pub struct Settings {
     pub check_updates_automatically: bool,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// The newest version a portable copy has announced; it is announced only once.
+    #[serde(default)]
+    pub announced_update_version: Option<String>,
     #[serde(default)]
     pub cloud_url: Option<String>,
     #[serde(default)]
@@ -102,6 +105,7 @@ impl Default for Settings {
             jpeg_quality: default_jpeg_quality(),
             check_updates_automatically: true,
             skipped_update_version: None,
+            announced_update_version: None,
             cloud_url: None,
             theme_preference: ThemePreference::System,
             language: LanguagePreference::System,
@@ -265,13 +269,10 @@ impl Settings {
             Some("save_directory must be an absolute Windows path without NUL characters")
         } else if !self.hotkey.is_valid() {
             Some("hotkey description, key and modifiers must describe the same supported shortcut")
-        } else if self.skipped_update_version.as_ref().is_some_and(|version| {
-            version.len() > 32
-                || !version
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        }) {
+        } else if !valid_version(&self.skipped_update_version) {
             Some("skipped_update_version must be a dotted numeric version")
+        } else if !valid_version(&self.announced_update_version) {
+            Some("announced_update_version must be a dotted numeric version")
         } else if self
             .cloud_url
             .as_ref()
@@ -310,6 +311,15 @@ impl Settings {
 
     /// Update dismissal merges into the latest on-disk preferences under the settings lock.
     pub fn skip_update_version(version: &str) -> std::io::Result<()> {
+        Self::change_stored(|latest| latest.skipped_update_version = Some(version.to_owned()))
+    }
+
+    /// Remembers that a portable copy announced `version`.
+    pub fn mark_update_announced(version: &str) -> std::io::Result<()> {
+        Self::change_stored(|latest| latest.announced_update_version = Some(version.to_owned()))
+    }
+
+    fn change_stored(change: impl FnOnce(&mut Self)) -> std::io::Result<()> {
         let _lock = crate::instance::SettingsLock::acquire()?;
         let path =
             Self::config_path().ok_or_else(|| std::io::Error::other("APPDATA is unavailable"))?;
@@ -318,8 +328,36 @@ impl Settings {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error),
         };
-        latest.skipped_update_version = Some(version.to_owned());
+        change(&mut latest);
         latest.save_to_path(&path)
+    }
+
+    /// Takes over the values that others write straight to the file while this copy is in use:
+    /// the Cloudflare window its address, the update prompt the versions it dealt with. A file
+    /// that is missing or was just reset says nothing about them, so they stay as they are.
+    pub fn adopt_stored_elsewhere(&mut self) -> std::io::Result<()> {
+        if !Self::config_path().map_or(Ok(false), |path| path.try_exists())? {
+            return Ok(());
+        }
+        let (stored, warning) = Self::load_with_warning()?;
+        match warning {
+            Some(warning) => crate::diagnostics::record("settings recovery", &warning),
+            None => {
+                self.cloud_url = stored.cloud_url;
+                self.skipped_update_version = stored.skipped_update_version;
+                self.announced_update_version = stored.announced_update_version;
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves the choices of a Settings window over the stored file, keeping what others stored
+    /// there meanwhile. When the file cannot be read, nothing is saved: a stale Cloudflare
+    /// address must not replace the stored one.
+    pub fn save_merged(&mut self) -> std::io::Result<()> {
+        let _lock = crate::instance::SettingsLock::acquire()?;
+        self.adopt_stored_elsewhere()?;
+        self.save()
     }
 
     /// A Cloudflare connection change merges into the latest on-disk preferences under
@@ -369,6 +407,16 @@ impl Settings {
         let path = Self::config_path();
         self.save_to_config_path(path.as_deref())
     }
+}
+
+/// Whether a remembered release version is absent or a dotted number of sane length.
+fn valid_version(version: &Option<String>) -> bool {
+    version.as_ref().is_none_or(|version| {
+        version.len() <= 32
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    })
 }
 
 /// Deletes the timestamped `settings.corrupt-*` copies that older versions left next to
@@ -579,6 +627,7 @@ mod tests {
             jpeg_quality: 60,
             check_updates_automatically: false,
             skipped_update_version: Some("1.2.3".into()),
+            announced_update_version: Some("1.2.2".into()),
             cloud_url: Some("https://screens.example.workers.dev".into()),
             theme_preference: ThemePreference::Light,
             language: LanguagePreference::Turkish,
@@ -902,6 +951,115 @@ mod tests {
     }
 
     #[test]
+    fn announcing_an_update_changes_only_the_announced_version() {
+        let sandbox = Sandbox::new("settings_announce");
+        let stored = custom_settings(&sandbox);
+        stored.save().unwrap();
+        Settings::mark_update_announced("2.0.1").expect("merge");
+        assert_eq!(
+            Settings::load().unwrap(),
+            Settings {
+                announced_update_version: Some("2.0.1".into()),
+                ..stored
+            }
+        );
+    }
+
+    #[test]
+    fn a_cloudflare_change_survives_settings_closed_without_saving_and_a_later_save() {
+        let sandbox = Sandbox::new("settings_merge");
+        let first = "https://first.example.workers.dev".to_string();
+        let mut in_use = Settings {
+            cloud_url: None,
+            skipped_update_version: None,
+            announced_update_version: None,
+            ..custom_settings(&sandbox)
+        };
+        in_use.save().unwrap();
+
+        // Connected from Settings, which is then cancelled: the copy in use follows the file.
+        Settings::save_cloud_url(Some(first.clone())).unwrap();
+        in_use.adopt_stored_elsewhere().expect("follow the file");
+        assert_eq!(in_use.cloud_url, Some(first.clone()));
+
+        // Even a window opened from an outdated copy keeps the stored address and versions.
+        Settings::skip_update_version("3.0.0").unwrap();
+        Settings::mark_update_announced("3.0.1").unwrap();
+        let mut edited = Settings {
+            cloud_url: None,
+            default_thickness: 21,
+            ..in_use.clone()
+        };
+        edited.save_merged().expect("save");
+        let expected = Settings {
+            cloud_url: Some(first),
+            skipped_update_version: Some("3.0.0".into()),
+            announced_update_version: Some("3.0.1".into()),
+            default_thickness: 21,
+            ..in_use.clone()
+        };
+        assert_eq!(edited, expected, "the window hands back what it saved");
+        assert_eq!(Settings::load().unwrap(), expected);
+
+        // Disconnecting is not undone by a copy that still has the address.
+        Settings::save_cloud_url(None).unwrap();
+        edited.save_merged().expect("save");
+        assert_eq!(edited.cloud_url, None);
+        assert_eq!(Settings::load().unwrap().cloud_url, None);
+    }
+
+    #[test]
+    fn a_save_keeps_its_own_values_when_the_file_has_none_to_offer() {
+        let sandbox = Sandbox::new("settings_merge_reset");
+        let mut settings = custom_settings(&sandbox);
+        let original = settings.clone();
+        settings.save_merged().expect("no file yet");
+        assert_eq!(Settings::load().unwrap(), original);
+
+        let path = write_stored(&sandbox, b"{ broken");
+        settings
+            .save_merged()
+            .expect("the broken file is set aside");
+        assert_eq!(settings, original, "defaults do not disconnect the Worker");
+        assert_eq!(Settings::load().unwrap(), original);
+        assert_eq!(
+            std::fs::read(path.with_extension("corrupt.json")).unwrap(),
+            b"{ broken"
+        );
+
+        sandbox.remove_appdata();
+        settings.adopt_stored_elsewhere().expect("nothing to adopt");
+        assert_eq!(settings, original);
+        assert_eq!(
+            settings
+                .save_merged()
+                .expect_err("no roaming folder")
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn a_save_that_cannot_read_the_stored_file_leaves_it_alone() {
+        let sandbox = Sandbox::new("settings_merge_locked");
+        let stored = custom_settings(&sandbox);
+        stored.save().unwrap();
+        let mut stale = Settings {
+            cloud_url: None,
+            ..stored.clone()
+        };
+        // Another program has the file open without sharing it.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(sandbox.settings_file())
+            .unwrap();
+        stale.save_merged().expect_err("the file cannot be read");
+        drop(holder);
+        assert_eq!(Settings::load().unwrap(), stored);
+    }
+
+    #[test]
     fn a_cloudflare_connection_change_keeps_the_rest_of_the_stored_settings() {
         let sandbox = Sandbox::new("settings_cloud");
         let stored = custom_settings(&sandbox);
@@ -1001,7 +1159,7 @@ mod tests {
             .expect("a complete, valid file");
 
         type Damage = fn(&mut Settings);
-        let broken: [(&str, Damage); 12] = [
+        let broken: [(&str, Damage); 13] = [
             ("default_thickness", |s| s.default_thickness = 0),
             ("default_thickness", |s| s.default_thickness = 65),
             ("capture_delay_ms", |s| s.capture_delay_ms = 5_001),
@@ -1019,6 +1177,9 @@ mod tests {
             }),
             ("skipped_update_version", |s| {
                 s.skipped_update_version = Some("9".repeat(33))
+            }),
+            ("announced_update_version", |s| {
+                s.announced_update_version = Some("v1.2.3".into())
             }),
             ("cloud_url", |s| {
                 s.cloud_url = Some("http://a.example.com".into())

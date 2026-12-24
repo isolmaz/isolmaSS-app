@@ -1177,6 +1177,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     // ------------------------------------------------------------
     println!("\nTesting System Tray Manager Lifecycle...");
     let tray_manager = tray::TrayManager::create()?;
+    assert!(tray::icon_shown(), "Windows must accept the tray icon");
     println!("  - System Tray icon registered with Shell_NotifyIconW(NIM_ADD)");
 
     tray::notify_tray_wakeup();

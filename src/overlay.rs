@@ -1439,10 +1439,7 @@ impl OverlayState {
             ToolbarItem::Action(ToolbarAction::Save) => match self.save_selection_to_file() {
                 Ok(path) => {
                     if self.settings.notify_after_save {
-                        crate::tray::show_notification(
-                            crate::i18n::t("Screenshot saved"),
-                            &path.display().to_string(),
-                        );
+                        crate::tray::show_saved_notification(&path);
                     }
                     if self.settings.close_after_action {
                         let _ = unsafe { DestroyWindow(hwnd) };
@@ -1807,10 +1804,7 @@ impl OverlayState {
             match self.save_selection_to_file() {
                 Ok(path) => {
                     if self.settings.notify_after_save {
-                        crate::tray::show_notification(
-                            crate::i18n::t("Screenshot saved"),
-                            &path.display().to_string(),
-                        );
+                        crate::tray::show_saved_notification(&path);
                     }
                     if self.settings.close_after_action {
                         let _ = unsafe { DestroyWindow(hwnd) };

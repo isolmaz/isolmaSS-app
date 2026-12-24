@@ -1,6 +1,13 @@
 use super::*;
 use std::sync::MutexGuard;
 use std::thread::JoinHandle;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+
+/// Milliseconds until an automatic check that failed is repeated: right after sign-in or waking
+/// up there is often no network yet.
+const RETRY_AFTER: u64 = 15 * 60_000;
+/// Milliseconds until the check after a successful one.
+const REPEAT_AFTER: u64 = 24 * 60 * 60_000;
 
 pub(super) static CANCELLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -9,19 +16,27 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 static MANUAL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static EVENT: Mutex<Option<Event>> = Mutex::new(None);
-static READY: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
-static RECHECK: Mutex<Option<bool>> = Mutex::new(None);
+static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// When the next automatic check is due, on the [`uptime`] clock; `None` while they are off.
+static NEXT_CHECK: Mutex<Option<u64>> = Mutex::new(None);
+/// The update whose notification the user clicked.
+static OFFER: Mutex<Option<UpdateInfo>> = Mutex::new(None);
+/// The update the user chose to install, until the worker is free to download it.
+static REQUESTED: Mutex<Option<UpdateInfo>> = Mutex::new(None);
+static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub(super) enum Event {
+    /// The flag tells whether the user asked for the check.
     Checked(Result<Option<UpdateInfo>, String>, bool),
-    Downloaded(Result<PathBuf, DownloadError>, bool),
+    /// Every download follows the user's choice to install.
+    Downloaded(Result<PathBuf, DownloadError>),
 }
 
 impl Event {
     fn manual(&self) -> bool {
         match self {
             Event::Checked(_, manual) => *manual,
-            Event::Downloaded(_, automatic) => !*automatic,
+            Event::Downloaded(_) => true,
         }
     }
 }
@@ -47,12 +62,9 @@ pub(super) fn remove_staged_update(path: &Path) {
 }
 
 fn discard_event(event: Event) {
-    if let Event::Downloaded(Ok(path), _) = event {
+    if let Event::Downloaded(Ok(path)) = event {
         let ready = lock(&READY);
-        if ready
-            .as_ref()
-            .is_some_and(|(ready_path, _)| ready_path == &path)
-        {
+        if ready.as_ref() == Some(&path) {
             return;
         }
         drop(ready);
@@ -99,10 +111,14 @@ pub(super) fn start(automatic: bool, checking: bool, work: Work) -> bool {
             }
             if CANCELLED.load(Ordering::Acquire) {
                 discard_event(event);
-            } else if !event.manual() && pending.as_ref().is_some_and(Event::manual) {
-                // Never let automatic work displace a pending manual request.
             } else {
-                *pending = Some(event);
+                if let Event::Checked(result, _) = &event {
+                    schedule_next(result.is_ok(), uptime());
+                }
+                // Never let automatic work displace a pending manual request.
+                if event.manual() || !pending.as_ref().is_some_and(Event::manual) {
+                    *pending = Some(event);
+                }
             }
         }
         CHECKING.store(false, Ordering::Release);
@@ -115,6 +131,25 @@ pub(super) fn start(automatic: bool, checking: bool, work: Work) -> bool {
 
 pub fn is_checking() -> bool {
     CHECKING.load(Ordering::Acquire)
+}
+
+/// Milliseconds since Windows started. Sleep counts too, so a check that falls due while the
+/// computer sleeps runs soon after it wakes up.
+pub(super) fn uptime() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// Switches the automatic schedule on or off at launch. The launch itself runs the first check;
+/// the schedule continues from its result.
+pub(super) fn schedule_checks(enabled: bool) {
+    *lock(&NEXT_CHECK) = enabled.then(|| uptime() + RETRY_AFTER);
+}
+
+/// Plans the next automatic check after one that ended `now`, whoever asked for it.
+fn schedule_next(succeeded: bool, now: u64) {
+    if let Some(next) = lock(&NEXT_CHECK).as_mut() {
+        *next = now + if succeeded { REPEAT_AFTER } else { RETRY_AFTER };
+    }
 }
 
 /// The first work of a launch: sweeps leftovers of earlier updates, then runs the automatic
@@ -141,25 +176,12 @@ pub fn configure(previous: &crate::settings::Settings, current: &crate::settings
             {
                 CANCELLED.store(true, Ordering::Release);
             }
-            let stale = if pending.as_ref().is_some_and(|event| !event.manual()) {
-                pending.take()
-            } else {
-                None
-            };
-            let mut ready = lock(&READY);
-            if let Some((path, automatic)) = ready.take() {
-                if automatic {
-                    remove_staged_update(&path);
-                } else {
-                    *ready = Some((path, automatic));
-                }
-            }
-            drop(ready);
-            if let Some(event) = stale {
-                discard_event(event);
+            if pending.as_ref().is_some_and(|event| !event.manual()) {
+                *pending = None;
             }
         }
-        *lock(&RECHECK) = current.check_updates_automatically.then_some(true);
+        // Switched on, the first check is due at once.
+        *lock(&NEXT_CHECK) = current.check_updates_automatically.then_some(0);
     }
 }
 
@@ -175,31 +197,80 @@ pub(super) fn download_failure_status(kind: DownloadFailure) -> &'static str {
     }
 }
 
-/// What a UI loop tick should do about the updater.
-pub(super) enum Step {
-    /// A worker is still running; look again on the next tick.
-    Busy,
-    /// Automatic checking was switched on: start a fresh check.
-    Recheck,
-    /// Take the result a finished worker left, if any.
-    Event(Option<Event>),
+/// Held while the update prompt is open. Windows below it keep ticking from their timers; a
+/// result or a due check taken meanwhile would open a second prompt or occupy the worker.
+pub(super) struct PromptOpen;
+
+impl PromptOpen {
+    pub(super) fn new() -> Self {
+        PROMPT_OPEN.store(true, Ordering::Release);
+        Self
+    }
 }
 
-pub(super) fn next_step() -> Step {
+impl Drop for PromptOpen {
+    fn drop(&mut self) {
+        PROMPT_OPEN.store(false, Ordering::Release);
+    }
+}
+
+/// Opens the prompt for `update` on the next tick of a window that may show it. The editor
+/// does not tick, so the prompt waits until it closes.
+pub fn offer(update: UpdateInfo) {
+    *lock(&OFFER) = Some(update);
+    crate::tray::notify_tray_wakeup();
+}
+
+/// Downloads `update` as soon as the worker is free.
+pub(super) fn request_download(update: UpdateInfo) {
+    *lock(&REQUESTED) = Some(update);
+    crate::tray::notify_tray_wakeup();
+}
+
+/// What a UI loop tick should do about the updater.
+pub(super) enum Step {
+    /// The prompt is open or a worker is still running; look again on the next tick.
+    Busy,
+    /// Ask about this update.
+    Offer(UpdateInfo),
+    /// Fetch this update.
+    Download(UpdateInfo),
+    /// Handle the result a finished worker left.
+    Event(Event),
+    /// Start an automatic check.
+    Check,
+    /// Nothing happened.
+    Idle,
+}
+
+pub(super) fn next_step(now: u64) -> Step {
+    if PROMPT_OPEN.load(Ordering::Acquire) {
+        return Step::Busy;
+    }
+    if let Some(update) = lock(&OFFER).take() {
+        return Step::Offer(update);
+    }
     if RUNNING.load(Ordering::Acquire) {
         return Step::Busy;
     }
-    if lock(&RECHECK).take().is_some() {
-        return Step::Recheck;
+    if let Some(update) = lock(&REQUESTED).take() {
+        return Step::Download(update);
     }
-    Step::Event(lock(&EVENT).take())
+    if let Some(event) = lock(&EVENT).take() {
+        return Step::Event(event);
+    }
+    // A verified installer already waits for the open window to close.
+    if lock(&READY).is_none() && lock(&NEXT_CHECK).is_some_and(|due| now >= due) {
+        return Step::Check;
+    }
+    Step::Idle
 }
 
 /// Remembers a verified installer for installation, dropping the one it replaces.
-pub(super) fn stage_ready(path: PathBuf, automatic: bool) {
+pub(super) fn stage_ready(path: PathBuf) {
     let mut ready = lock(&READY);
-    let same_path = ready.as_ref().is_some_and(|(old, _)| old == &path);
-    if let Some((old, _)) = ready.replace((path, automatic))
+    let same_path = ready.as_ref() == Some(&path);
+    if let Some(old) = ready.replace(path)
         && !same_path
     {
         remove_staged_update(&old);
@@ -207,7 +278,7 @@ pub(super) fn stage_ready(path: PathBuf, automatic: bool) {
 }
 
 /// The verified installer to run now, when installing is allowed.
-pub(super) fn take_ready(install_now: bool) -> Option<(PathBuf, bool)> {
+pub(super) fn take_ready(install_now: bool) -> Option<PathBuf> {
     if install_now {
         lock(&READY).take()
     } else {
@@ -215,9 +286,15 @@ pub(super) fn take_ready(install_now: bool) -> Option<(PathBuf, bool)> {
     }
 }
 
-/// Whether the user chose to skip `version`.
-pub(super) fn is_skipped(settings: &crate::settings::Settings, version: &str) -> bool {
-    settings.skipped_update_version.as_deref() == Some(version)
+/// Whether an automatic check announces `version`: not when the user skipped it, and only once
+/// by a portable copy, which cannot update itself and would repeat it at every launch.
+pub(super) fn should_announce(
+    settings: &crate::settings::Settings,
+    version: &str,
+    installed: bool,
+) -> bool {
+    settings.skipped_update_version.as_deref() != Some(version)
+        && (installed || settings.announced_update_version.as_deref() != Some(version))
 }
 
 pub fn shutdown() {
@@ -233,7 +310,7 @@ pub fn shutdown() {
     if let Some(event) = lock(&EVENT).take() {
         discard_event(event);
     }
-    if let Some((path, _)) = lock(&READY).take() {
+    if let Some(path) = lock(&READY).take() {
         remove_staged_update(&path);
     }
 }

@@ -21,34 +21,43 @@ impl Drop for SingleInstance {
     }
 }
 
-pub fn acquire_or_notify() -> windows::core::Result<InstanceState> {
+/// Makes this process the running instance; `None` when there already is one.
+pub fn acquire() -> windows::core::Result<Option<SingleInstance>> {
     let handle = unsafe { CreateMutexW(None, false, w!("Local\\isolmaSS.Singleton"))? };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if let Ok(window) = unsafe { FindWindowW(w!("isolmaSS_TrayClass"), None) }
-                && !window.is_invalid()
-            {
-                unsafe {
-                    PostMessageW(window, WM_SHOW_EXISTING, WPARAM(0), LPARAM(0))?;
-                }
-                return Ok(InstanceState::ExistingNotified);
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(windows::core::Error::new(
-                    windows::core::HRESULT::from_win32(1460),
-                    crate::i18n::t(
-                        "The running isolmaSS instance is still starting or is unresponsive. Try opening settings again.",
-                    ),
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        return Ok(None);
     }
-    Ok(InstanceState::Primary(SingleInstance(handle)))
+    Ok(Some(SingleInstance(handle)))
+}
+
+/// Like [`acquire`], and asks an instance that is already running to open Settings.
+pub fn acquire_or_notify() -> windows::core::Result<InstanceState> {
+    if let Some(instance) = acquire()? {
+        return Ok(InstanceState::Primary(instance));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(window) = unsafe { FindWindowW(w!("isolmaSS_TrayClass"), None) }
+            && !window.is_invalid()
+        {
+            unsafe {
+                PostMessageW(window, WM_SHOW_EXISTING, WPARAM(0), LPARAM(0))?;
+            }
+            return Ok(InstanceState::ExistingNotified);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT::from_win32(1460),
+                crate::i18n::t(
+                    "The running isolmaSS instance is still starting or is unresponsive. Try opening settings again.",
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Serializes read/merge/write configuration transactions across application processes.
