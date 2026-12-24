@@ -1295,31 +1295,17 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _cleanup = StagedSetup(setup_path.clone());
     {
-        let makensis_local = format!(
-            "{}\\Programs\\nsis-3.10\\makensis.exe",
-            std::env::var("LOCALAPPDATA").unwrap_or_default()
-        );
-        let makensis_cmd = if std::process::Command::new("where")
-            .arg("makensis")
+        let lookup = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg("scripts\\makensis.ps1")
             .creation_flags(0x08000000)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-            || std::process::Command::new("makensis")
-                .arg("/VERSION")
-                .creation_flags(0x08000000)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        {
-            "makensis".to_string()
-        } else if std::path::Path::new(&makensis_local).exists() {
-            makensis_local
-        } else {
-            panic!(
-                "makensis not found on PATH or at %LOCALAPPDATA%\\Programs\\nsis-3.10\\makensis.exe"
-            );
-        };
+            .output()?;
+        assert!(
+            lookup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lookup.stderr)
+        );
+        let makensis_cmd = String::from_utf8(lookup.stdout)?.trim().to_owned();
 
         println!("  - Building installer with NSIS ({makensis_cmd})...");
         let compile_status = std::process::Command::new(&makensis_cmd)

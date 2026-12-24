@@ -153,4 +153,7 @@ END
     println!("cargo:rerun-if-changed=resources/app.ico");
     println!("cargo:rerun-if-changed=resources/app.manifest");
     println!("cargo:rustc-link-arg={}", output.display());
+    // LOAD_LIBRARY_SEARCH_SYSTEM32: a DLL planted beside a downloaded portable copy is not loaded.
+    // Windows applies the manifest's Common Controls 6 redirection before it searches folders.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }

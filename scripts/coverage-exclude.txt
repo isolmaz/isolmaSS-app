@@ -1,8 +1,12 @@
 # Files excluded from the 100% line-coverage gate in .github/workflows/release-check.yml.
 # One repo-relative path per line; blank lines and lines starting with # are ignored.
-# Every file below is Win32 window/message/OS glue that only a real desktop, a real user or
-# a live internet service can exercise, and is covered by `isolmass --smoke-test` instead.
-# Logic lives in the covered modules; glue files only wire it to the system.
+# Every file below is Win32 window/message/OS glue that needs a real desktop, a real user or a
+# live internet service. Decisions belong in the covered modules; glue files wire them to the system.
+# `isolmass --smoke-test` exercises only a part of them: the shortcut listener and keyboard hook,
+# clipboard copy, window snapping and the tray icon. It opens no editor, settings, Cloudflare,
+# upload card, pin, menu or dialog window and runs no drag, text recognition, update, upload or
+# Cloudflare setup. Those are checked by hand before a release (docs/GUIDE.md). The `installer` CI
+# job covers the start, the startup check, quitting and the update hand-off of the program.
 
 # Entry point and smoke test driver
 src/main.rs

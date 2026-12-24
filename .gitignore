@@ -9,6 +9,14 @@ coverage/
 **/.dev.vars.*
 !**/.dev.vars.example
 
+# Signing keys and stored credentials
+*.pfx
+*.p12
+*.pvk
+*.pem
+*.key
+cloud-credentials.bin
+
 # Editors, OS and logs
 .vscode/
 .idea/

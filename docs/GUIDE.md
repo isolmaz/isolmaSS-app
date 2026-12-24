@@ -77,6 +77,16 @@ Ctrl+Tab and Ctrl+Shift+Tab switch tabs in Settings and in the Cloudflare window
 
 Update checks read the public releases of this repository, [`isolmaz/isolmaSS-app`](https://github.com/isolmaz/isolmaSS-app/releases). Versions up to 0.6.0 checked a release repository that is no longer public and report *HTTP 404*; install the latest version from the [download page](https://ss.isolmaz.com/download) once and updates work again. With automatic checks on, the app checks at launch and about once a day while it runs, also after the computer slept; a check that fails, for example without a network, is repeated after about 15 minutes. An automatic check announces a newer release with a tray notification; click it to open the prompt, or use **Check for updates** in the tray menu or Settings at any time. The prompt offers **Install / Release notes / Later / Skip this version** and never opens over the editor; nothing installs without your choice, and a skipped version is offered again only by a manual check. Installation waits for any open editor, Settings window or running upload, verifies the installer's publisher signature again, closes the app, installs and restarts it. The installer keeps a rollback copy until the new version passes a startup check. A portable copy never installs updates itself: it announces each newer version once, and its prompt offers **Open download page / Later / Skip this version**; the page has the new ZIP and the release notes. An installed and a portable copy share their settings, so a version skipped in one is skipped in both. The signature is application-level: Windows SmartScreen may still warn, and the app never bypasses that warning. Portable ZIPs are for manual use and do not update an installed copy. See [SECURITY.md](../SECURITY.md) and [DISTRIBUTION.md](../DISTRIBUTION.md).
 
+## Install and uninstall
+
+Setup installs for the current user, without administrator rights. It needs 64-bit Windows 10 version 1809 or later, or Windows 11; a PC with an Arm processor needs Windows 11. If isolmaSS is running, setup closes it when the installation starts, and the last page offers to start it again. Setup asks before it replaces a newer version with an older one, and it repairs an installation that was interrupted.
+
+If an update fails, a message tells the reason. The version that is in place starts again when you close the message.
+
+Uninstall isolmaSS in **Windows Settings › Apps**. This always removes the program, downloaded updates and temporary copies of screenshots. Your settings, Cloudflare connection keys and logs are kept unless you choose to remove them too. Saved screenshots and the Worker in your Cloudflare account stay.
+
+`isolmass --fix-printscreen` turns off the Windows option that opens the Snipping Tool with PrintScreen. Uninstalling does not turn it on again. To restore it, open **Windows Settings › Accessibility › Keyboard** (in Windows 10: **Ease of Access › Keyboard**) and switch on the option for using the Print screen key to open screen capture. It is the value `PrintScreenKeyForSnippingEnabled` (1 = on) under `HKEY_CURRENT_USER\Control Panel\Keyboard`.
+
 ## Files and privacy
 
 - Screenshots: the Windows Pictures folder → `Screenshots` by default.
@@ -92,16 +102,16 @@ Invalid settings JSON is copied to `settings.corrupt.json` before defaults are u
 
 ## Build and command line
 
-Windows x64, the Windows SDK / Visual Studio C++ Build Tools, Rust **1.98.0** and NSIS are required. `Cargo.lock` pins dependencies.
+Windows x64, the Windows SDK / Visual Studio C++ Build Tools, Rust **1.98.0** and NSIS **3.10** are required. `Cargo.lock` pins dependencies.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1   # fmt, clippy, Worker syntax
 cmd /c package.bat
 ```
 
-`package.bat` verifies versions, size budgets and SHA-256. Set `ISOLMASS_BUILD_DIR=target\release-candidate` while `target\release\isolmass.exe` is running. Local verification is fmt, Clippy and the Worker syntax check; tests run in GitHub Actions, which never packages. `release.bat` needs the publisher's non-exportable signing key. Release steps: [DISTRIBUTION.md](../DISTRIBUTION.md).
+`package.bat` checks versions, size budgets and the NSIS version. Set `ISOLMASS_BUILD_DIR=target\release-candidate` while `target\release\isolmass.exe` is running. Local verification is fmt, Clippy and the Worker syntax check; tests run in GitHub Actions, which also tests an unsigned installer but never publishes one. `release.bat` needs the publisher's non-exportable signing key. Release steps: [DISTRIBUTION.md](../DISTRIBUTION.md).
 
-Command line: `--capture-once` (editor without the tray; waits for an upload card or a pin to close), `--settings`, `--check-update`, `--verify-update PATH`, `--benchmark N`, `--fix-printscreen` and `--help`. `--smoke-test` needs an interactive desktop and **changes the clipboard**.
+Command line: `--capture-once` (editor without the tray; waits for an upload card or a pin to close), `--settings`, `--check-update`, `--verify-update PATH`, `--benchmark N`, `--fix-printscreen` ([how to undo it](#install-and-uninstall)) and `--help`. `--smoke-test` needs an interactive desktop and **changes the clipboard**.
 
-Automated tests do not cover the interactive UI. Before a release, check by hand: both themes and both languages, DPI scaling, every tool and export path, tray and Settings flows, updater rollback in an isolated Windows profile, and Cloudflare setup and upload with a real account. MIT license: [LICENSE](../LICENSE); dependencies: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+Automated tests do not cover the interactive UI. Before a release, check by hand: both themes and both languages, DPI scaling, every tool and export path, tray and Settings flows, the upload card, pins and dragging, text recognition, an interactive setup and an update from the previous release in an isolated Windows profile, and Cloudflare setup and upload with a real account. MIT license: [LICENSE](../LICENSE); dependencies: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 

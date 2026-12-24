@@ -33,7 +33,7 @@ Merge order: merge with a merge commit, not squash, then delete the branch so th
 
 ## Tests added
 
-<!-- Test names, e.g. `overlay::render::tests::name`. Then the CI jobs expected: fmt, clippy, plan, test (<filters>), worker, build. -->
+<!-- Test names, e.g. `overlay::render::tests::name`. Then the CI jobs expected: fmt, clippy, plan, test (<filters>), worker, build, installer. -->
 
 -
 

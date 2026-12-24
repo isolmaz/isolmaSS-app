@@ -1,7 +1,8 @@
 name: CI
 
-# Small, separate jobs. Tests are chosen per change by scripts/ci-test-plan.ps1;
-# the full suite and coverage run in release-check.yml. No secrets, signing or release steps.
+# Small, separate jobs. A push to main runs the complete test suite; for a pull request
+# scripts/ci-test-plan.ps1 chooses the tests. Coverage runs in release-check.yml. The installer is
+# built only to be tested on the runner. No secrets, signing or release steps.
 on:
   push:
     branches: [main]
@@ -11,7 +12,7 @@ permissions:
   contents: read
 
 # A newer push to a pull request replaces its run. Each push to main has a group of its own,
-# so none is cancelled or dropped while pending: its plan tests only the commits of that push.
+# so every state of main gets a complete run.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
@@ -64,7 +65,7 @@ jobs:
       has_tests: ${{ steps.plan.outputs.has_tests }}
       worker: ${{ steps.plan.outputs.worker }}
     steps:
-      # The plan diffs against the base commit, so it needs the full history.
+      # For a pull request the plan diffs against the base commit, so it needs the full history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -74,8 +75,9 @@ jobs:
         id: plan
         shell: pwsh
         env:
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          # Both are empty for a push to main, which tests everything.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./scripts/ci-test-plan.ps1 -Base $env:BASE_SHA -Head $env:HEAD_SHA
 
   test:
@@ -102,8 +104,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # test_tray_manager_lifecycle needs an interactive desktop; --smoke-test covers it locally.
+      # The filter `all` stands for the complete suite, which cargo runs without a filter.
       - name: cargo test
-        run: cargo test --locked ${{ matrix.filter }} -- --test-threads=1 --skip test_tray_manager_lifecycle
+        run: cargo test --locked ${{ matrix.filter != 'all' && matrix.filter || '' }} -- --test-threads=1 --skip test_tray_manager_lifecycle
 
   worker:
     name: worker
@@ -142,6 +145,8 @@ jobs:
     name: build
     runs-on: windows-2025
     timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.meta.outputs.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,3 +181,30 @@ jobs:
           path: target/release/isolmass.exe
           retention-days: 14
           if-no-files-found: error
+
+  # Compiles installer.nsi with the executable of the build job and runs it on the runner.
+  # The installer stays there: it is neither signed nor uploaded.
+  installer:
+    name: installer
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: target/release
+
+      - name: Download NSIS
+        shell: powershell
+        run: |
+          $makensis = .\scripts\makensis.ps1 -Download $env:RUNNER_TEMP
+          "MAKENSIS=$makensis" | Add-Content -Path $env:GITHUB_ENV
+
+      - name: Install, update, repair and uninstall
+        shell: powershell
+        run: .\scripts\installer-test.ps1 -Executable target\release\isolmass.exe
