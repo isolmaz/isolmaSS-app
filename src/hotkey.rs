@@ -10,14 +10,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS, PostMessageW,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    CallNextHookEx, GetForegroundWindow, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS,
+    PBT_APMRESUMEAUTOMATIC, PostMessageW, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_USER, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
 };
 
 mod system;
 pub use system::{
-    HotkeyHandle, disable_windows_snipping_tool_hotkey, register_overlay, start_hotkey_listener,
-    unregister_overlay,
+    HotkeyHandle, finish_recording, refresh_listener, register_overlay,
+    set_windows_print_screen_option, start_hotkey_listener, start_recording, unregister_overlay,
 };
 
 pub const HOTKEY_ID: i32 = 1001;
@@ -121,8 +122,82 @@ impl HotkeyConfig {
     }
 }
 
+/// The `MOD_*` bits a user presses; the rest are registration flags.
+const PRESSED_MODIFIERS: u32 = MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0;
+
+/// Whether `vk` is a letter or digit key.
+fn is_typed_key(vk: u32) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5a)
+}
+
+/// The shortcut text (parsed back by [`HotkeyConfig::from_str`]) for a pressed key, or `None` when
+/// the key cannot be part of a shortcut: an unsupported key, or a key without a modifier
+/// (PrintScreen needs none).
+pub fn shortcut_description(modifiers: u32, vk: u32) -> Option<String> {
+    let key = match vk {
+        vk if is_typed_key(vk) => char::from_u32(vk)?.to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6f),
+        vk if vk == VK_SNAPSHOT.0 as u32 => "PrintScreen".to_string(),
+        _ => return None,
+    };
+    let mut parts = Vec::with_capacity(5);
+    for (flag, name) in [
+        (MOD_CONTROL.0, "Ctrl"),
+        (MOD_ALT.0, "Alt"),
+        (MOD_SHIFT.0, "Shift"),
+        (MOD_WIN.0, "Win"),
+    ] {
+        if modifiers & flag != 0 {
+            parts.push(name.to_string());
+        }
+    }
+    if parts.is_empty() && vk != VK_SNAPSHOT.0 as u32 {
+        return None;
+    }
+    parts.push(key);
+    Some(parts.join("+"))
+}
+
+/// Combinations that must stay with the system and with text editing: Alt+F4
+/// closes windows, Ctrl+C/V/X/Z/Y/A/S are the editing commands, and Ctrl+Alt
+/// is AltGr on many keyboard layouts, so a global Ctrl+Alt+letter would
+/// swallow typed characters (Ctrl+Alt+Q is "@" on the Turkish-Q layout).
+fn is_reserved_shortcut(modifiers: u32, vk: u32) -> bool {
+    const F4: u32 = 0x73;
+    let modifiers = modifiers & PRESSED_MODIFIERS;
+    let control_alt = MOD_CONTROL.0 | MOD_ALT.0;
+    let alt_gr = (modifiers & control_alt) == control_alt && (modifiers & MOD_WIN.0) == 0;
+    (modifiers == MOD_ALT.0 && vk == F4)
+        || (modifiers == MOD_CONTROL.0
+            && matches!(vk, 0x43 | 0x56 | 0x58 | 0x5a | 0x59 | 0x41 | 0x53))
+        || (alt_gr && is_typed_key(vk))
+}
+
+/// What is wrong with a shortcut that types a character: Shift with a letter or digit.
+fn typing_problem(shortcut: &HotkeyConfig) -> Option<String> {
+    let types = shortcut.modifiers & PRESSED_MODIFIERS == MOD_SHIFT.0 && is_typed_key(shortcut.vk);
+    types.then(|| {
+        crate::i18n::tf(
+            "{} also types a character, and no app receives that character while the shortcut is active. Record a shortcut with Ctrl, Alt or Win.",
+            &[&shortcut.description],
+        )
+    })
+}
+
+/// Why Settings does not take a newly recorded shortcut; `None` when nothing speaks against it.
+pub fn refused_shortcut(shortcut: &HotkeyConfig) -> Option<String> {
+    typing_problem(shortcut).or_else(|| {
+        is_reserved_shortcut(shortcut.modifiers, shortcut.vk).then(|| {
+            crate::i18n::tf(
+                "{} is reserved. Choose another shortcut.",
+                &[&shortcut.description],
+            )
+        })
+    })
+}
+
 /// Why the shortcut listener did not start.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListenerError {
     /// Windows or another program holds the shortcut; everything else works without it.
     Taken(String),
@@ -144,10 +219,7 @@ impl ListenerError {
     fn from_registration(description: &str, error: &windows::core::Error) -> Self {
         let taken = windows::core::HRESULT::from_win32(ERROR_HOTKEY_ALREADY_REGISTERED.0);
         if error.code() == taken {
-            Self::Taken(crate::i18n::tf(
-                "The shortcut '{}' is already registered by Windows or another application.",
-                &[&description],
-            ))
+            Self::taken(description)
         } else {
             Self::Failed(crate::i18n::tf(
                 "The shortcut '{}' could not be registered: {}",
@@ -156,17 +228,112 @@ impl ListenerError {
         }
     }
 
+    fn taken(description: &str) -> Self {
+        Self::Taken(crate::i18n::tf(
+            "The shortcut '{}' is already registered by Windows or another application.",
+            &[&description],
+        ))
+    }
+
     /// The verdict of the installer's startup check. A taken shortcut says nothing about the
     /// new version, and a rollback for it would keep the user from ever updating.
     pub fn tolerate_taken(self) -> Result<(), Self> {
         match self {
-            Self::Taken(message) => {
-                crate::diagnostics::record("health check", &message);
+            Self::Taken(_) => {
+                crate::diagnostics::record("health check", "The saved shortcut is taken.");
                 Ok(())
             }
             failed => Err(failed),
         }
     }
+}
+
+/// What the shortcut listener of this process does, for Settings.
+struct Listener {
+    running: Option<HotkeyConfig>,
+    /// The shortcut that could not be started last, and why.
+    refused: Option<(HotkeyConfig, ListenerError)>,
+}
+
+static LISTENER: Mutex<Listener> = Mutex::new(Listener {
+    running: None,
+    refused: None,
+});
+
+fn listener() -> MutexGuard<'static, Listener> {
+    match LISTENER.lock() {
+        Ok(listener) => listener,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Notes the outcome of starting the listener for `shortcut`.
+fn listener_started(shortcut: HotkeyConfig, error: Option<ListenerError>) {
+    let mut listener = listener();
+    match error {
+        Some(error) => listener.refused = Some((shortcut, error)),
+        None => {
+            if listener
+                .refused
+                .as_ref()
+                .is_some_and(|(refused, _)| *refused == shortcut)
+            {
+                listener.refused = None;
+            }
+            listener.running = Some(shortcut);
+        }
+    }
+}
+
+fn listener_stopped() {
+    listener().running = None;
+}
+
+/// Whether the listener runs with this shortcut now.
+pub fn is_running(shortcut: &HotkeyConfig) -> bool {
+    listener().running.as_ref() == Some(shortcut)
+}
+
+/// Why the `saved` shortcut does not start captures and what to do about it; `None` while it does,
+/// and in a process that never started a listener.
+fn inactive_note(saved: &HotkeyConfig) -> Option<String> {
+    let listener = listener();
+    let (refused, error) = listener.refused.as_ref()?;
+    if listener.running.as_ref() == Some(saved) {
+        return None;
+    }
+    if refused != saved {
+        return Some(
+            crate::i18n::t(
+                "This shortcut is not active. Save to start it; until then, capture from the tray icon.",
+            )
+            .to_string(),
+        );
+    }
+    // Composed again for a taken shortcut, so that it follows a language change.
+    let reason = match error {
+        ListenerError::Taken(_) => ListenerError::taken(&saved.description).to_string(),
+        ListenerError::Failed(message) => message.clone(),
+    };
+    Some(match &listener.running {
+        Some(running) => crate::i18n::tf(
+            "Not active: {} This session captures with {}. Save to try again.",
+            &[&reason, &running.description],
+        ),
+        None => crate::i18n::tf(
+            "Not active: {} Capture from the tray icon, or save to try again.",
+            &[&reason],
+        ),
+    })
+}
+
+/// What Settings says under the `shown` shortcut: that the `saved` one is not active, or what is
+/// wrong with it although it works.
+pub fn shortcut_note(shown: &HotkeyConfig, saved: &HotkeyConfig) -> Option<String> {
+    (shown == saved)
+        .then(|| inactive_note(saved))
+        .flatten()
+        .or_else(|| typing_problem(shown))
 }
 
 static SETTINGS_SAVED: AtomicBool = AtomicBool::new(false);
@@ -209,9 +376,11 @@ pub fn settings_path() -> Option<PathBuf> {
 // Windows Registry Fix for PrintScreen & Snipping Tool
 // -----------------------------------------------------------------------------
 
-pub fn is_windows_snipping_tool_disabled() -> bool {
+/// The stored state of the Windows option that opens the Snipping Tool with PrintScreen (1 = on);
+/// `None` until someone changed it.
+fn print_screen_value() -> Option<u32> {
     use windows::Win32::System::Registry::*;
-    let mut value = 1u32;
+    let mut value = 0u32;
     let mut size = 4u32;
     let read = unsafe {
         RegGetValueW(
@@ -225,7 +394,47 @@ pub fn is_windows_snipping_tool_disabled() -> bool {
         )
     }
     .is_ok();
-    read && value == 0
+    read.then_some(value)
+}
+
+pub fn is_windows_snipping_tool_disabled() -> bool {
+    print_screen_value() == Some(0)
+}
+
+/// What Settings offers about the Windows option that opens the Snipping Tool with PrintScreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintScreenOption {
+    /// The option does not compete with the shortcut.
+    Hidden,
+    /// It is on and competes with a PrintScreen shortcut.
+    TurnOff,
+    /// Someone switched it off, isolmaSS or the user.
+    TurnOn,
+}
+
+/// The offer for a shortcut with the key `vk`, given the stored `value` of the option and the
+/// Windows `build`. Windows 11 has the option on until it is changed, Windows 10 off.
+fn print_screen_offer(vk: u32, value: Option<u32>, build: Option<u32>) -> PrintScreenOption {
+    let on = match value {
+        Some(value) => value != 0,
+        None => build.is_some_and(|build| build >= 22_000),
+    };
+    if on && vk == VK_SNAPSHOT.0 as u32 {
+        PrintScreenOption::TurnOff
+    } else if value == Some(0) {
+        PrintScreenOption::TurnOn
+    } else {
+        PrintScreenOption::Hidden
+    }
+}
+
+/// What to offer while Settings shows `shortcut`.
+pub fn print_screen_option(shortcut: &HotkeyConfig) -> PrintScreenOption {
+    print_screen_offer(
+        shortcut.vk,
+        print_screen_value(),
+        crate::theme::read_build_number(),
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -234,8 +443,8 @@ pub fn is_windows_snipping_tool_disabled() -> bool {
 
 pub const WM_OVERLAY_KEYDOWN: u32 = WM_USER + 201;
 pub const WM_OVERLAY_CHAR: u32 = WM_USER + 202;
-/// Posted to the Settings window while it records a shortcut when the running
-/// shortcut is pressed: `wparam` is the virtual key, `lparam` the `MOD_*` bits.
+/// Posted to the Settings window while it records a shortcut for a press that the hook took:
+/// `wparam` is the virtual key, `lparam` the `MOD_*` bits.
 pub const WM_RECORD_HOTKEY: u32 = WM_USER + 203;
 
 struct HookState {
@@ -263,6 +472,8 @@ static HELD_KEY: AtomicU32 = AtomicU32::new(0);
 /// Its auto-repeat and release are taken too, so no other window sees half a key press.
 static CLAIMED_KEYS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static RECORDING_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The key of the last recorded press until it is released, 0 for none.
+static RECORDED_KEY: AtomicU32 = AtomicU32::new(0);
 
 /// The word of [`CLAIMED_KEYS`] and the bit in it that belong to `vk`.
 fn claim_of(vk: u32) -> (&'static AtomicU32, u32) {
@@ -288,12 +499,42 @@ fn end_claim(vk: u32) -> bool {
 }
 
 /// Names the window that is recording a new shortcut, or `None` when it stops.
-/// The running shortcut is registered with the system (and swallowed by the
-/// hook), so it never arrives as a key message; while a window records, the
-/// hook posts it [`WM_RECORD_HOTKEY`] instead of triggering a capture. The key
-/// stays swallowed, so the Snipping Tool does not open mid-recording.
+/// Shortcuts that are registered with the system, by isolmaSS or by any other
+/// program, never arrive as key messages; while a window records, the hook
+/// posts it [`WM_RECORD_HOTKEY`] for them. The key stays swallowed, so neither
+/// a capture nor the Snipping Tool starts mid-recording.
 pub fn set_recording_window(window: Option<HWND>) {
     RECORDING_WINDOW.store(window.map_or(0, |hwnd| hwnd.0 as isize), Ordering::SeqCst);
+}
+
+/// Whether the hook hands a press to the window that records: everything that can be a shortcut.
+/// Windows opens the Start menu when it sees no key go down while Win is held, so of the
+/// combinations with Win only `running`, which the hook takes at any time, and PrintScreen, which
+/// reaches no window by itself, are handed over.
+fn is_recordable(modifiers: u32, vk: u32, running: bool) -> bool {
+    let may_take = running || modifiers & MOD_WIN.0 == 0 || vk == VK_SNAPSHOT.0 as u32;
+    may_take && shortcut_description(modifiers, vk).is_some()
+}
+
+/// Whether a window message of the tray means that the keyboard hook has to be installed again.
+/// Windows drops the hook without notice when its thread answers too late, which is likely while
+/// the computer goes to sleep or wakes up.
+pub fn hook_needs_renewal(message: u32, wparam: usize) -> bool {
+    matches!(
+        (message, wparam as u32),
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) | (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK)
+    )
+}
+
+/// Forgets which keys are held down. Their release goes unseen while no hook is installed, and the
+/// next press would then count as auto-repeat and start nothing.
+fn forget_held_keys() {
+    SNAPSHOT_HANDLED.store(false, Ordering::SeqCst);
+    HELD_KEY.store(0, Ordering::SeqCst);
+    for keys in &CLAIMED_KEYS {
+        keys.store(0, Ordering::SeqCst);
+    }
+    RECORDED_KEY.store(0, Ordering::SeqCst);
 }
 
 static OVERLAY_SUSPENSIONS: AtomicU32 = AtomicU32::new(0);
@@ -503,6 +744,8 @@ fn take_press(vk: u32, current_mods: u32, foreground: HWND) -> bool {
 }
 
 /// Core processing logic for low-level keyboard hook callback.
+/// While Settings records a shortcut, every press that can be one goes to its window instead.
+///
 /// When the keystroke matches target VK and target modifiers:
 /// - Consumes / swallows the keystroke with LRESULT(1) so Windows Snipping Tool never receives it.
 /// - Dispatches the capture trigger event on initial keydown.
@@ -531,6 +774,30 @@ pub unsafe fn process_keyboard_hook(
     let target_vk = TARGET_VK.load(Ordering::Relaxed);
     let target_mods = TARGET_MODS.load(Ordering::Relaxed);
     let is_target = target_vk != 0 && kb.vkCode == target_vk;
+    let mods_match = current_mods == (target_mods & !MOD_NOREPEAT.0);
+
+    // A recorded press ends the recording at once. It stays swallowed until it is released, so
+    // that its auto-repeat reaches neither Windows nor the shortcut.
+    if kb.vkCode != 0 && RECORDED_KEY.load(Ordering::SeqCst) == kb.vkCode {
+        if is_up {
+            RECORDED_KEY.store(0, Ordering::SeqCst);
+        }
+        return LRESULT(1);
+    }
+    let recording = RECORDING_WINDOW.load(Ordering::SeqCst);
+    if recording != 0 && is_down && is_recordable(current_mods, kb.vkCode, is_target && mods_match)
+    {
+        RECORDED_KEY.store(kb.vkCode, Ordering::SeqCst);
+        let _ = unsafe {
+            PostMessageW(
+                HWND(recording as *mut _),
+                WM_RECORD_HOTKEY,
+                WPARAM(kb.vkCode as usize),
+                LPARAM(current_mods as isize),
+            )
+        };
+        return LRESULT(1);
+    }
 
     if is_up {
         let _ = HELD_KEY.compare_exchange(kb.vkCode, 0, Ordering::SeqCst, Ordering::SeqCst);
@@ -580,22 +847,10 @@ pub unsafe fn process_keyboard_hook(
         return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     }
 
-    let mods_match = current_mods == (target_mods & !MOD_NOREPEAT.0);
-
     if is_down {
         if mods_match {
             let was_down = SNAPSHOT_HANDLED.swap(true, Ordering::SeqCst);
-            let recording = RECORDING_WINDOW.load(Ordering::SeqCst);
-            if !was_down && recording != 0 {
-                let _ = unsafe {
-                    PostMessageW(
-                        HWND(recording as *mut _),
-                        WM_RECORD_HOTKEY,
-                        WPARAM(kb.vkCode as usize),
-                        LPARAM(current_mods as isize),
-                    )
-                };
-            } else if !was_down {
+            if !was_down {
                 // First keydown: dispatch capture event to listener channel
                 let event_tx = hook_state().as_ref().map(|state| state.event_tx.clone());
                 if let Some(tx) = event_tx {
@@ -755,6 +1010,273 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_gets_printscreen_and_shortcuts_of_other_programs() {
+        const PRINT_SCREEN: u32 = VK_SNAPSHOT.0 as u32;
+        let hook = HookTest::start();
+        let received = hook.listen();
+        let window = TestWindow::new();
+        // The shortcut that runs is another one.
+        TARGET_VK.store(F9, Ordering::SeqCst);
+        TARGET_MODS.store(MOD_CONTROL.0 | MOD_NOREPEAT.0, Ordering::SeqCst);
+        for (vk, mods) in [
+            (PRINT_SCREEN, 0),
+            (PRINT_SCREEN, MOD_WIN.0),
+            (0x4B, MOD_CONTROL.0 | MOD_SHIFT.0),
+            (F9, MOD_CONTROL.0),
+        ] {
+            set_recording_window(Some(window.0));
+            assert_eq!(hook.send(vk, WM_KEYDOWN, mods), LRESULT(1), "{vk:#x}");
+            let press = window
+                .take(WM_RECORD_HOTKEY)
+                .expect("the window gets the press");
+            assert_eq!((press.wParam.0, press.lParam.0 as u32), (vk as usize, mods));
+
+            // The window takes it and stops recording while the key is still held.
+            set_recording_window(None);
+            assert_eq!(
+                hook.send(vk, WM_KEYDOWN, mods),
+                LRESULT(1),
+                "auto-repeat opens no Snipping Tool"
+            );
+            assert_eq!(hook.send(vk, WM_KEYUP, 0), LRESULT(1), "{vk:#x}");
+            assert!(window.take(WM_RECORD_HOTKEY).is_none());
+        }
+        assert!(received.try_recv().is_err(), "recording captures nothing");
+
+        // Released, the keys have their usual meaning again.
+        assert_ne!(hook.send(PRINT_SCREEN, WM_KEYDOWN, 0), LRESULT(1));
+        assert_eq!(hook.send(F9, WM_KEYDOWN, MOD_CONTROL.0), LRESULT(1));
+        assert!(received.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_recording_leaves_keys_alone_that_cannot_be_a_shortcut() {
+        const TAB: u32 = 0x09;
+        const E: u32 = 0x45;
+        let hook = HookTest::start();
+        let window = TestWindow::new();
+        set_recording_window(Some(window.0));
+        for (vk, mods, name) in [
+            (TAB, 0, "Tab moves the focus"),
+            (E, 0, "a letter without a modifier"),
+            (F9, 0, "a function key without a modifier"),
+            (VK_CONTROL.0.into(), MOD_CONTROL.0, "a modifier alone"),
+            (E, MOD_WIN.0, "Windows keeps its own shortcuts"),
+            (ESCAPE, 0, "Esc cancels in the window"),
+        ] {
+            assert_ne!(hook.send(vk, WM_KEYDOWN, mods), LRESULT(1), "{name}");
+            assert_ne!(hook.send(vk, WM_KEYUP, mods), LRESULT(1), "{name}");
+        }
+        assert!(window.take(WM_RECORD_HOTKEY).is_none());
+
+        TARGET_VK.store(E, Ordering::SeqCst);
+        TARGET_MODS.store(MOD_WIN.0 | MOD_NOREPEAT.0, Ordering::SeqCst);
+        assert_eq!(hook.send(E, WM_KEYDOWN, MOD_WIN.0), LRESULT(1));
+        assert!(
+            window.take(WM_RECORD_HOTKEY).is_some(),
+            "the running shortcut can be recorded again"
+        );
+    }
+
+    #[test]
+    fn the_hook_is_renewed_after_sleep_and_unlock_only() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PBT_APMPOWERSTATUSCHANGE, PBT_APMSUSPEND, WM_TIMER, WTS_SESSION_LOCK,
+        };
+        let renews = |message: u32, event: u32| hook_needs_renewal(message, event as usize);
+        assert!(renews(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC));
+        assert!(renews(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK));
+        assert!(!renews(WM_POWERBROADCAST, PBT_APMSUSPEND));
+        assert!(!renews(WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE));
+        assert!(!renews(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK));
+        assert!(!renews(WM_TIMER, PBT_APMRESUMEAUTOMATIC));
+    }
+
+    #[test]
+    fn a_release_missed_by_a_dropped_hook_does_not_cost_the_next_press() {
+        let hook = HookTest::start();
+        let received = hook.listen();
+        let mods = MOD_CONTROL.0 | MOD_ALT.0;
+        TARGET_VK.store(F9, Ordering::SeqCst);
+        TARGET_MODS.store(mods | MOD_NOREPEAT.0, Ordering::SeqCst);
+        assert_eq!(hook.send(F9, WM_KEYDOWN, mods), LRESULT(1));
+        assert!(received.try_recv().is_ok());
+        assert_eq!(hook.send(F9, WM_KEYDOWN, mods), LRESULT(1));
+        assert!(received.try_recv().is_err(), "still held");
+
+        forget_held_keys();
+        assert_eq!(hook.send(F9, WM_KEYDOWN, mods), LRESULT(1));
+        assert!(received.try_recv().is_ok(), "a new press captures");
+    }
+
+    #[test]
+    fn pressed_keys_are_named_as_the_shortcuts_they_parse_to() {
+        let all = PRESSED_MODIFIERS;
+        for (modifiers, vk, text) in [
+            (0, VK_SNAPSHOT.0 as u32, "PrintScreen"),
+            (MOD_SHIFT.0, VK_SNAPSHOT.0 as u32, "Shift+PrintScreen"),
+            (MOD_CONTROL.0, 0x30, "Ctrl+0"),
+            (MOD_ALT.0, 0x5A, "Alt+Z"),
+            (MOD_WIN.0, 0x70, "Win+F1"),
+            (all, 0x87, "Ctrl+Alt+Shift+Win+F24"),
+        ] {
+            assert_eq!(shortcut_description(modifiers, vk).as_deref(), Some(text));
+            let parsed = HotkeyConfig::from_str(text).expect(text);
+            assert_eq!(
+                (parsed.vk, parsed.modifiers),
+                (vk, modifiers | MOD_NOREPEAT.0)
+            );
+        }
+        for (modifiers, vk) in [(0, 0x41), (0, 0x70), (MOD_CONTROL.0, 0x0D), (all, 0x88)] {
+            assert_eq!(shortcut_description(modifiers, vk), None, "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn shortcuts_that_type_or_edit_text_are_refused() {
+        let refusal = |text: &str| refused_shortcut(&HotkeyConfig::from_str(text).expect(text));
+        for text in ["Shift+A", "Shift+7"] {
+            let reason = refusal(text).expect("a capital letter or a sign");
+            assert!(reason.contains(text), "{reason}");
+            assert_ne!(Some(reason), refusal("Ctrl+C"), "it says why");
+        }
+        for text in [
+            "Ctrl+C",
+            "Ctrl+Z",
+            "Alt+F4",
+            "Ctrl+Alt+Q",
+            "Ctrl+Alt+Shift+4",
+        ] {
+            assert!(refusal(text).is_some(), "{text}");
+        }
+        for text in [
+            "PrintScreen",
+            "Shift+PrintScreen",
+            "Shift+F5",
+            "Ctrl+Shift+A",
+            "Alt+Shift+4",
+            "Ctrl+Alt+F9",
+            "Ctrl+Alt+Win+Q",
+        ] {
+            assert_eq!(refusal(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_saved_shortcut_that_types_a_character_still_loads_and_is_explained() {
+        let _serial = lock(&HOOK_TEST_LOCK);
+        let _sandbox = Sandbox::new("hotkey_shift_letter");
+        let hotkey = HotkeyConfig::from_str("Shift+A").unwrap();
+        crate::settings::Settings {
+            hotkey: hotkey.clone(),
+            ..crate::settings::Settings::default()
+        }
+        .save()
+        .expect("save");
+        assert_eq!(HotkeyConfig::load().unwrap(), hotkey);
+        listener_started(hotkey.clone(), None);
+        let note = shortcut_note(&hotkey, &hotkey).expect("an explanation");
+        assert!(note.contains("Shift+A"), "{note}");
+        listener_stopped();
+        assert_eq!(
+            shortcut_note(&HotkeyConfig::default(), &hotkey),
+            None,
+            "a new choice needs none"
+        );
+    }
+
+    #[test]
+    fn settings_explain_a_saved_shortcut_that_is_not_active() {
+        let _serial = lock(&HOOK_TEST_LOCK);
+        let _sandbox = Sandbox::new("hotkey_inactive");
+        let saved = HotkeyConfig::from_str("Ctrl+Shift+K").unwrap();
+        let other = HotkeyConfig::from_str("Ctrl+Shift+L").unwrap();
+        let fallback = HotkeyConfig::fallback();
+        let note = |shown: &HotkeyConfig| shortcut_note(shown, &saved);
+        *listener() = Listener {
+            running: None,
+            refused: None,
+        };
+        assert_eq!(note(&saved), None, "no listener, as with --capture-once");
+
+        listener_started(saved.clone(), None);
+        assert!(is_running(&saved) && !is_running(&other));
+        assert_eq!(note(&saved), None);
+
+        // Taken by another program at the next start, first without and then with the fallback.
+        listener_stopped();
+        listener_started(saved.clone(), Some(ListenerError::taken("Ctrl+Shift+K")));
+        assert!(!is_running(&saved));
+        let alone = note(&saved).expect("why it is not active");
+        assert!(
+            alone.contains("'Ctrl+Shift+K' is already registered"),
+            "{alone}"
+        );
+        assert!(alone.contains("tray icon"), "{alone}");
+        listener_started(fallback.clone(), None);
+        let session = note(&saved).expect("why it is not active");
+        assert!(session.contains("captures with Ctrl+Shift+S"), "{session}");
+        assert_eq!(note(&other), None, "a new choice is not active yet");
+
+        // The language can change while Settings is open.
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::Turkish);
+        let turkish = note(&saved).expect("why it is not active");
+        assert!(!turkish.contains("already registered"), "{turkish}");
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::English);
+
+        // The other program is closed and the user saves again.
+        listener_stopped();
+        listener_started(saved.clone(), None);
+        assert_eq!(note(&saved), None);
+
+        let failure = ListenerError::Failed("no keyboard hook".into());
+        listener_started(saved.clone(), Some(failure));
+        listener_stopped();
+        let failed = note(&saved).expect("why it is not active");
+        assert!(failed.contains("no keyboard hook"), "{failed}");
+
+        // A refused change was given up without starting the previous shortcut again.
+        listener_started(other, Some(ListenerError::taken("Ctrl+Shift+L")));
+        let given_up = note(&saved).expect("it is not active");
+        assert!(!given_up.contains("Ctrl+Shift+L"), "{given_up}");
+
+        poison(&LISTENER);
+        listener_started(saved.clone(), None);
+        assert!(is_running(&saved), "a panic elsewhere does not end this");
+        LISTENER.clear_poison();
+        *listener() = Listener {
+            running: None,
+            refused: None,
+        };
+    }
+
+    #[test]
+    fn the_windows_printscreen_option_is_offered_when_it_competes_or_was_switched_off() {
+        use PrintScreenOption::{Hidden, TurnOff, TurnOn};
+        const PRINT_SCREEN: u32 = VK_SNAPSHOT.0 as u32;
+        const K: u32 = 0x4B;
+        let (windows_10, windows_11) = (Some(19_045), Some(22_631));
+        for (vk, value, build, offer, name) in [
+            (PRINT_SCREEN, Some(1), windows_10, TurnOff, "switched on"),
+            (PRINT_SCREEN, None, windows_11, TurnOff, "on by default"),
+            (PRINT_SCREEN, None, windows_10, Hidden, "off by default"),
+            (PRINT_SCREEN, None, None, Hidden, "an unknown Windows"),
+            (PRINT_SCREEN, Some(0), windows_11, TurnOn, "the way back"),
+            (K, Some(0), windows_11, TurnOn, "also for another key"),
+            (K, Some(1), windows_11, Hidden, "no competition"),
+            (K, None, windows_11, Hidden, "no competition by default"),
+        ] {
+            assert_eq!(print_screen_offer(vk, value, build), offer, "{name}");
+        }
+
+        let shortcut = HotkeyConfig::default();
+        assert_eq!(
+            print_screen_option(&shortcut) == TurnOn,
+            is_windows_snipping_tool_disabled()
+        );
+    }
+
+    #[test]
     fn recorder_shortcuts_require_supported_key_and_modifier() {
         for description in ["PrintScreen", "Ctrl+F24", "Alt+7", "Win+Shift+PrintScreen"] {
             assert!(
@@ -806,6 +1328,7 @@ mod tests {
             OVERLAY_OPENED_OVER.store(0, Ordering::SeqCst);
             WINDOWS_PANEL.store(false, Ordering::SeqCst);
             RECORDING_WINDOW.store(0, Ordering::SeqCst);
+            RECORDED_KEY.store(0, Ordering::SeqCst);
             HOOK_STATE.clear_poison();
             *hook_state() = None;
             crate::tray::capture_finished();

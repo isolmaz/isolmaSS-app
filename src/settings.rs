@@ -4,6 +4,7 @@ use crate::i18n::LanguagePreference;
 use crate::save::default_save_directory;
 use crate::theme::ThemePreference;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{
@@ -89,6 +90,12 @@ pub struct Settings {
     pub last_tool: ToolKind,
     /// New text gets a filled box behind it; older files without the key mean off.
     pub text_background: bool,
+    /// Starting with Windows was offered or switched on once; it is not offered again.
+    pub startup_offered: bool,
+    /// Stored values that this version cannot read, such as a tool of a newer one, by setting.
+    /// They go back into the file until the user chooses something else.
+    #[serde(skip)]
+    pub(crate) unread: Map<String, Value>,
 }
 
 impl Default for Settings {
@@ -115,8 +122,21 @@ impl Default for Settings {
             language: LanguagePreference::System,
             last_tool: ToolKind::default(),
             text_background: false,
+            startup_offered: false,
+            unread: Map::new(),
         }
     }
+}
+
+/// The settings as the JSON object of the file, without the values this version cannot read.
+fn to_fields(settings: &Settings) -> std::io::Result<Map<String, Value>> {
+    Ok(serde_json::from_value(serde_json::to_value(settings)?)?)
+}
+
+fn from_fields(fields: &Map<String, Value>) -> std::io::Result<Settings> {
+    let settings: Settings = serde_json::from_value(Value::Object(fields.clone()))?;
+    settings.validate()?;
+    Ok(settings)
 }
 
 impl Settings {
@@ -127,8 +147,9 @@ impl Settings {
 
     /// Loads settings, returning a user-visible warning when recovery was required.
     ///
-    /// A missing file yields defaults. Invalid content is preserved once under
-    /// the cross-process settings lock and then reset to defaults. Every other
+    /// A missing file yields defaults, and so does a single value that cannot be
+    /// used. A file that is not a JSON object at all is preserved once under the
+    /// cross-process settings lock and then reset to defaults. Every other
     /// read error (sharing violation, permissions, AV lock) is propagated
     /// unchanged and never causes a write over the existing file.
     pub fn load_with_warning() -> std::io::Result<(Self, Option<String>)> {
@@ -157,8 +178,9 @@ impl Settings {
                 std::fs::copy(&path, &backup).map_err(|copy_error| {
                     std::io::Error::new(
                         copy_error.kind(),
-                        format!(
-                            "settings.json is invalid ({error}) and could not be preserved before recovery: {copy_error}"
+                        crate::i18n::tf(
+                            "The settings file is damaged ({}) and could not be backed up: {}",
+                            &[&error, &copy_error],
                         ),
                     )
                 })?;
@@ -167,9 +189,9 @@ impl Settings {
                 defaults.save_to_path(&path).map_err(|save_error| {
                     std::io::Error::new(
                         save_error.kind(),
-                        format!(
-                            "settings.json is invalid but was preserved at {}; resetting it failed: {save_error}",
-                            backup.display()
+                        crate::i18n::tf(
+                            "The settings file is damaged. A copy is at {}, but resetting the settings failed: {}",
+                            &[&backup.display(), &save_error],
                         ),
                     )
                 })?;
@@ -208,7 +230,7 @@ impl Settings {
             })?;
         std::fs::create_dir_all(parent)?;
 
-        let json = serde_json::to_vec_pretty(self)?;
+        let json = serde_json::to_vec_pretty(&self.to_stored()?)?;
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
@@ -251,38 +273,92 @@ impl Settings {
         if content.len() > 65_536 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "settings.json exceeds 64 KiB",
+                crate::i18n::t("The settings file is larger than 64 KiB."),
             ));
         }
-        let settings = serde_json::from_str::<Settings>(&content)
+        let stored = serde_json::from_str(&content)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        settings.validate()?;
+        Self::from_stored(stored)
+    }
+
+    /// Reads the stored values. One that this version cannot use costs only its own setting: that
+    /// takes its default, and the value is kept in `unread`, like settings this version does not
+    /// know.
+    fn from_stored(stored: Map<String, Value>) -> std::io::Result<Self> {
+        let mut unread = Map::new();
+        let mut settings = match from_fields(&stored) {
+            Ok(settings) => settings,
+            Err(_) => {
+                let mut usable = Map::new();
+                for (key, value) in &stored {
+                    usable.insert(key.clone(), value.clone());
+                    if from_fields(&usable).is_err() {
+                        usable.remove(key);
+                        unread.insert(key.clone(), value.clone());
+                    }
+                }
+                report_unusable(&unread);
+                from_fields(&usable)?
+            }
+        };
+        let known = to_fields(&settings)?;
+        unread.extend(
+            stored
+                .into_iter()
+                .filter(|(key, _)| !known.contains_key(key)),
+        );
+        settings.unread = unread;
         Ok(settings)
+    }
+
+    /// The content of the file: the settings, and what `unread` keeps for settings that still
+    /// have their default.
+    fn to_stored(&self) -> std::io::Result<Map<String, Value>> {
+        let mut fields = to_fields(self)?;
+        let defaults = to_fields(&Self::default())?;
+        for (key, value) in &self.unread {
+            if fields.get(key) == defaults.get(key) {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(fields)
     }
 
     pub fn validate(&self) -> std::io::Result<()> {
         let problem = if !(1..=64).contains(&self.default_thickness) {
-            Some("default_thickness must be between 1 and 64 pixels")
+            Some(crate::i18n::t(
+                "The line width must be between 1 and 64 pixels.",
+            ))
         } else if self.capture_delay_ms > 5_000 {
-            Some("capture_delay_ms must be between 0 and 5000")
+            Some(crate::i18n::t("The delay must not exceed 5 seconds."))
         } else if !(1..=100).contains(&self.jpeg_quality) {
-            Some("jpeg_quality must be between 1 and 100")
+            Some(crate::i18n::t(
+                "The JPEG quality must be between 1 and 100.",
+            ))
         } else if !self.save_directory.is_absolute()
             || self.save_directory.to_string_lossy().contains('\0')
         {
-            Some("save_directory must be an absolute Windows path without NUL characters")
+            Some(crate::i18n::t(
+                "The screenshots folder must be a full path that starts with a drive or a network share.",
+            ))
         } else if !self.hotkey.is_valid() {
-            Some("hotkey description, key and modifiers must describe the same supported shortcut")
-        } else if !valid_version(&self.skipped_update_version) {
-            Some("skipped_update_version must be a dotted numeric version")
-        } else if !valid_version(&self.announced_update_version) {
-            Some("announced_update_version must be a dotted numeric version")
+            Some(crate::i18n::t(
+                "The shortcut is not supported. Record another one.",
+            ))
+        } else if !valid_version(&self.skipped_update_version)
+            || !valid_version(&self.announced_update_version)
+        {
+            Some(crate::i18n::t(
+                "The remembered update version is not valid.",
+            ))
         } else if self
             .cloud_url
             .as_ref()
             .is_some_and(|url| !crate::cloudflare_setup::valid_cloud_origin(url))
         {
-            Some("cloud_url must be a plain HTTPS origin without a path, credentials, or fragment")
+            Some(crate::i18n::t(
+                "The Cloudflare address must be https:// and a host name, with nothing after it.",
+            ))
         } else {
             None
         };
@@ -297,20 +373,13 @@ impl Settings {
 
     /// Merge only editor preferences into the latest configuration, once per session.
     pub fn save_editor_preferences(&self) -> std::io::Result<()> {
-        let _lock = crate::instance::SettingsLock::acquire()?;
-        let path =
-            Self::config_path().ok_or_else(|| std::io::Error::other("APPDATA is unavailable"))?;
-        let mut latest = match Self::load_from_path(&path) {
-            Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(error) => return Err(error),
-        };
-        latest.default_color = self.default_color;
-        latest.last_custom_color = self.last_custom_color;
-        latest.default_thickness = self.default_thickness;
-        latest.last_tool = self.last_tool;
-        latest.text_background = self.text_background;
-        latest.save_to_path(&path)
+        Self::change_stored(|latest| {
+            latest.default_color = self.default_color;
+            latest.last_custom_color = self.last_custom_color;
+            latest.default_thickness = self.default_thickness;
+            latest.last_tool = self.last_tool;
+            latest.text_background = self.text_background;
+        })
     }
 
     /// Update dismissal merges into the latest on-disk preferences under the settings lock.
@@ -334,10 +403,19 @@ impl Settings {
         Ok(true)
     }
 
+    /// Whether to offer Start with Windows: once, and only while it is off.
+    pub fn startup_offer_due(&self) -> bool {
+        !self.start_with_windows && !self.startup_offered
+    }
+
+    /// Remembers that Start with Windows was offered.
+    pub fn mark_startup_offered() -> std::io::Result<()> {
+        Self::change_stored(|latest| latest.startup_offered = true)
+    }
+
     fn change_stored(change: impl FnOnce(&mut Self)) -> std::io::Result<()> {
         let _lock = crate::instance::SettingsLock::acquire()?;
-        let path =
-            Self::config_path().ok_or_else(|| std::io::Error::other("APPDATA is unavailable"))?;
+        let path = Self::config_path().ok_or_else(no_config_path)?;
         let mut latest = match Self::load_from_path(&path) {
             Ok(value) => value,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -349,8 +427,8 @@ impl Settings {
 
     /// Takes over the values that others write straight to the file while this copy is in use:
     /// the Cloudflare window its address, the update prompt and the upload card the versions they
-    /// dealt with. A file that is missing or was just reset says nothing about them, so they stay
-    /// as they are.
+    /// dealt with, the startup offer that it was made, a newer version what this one cannot read.
+    /// A file that is missing or was just reset says nothing about them, so they stay as they are.
     pub fn adopt_stored_elsewhere(&mut self) -> std::io::Result<()> {
         if !Self::config_path().map_or(Ok(false), |path| path.try_exists())? {
             return Ok(());
@@ -363,6 +441,8 @@ impl Settings {
                 self.skipped_update_version = stored.skipped_update_version;
                 self.announced_update_version = stored.announced_update_version;
                 self.announced_worker_version = stored.announced_worker_version;
+                self.startup_offered = stored.startup_offered || stored.start_with_windows;
+                self.unread = stored.unread;
             }
         }
         Ok(())
@@ -374,6 +454,8 @@ impl Settings {
     pub fn save_merged(&mut self) -> std::io::Result<()> {
         let _lock = crate::instance::SettingsLock::acquire()?;
         self.adopt_stored_elsewhere()?;
+        // Whoever switched it on once needs no offer after switching it off again.
+        self.startup_offered |= self.start_with_windows;
         self.save()
     }
 
@@ -382,8 +464,7 @@ impl Settings {
     /// the file.
     pub fn save_cloud_url(url: Option<String>) -> std::io::Result<()> {
         let _lock = crate::instance::SettingsLock::acquire()?;
-        let path =
-            Self::config_path().ok_or_else(|| std::io::Error::other("APPDATA is unavailable"))?;
+        let path = Self::config_path().ok_or_else(no_config_path)?;
         Self::set_cloud_url_at(&path, url)
     }
 
@@ -398,13 +479,7 @@ impl Settings {
     }
 
     fn save_to_config_path(&self, path: Option<&std::path::Path>) -> std::io::Result<()> {
-        let path = path.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "cannot save settings: %APPDATA% is unavailable",
-            )
-        })?;
-        self.save_to_path(path)
+        self.save_to_path(path.ok_or_else(no_config_path)?)
     }
 
     /// Saves settings to disk as formatted JSON.
@@ -418,12 +493,33 @@ impl Settings {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "save_directory exists and is not a directory",
+                crate::i18n::t("The screenshots folder is a file. Choose a folder."),
             ));
         }
         let path = Self::config_path();
         self.save_to_config_path(path.as_deref())
     }
+}
+
+fn no_config_path() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        crate::i18n::t("Settings cannot be saved because %APPDATA% is unavailable."),
+    )
+}
+
+/// Logs which settings fell back to their default. Once is enough: the file is read for every
+/// capture.
+fn report_unusable(unread: &Map<String, Value>) {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        let names: Vec<&str> = unread.keys().map(String::as_str).collect();
+        let message = format!(
+            "Defaults replace stored values this version cannot use: {}",
+            names.join(", ")
+        );
+        crate::diagnostics::record("settings", &message);
+    });
 }
 
 /// Whether a remembered release version is absent or a dotted number of sane length.
@@ -605,22 +701,8 @@ mod tests {
             .save_to_config_path(None)
             .expect_err("a missing config path should prevent saving");
         assert_eq!(missing_path_error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(
-            missing_path_error.to_string(),
-            "cannot save settings: %APPDATA% is unavailable"
-        );
+        assert_eq!(missing_path_error.to_string(), no_config_path().to_string());
 
-        for (key, value) in [
-            ("default_thickness", serde_json::json!(-1)),
-            ("capture_delay_ms", serde_json::json!(6000)),
-            ("jpeg_quality", serde_json::json!(0)),
-            ("save_directory", serde_json::json!("")),
-        ] {
-            let mut invalid = serde_json::to_value(&defaults).unwrap();
-            invalid[key] = value;
-            std::fs::write(&temp_file, serde_json::to_vec(&invalid).unwrap()).unwrap();
-            assert!(Settings::load_from_path(&temp_file).is_err(), "{key}");
-        }
         std::fs::write(&temp_file, " ".repeat(65_537)).unwrap();
         assert!(Settings::load_from_path(&temp_file).is_err());
         assert!(crate::hotkey::HotkeyConfig::from_str("Ctrl+A+B").is_none());
@@ -651,6 +733,8 @@ mod tests {
             language: LanguagePreference::Turkish,
             last_tool: ToolKind::Arrow,
             text_background: true,
+            startup_offered: true,
+            unread: Map::new(),
         }
     }
 
@@ -762,7 +846,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert_eq!(
             error.to_string(),
-            "cannot save settings: %APPDATA% is unavailable"
+            "Settings cannot be saved because %APPDATA% is unavailable."
         );
     }
 
@@ -809,14 +893,11 @@ mod tests {
         );
 
         // A later corruption replaces the single backup instead of adding another.
-        write_stored(&sandbox, br#"{"default_thickness": 1000}"#);
+        write_stored(&sandbox, br#"["png"]"#);
         let (settings, warning) = Settings::load_with_warning().expect("recovered again");
         assert_eq!(settings, Settings::default());
         assert!(warning.is_some());
-        assert_eq!(
-            std::fs::read(&backup).unwrap(),
-            br#"{"default_thickness": 1000}"#
-        );
+        assert_eq!(std::fs::read(&backup).unwrap(), br#"["png"]"#);
         assert_eq!(
             names(path.parent().unwrap()),
             ["settings.corrupt.json", "settings.json"]
@@ -826,6 +907,111 @@ mod tests {
         write_stored(&sandbox, b"42");
         assert_eq!(Settings::load().unwrap(), Settings::default());
         assert_eq!(std::fs::read(&backup).unwrap(), b"42");
+    }
+
+    /// Stores `settings` with some values replaced, as another version or a hand edit does.
+    fn store_with(sandbox: &Sandbox, settings: &Settings, values: &[(&str, Value)]) {
+        let mut stored = serde_json::to_value(settings).unwrap();
+        for (key, value) in values {
+            stored[*key] = value.clone();
+        }
+        write_stored(sandbox, &serde_json::to_vec(&stored).unwrap());
+    }
+
+    fn stored_value(sandbox: &Sandbox, key: &str) -> Value {
+        let content = std::fs::read(sandbox.settings_file()).unwrap();
+        serde_json::from_slice::<Value>(&content).unwrap()[key].clone()
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_used_costs_only_its_own_setting() {
+        let sandbox = Sandbox::new("settings_fallback");
+        let stored = custom_settings(&sandbox);
+        let defaults = to_fields(&Settings::default()).unwrap();
+        for (key, value) in [
+            // From a newer version.
+            ("last_tool", serde_json::json!("laser")),
+            ("save_format", serde_json::json!("avif")),
+            ("theme_preference", serde_json::json!("sepia")),
+            ("language", serde_json::json!("german")),
+            ("close_after_action", serde_json::json!("ask")),
+            // Out of range or damaged by hand.
+            ("default_thickness", serde_json::json!(1000)),
+            ("capture_delay_ms", serde_json::json!(6000)),
+            ("jpeg_quality", serde_json::json!(0)),
+            ("save_directory", serde_json::json!("shots")),
+            ("hotkey", serde_json::json!({ "vk": 1 })),
+            ("cloud_url", serde_json::json!("http://a.example.com")),
+        ] {
+            store_with(&sandbox, &stored, &[(key, value)]);
+            let (loaded, warning) = Settings::load_with_warning().expect(key);
+            assert_eq!(warning, None, "{key}: nothing is reset");
+            let mut expected = to_fields(&stored).unwrap();
+            expected.insert(key.into(), defaults[key].clone());
+            assert_eq!(to_fields(&loaded).unwrap(), expected, "{key}");
+        }
+        assert_eq!(
+            names(sandbox.settings_file().parent().unwrap()),
+            ["settings.json"],
+            "no backup is needed"
+        );
+    }
+
+    #[test]
+    fn values_of_a_newer_version_survive_a_save() {
+        let sandbox = Sandbox::new("settings_newer");
+        let newer = [
+            ("last_tool", serde_json::json!("laser")),
+            ("save_format", serde_json::json!("avif")),
+            ("scroll_capture", serde_json::json!({ "speed": 3 })),
+        ];
+        store_with(&sandbox, &custom_settings(&sandbox), &newer);
+
+        // Settings writes a copy it took over earlier, the editor merges into the file.
+        let mut open = Settings {
+            unread: Map::new(),
+            ..Settings::load().unwrap()
+        };
+        open.default_thickness = 21;
+        open.save_merged().expect("save");
+        Settings::skip_update_version("4.0").expect("merge");
+        for (key, value) in &newer {
+            assert_eq!(stored_value(&sandbox, key), *value, "{key}");
+        }
+        assert_eq!(stored_value(&sandbox, "default_thickness"), 21);
+
+        // What the user chooses here counts, and leaves the other values alone.
+        open.save_format = SaveFormat::Jpeg;
+        open.save_merged().expect("save");
+        assert_eq!(stored_value(&sandbox, "save_format"), "jpeg");
+        assert_eq!(stored_value(&sandbox, "last_tool"), "laser");
+        assert_eq!(Settings::load().unwrap().save_format, SaveFormat::Jpeg);
+    }
+
+    #[test]
+    fn starting_with_windows_is_offered_once_and_not_to_those_who_know_it() {
+        let _sandbox = Sandbox::new("settings_startup_offer");
+        let mut settings = Settings::default();
+        assert!(settings.startup_offer_due());
+        let mut outdated = settings.clone();
+        Settings::mark_startup_offered().expect("remember it");
+        settings = Settings::load().unwrap();
+        assert!(!settings.startup_offer_due());
+
+        // A window that was open meanwhile does not bring the offer back.
+        outdated.save_merged().expect("save");
+        assert!(!Settings::load().unwrap().startup_offer_due());
+
+        // Switched on without an offer, then off again.
+        let mut chosen = Settings {
+            start_with_windows: true,
+            ..Settings::default()
+        };
+        chosen.save().expect("a file of an older version");
+        assert!(!Settings::load().unwrap().startup_offer_due());
+        chosen.start_with_windows = false;
+        chosen.save_merged().expect("switched off");
+        assert!(!Settings::load().unwrap().startup_offer_due());
     }
 
     #[test]
@@ -904,9 +1090,8 @@ mod tests {
         std::fs::create_dir(path.with_extension("corrupt.json")).unwrap();
         let error = Settings::load_with_warning().expect_err("no backup, no reset");
         assert!(
-            error
-                .to_string()
-                .contains("could not be preserved before recovery"),
+            error.to_string().contains("is damaged (")
+                && error.to_string().contains("could not be backed up"),
             "{error}"
         );
         assert_eq!(
@@ -929,10 +1114,9 @@ mod tests {
         let backup = path.with_extension("corrupt.json");
         let error = Settings::load_with_warning().expect_err("the reset cannot replace the file");
         assert!(
-            error.to_string().contains(&format!(
-                "was preserved at {}; resetting it failed",
-                backup.display()
-            )),
+            error
+                .to_string()
+                .contains(&format!("A copy is at {}, but resetting", backup.display())),
             "{error}"
         );
         assert_eq!(std::fs::read(&backup).unwrap(), b"{ broken");
@@ -1189,7 +1373,7 @@ mod tests {
         sandbox.remove_appdata();
         for (name, operation) in &operations {
             let error = operation().expect_err(name);
-            assert_eq!(error.to_string(), "APPDATA is unavailable", "{name}");
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{name}");
         }
     }
 
@@ -1202,40 +1386,48 @@ mod tests {
 
         type Damage = fn(&mut Settings);
         let broken: [(&str, Damage); 13] = [
-            ("default_thickness", |s| s.default_thickness = 0),
-            ("default_thickness", |s| s.default_thickness = 65),
-            ("capture_delay_ms", |s| s.capture_delay_ms = 5_001),
-            ("jpeg_quality", |s| s.jpeg_quality = 0),
-            ("jpeg_quality", |s| s.jpeg_quality = 101),
-            ("save_directory", |s| {
+            ("line width", |s| s.default_thickness = 0),
+            ("line width", |s| s.default_thickness = 65),
+            ("delay", |s| s.capture_delay_ms = 5_001),
+            ("JPEG quality", |s| s.jpeg_quality = 0),
+            ("JPEG quality", |s| s.jpeg_quality = 101),
+            ("screenshots folder", |s| {
                 s.save_directory = PathBuf::from("shots")
             }),
-            ("save_directory", |s| {
+            ("screenshots folder", |s| {
                 s.save_directory = PathBuf::from("C:\\a\0b")
             }),
-            ("hotkey", |s| s.hotkey.vk = 0x4C),
-            ("skipped_update_version", |s| {
+            ("shortcut", |s| s.hotkey.vk = 0x4C),
+            ("update version", |s| {
                 s.skipped_update_version = Some("1.2.x".into())
             }),
-            ("skipped_update_version", |s| {
+            ("update version", |s| {
                 s.skipped_update_version = Some("9".repeat(33))
             }),
-            ("announced_update_version", |s| {
+            ("update version", |s| {
                 s.announced_update_version = Some("v1.2.3".into())
             }),
-            ("cloud_url", |s| {
+            ("Cloudflare address", |s| {
                 s.cloud_url = Some("http://a.example.com".into())
             }),
-            ("cloud_url", |s| {
+            ("Cloudflare address", |s| {
                 s.cloud_url = Some("https://a.example.com/x".into())
             }),
         ];
-        for (field, damage) in broken {
+        for (setting, damage) in broken {
             let mut settings = custom_settings(&sandbox);
             damage(&mut settings);
-            let error = settings.validate().expect_err(field);
-            assert_eq!(error.kind(), ErrorKind::InvalidData, "{field}");
-            assert!(error.to_string().contains(field), "{field}: {error}");
+            let error = settings.validate().expect_err(setting);
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{setting}");
+            assert!(error.to_string().contains(setting), "{setting}: {error}");
+            assert_eq!(
+                settings
+                    .save()
+                    .expect_err("an unusable value is not stored")
+                    .to_string(),
+                error.to_string()
+            );
         }
+        assert!(!sandbox.settings_file().exists());
     }
 }

@@ -1,7 +1,12 @@
 //! Shared Win32 lifetime and modal-loop rules. Child windows never quit the UI thread.
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
+
+pub mod focus;
+pub mod scroll;
+#[cfg(test)]
+pub(crate) mod test_dialog;
 
 /// The picker's 16 "Custom colors" slots, kept for the life of the process so
 /// colors the user adds are still there the next time it opens.
@@ -172,13 +177,15 @@ pub enum WindowKind {
     CloudSettings,
 }
 
-fn combo_dropped(target: HWND) -> bool {
-    if target.is_invalid() {
-        return false;
-    }
+/// Whether `window` is a native control of the class `name`.
+fn is_class(window: HWND, name: &str) -> bool {
     let mut class = [0u16; 16];
-    let length = unsafe { GetClassNameW(target, &mut class) }.max(0) as usize;
-    String::from_utf16_lossy(&class[..length]).eq_ignore_ascii_case("ComboBox")
+    let length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..length]).eq_ignore_ascii_case(name)
+}
+
+fn combo_dropped(target: HWND) -> bool {
+    is_class(target, "ComboBox")
         && unsafe { SendMessageW(target, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)) }.0 != 0
 }
 
@@ -208,9 +215,39 @@ fn tab_step(key: u32, ctrl: bool, shift: bool) -> Option<isize> {
     }
 }
 
+/// What the Settings and Cloudflare windows do alike: the focus goes back to the control that had
+/// it when the window is activated, and content that does not fit the screen scrolls. `Some` is the
+/// answer to a message that needs nothing else.
+pub fn dialog_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_ACTIVATE if (wparam.0 & 0xffff) as u32 == WA_INACTIVE => focus::remember(hwnd),
+        // The default answer to an activation focuses the bare window.
+        WM_SETFOCUS => {
+            focus::restore(hwnd);
+            return Some(LRESULT(0));
+        }
+        WM_NCDESTROY => focus::forget(hwnd),
+        // The window's own scroll bar sends no control handle.
+        WM_VSCROLL if lparam.0 == 0 => {
+            scroll::on_scroll_bar(hwnd, wparam);
+            return Some(LRESULT(0));
+        }
+        WM_MOUSEWHEEL if scroll::on_wheel(hwnd, wparam) => return Some(LRESULT(0)),
+        _ => {}
+    }
+    None
+}
+
+/// The DPI at which a dialog of `width` design pixels lays itself out and draws: the `dpi` of its
+/// window, enlarged by the Windows text size as far as the screen is wide enough.
+pub fn dialog_dpi(hwnd: HWND, dpi: u32, width: i32) -> u32 {
+    crate::theme::text_dpi(dpi.max(96), width, scroll::room(hwnd))
+}
+
 pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
     // Only dialogs show update results; nothing may open over the editor.
     let dialog = kind != WindowKind::Overlay;
+    let mut focused = HWND::default();
     let mut msg = MSG::default();
     while unsafe { IsWindow(hwnd).as_bool() } {
         let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
@@ -259,6 +296,17 @@ pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
                 }
                 continue;
             }
+            if scroll::on_key(hwnd, msg.hwnd, msg.wParam.0 as u32) {
+                continue;
+            }
+        }
+        if dialog
+            && msg.message == WM_MOUSEWHEEL
+            && !combo_dropped(msg.hwnd)
+            && scroll::takes_wheel(hwnd, msg.hwnd)
+        {
+            scroll::on_wheel(hwnd, msg.wParam);
+            continue;
         }
         if !dialog || !unsafe { IsDialogMessageW(hwnd, &msg).as_bool() } {
             unsafe {
@@ -267,6 +315,7 @@ pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
             }
         }
         if dialog && unsafe { IsWindow(hwnd).as_bool() } {
+            focused = scroll::follow_focus(hwnd, focused);
             crate::updater::poll(hwnd, false);
         }
     }
@@ -319,6 +368,16 @@ fn task_dialog(
 
 pub fn error(owner: HWND, title: &str, message: &str) {
     crate::diagnostics::record(title, message);
+    show_error(owner, title, message);
+}
+
+/// [`error`] for a message that names Cloudflare accounts: only the title is logged.
+pub fn private_error(owner: HWND, title: &str, message: &str) {
+    crate::diagnostics::record(title, "The message names accounts and is not logged.");
+    show_error(owner, title, message);
+}
+
+fn show_error(owner: HWND, title: &str, message: &str) {
     let _suspend = crate::hotkey::OverlayInputSuspension::new();
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();

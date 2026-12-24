@@ -1,8 +1,11 @@
 //! Local, bounded operational diagnostics. Never record pixels, typed text or keys.
+//! Addresses are taken out of every message; the caller leaves out what else is private.
 use std::io::Write;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+mod private;
+
 static WRITER: Mutex<()> = Mutex::new(());
 
 pub fn record(category: &str, message: &str) {
@@ -64,7 +67,7 @@ fn append(root: &Path, category: &str, message: &str) {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_secs());
-        let message: String = message
+        let message: String = private::masked(message)
             .chars()
             .take(2048)
             .map(|ch| if ch.is_control() { ' ' } else { ch })

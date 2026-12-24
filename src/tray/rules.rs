@@ -14,6 +14,8 @@ pub(super) enum NoticeAction {
     ShowFile(PathBuf),
     /// Open the prompt for this update.
     OfferUpdate(UpdateInfo),
+    /// Ask whether to start with Windows.
+    OfferStartup,
 }
 
 static CLICK_ACTION: Mutex<Option<NoticeAction>> = Mutex::new(None);

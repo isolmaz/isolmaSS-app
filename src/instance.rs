@@ -79,8 +79,9 @@ impl SettingsLock {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            return Err(std::io::Error::other(format!(
-                "could not lock isolmaSS settings for writing: {failure}"
+            return Err(std::io::Error::other(crate::i18n::tf(
+                "Could not lock the settings for writing: {}",
+                &[&failure],
             )));
         }
         unsafe {

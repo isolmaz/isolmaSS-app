@@ -5,6 +5,7 @@
 use crate::cloudflare_oauth::{self, Account, Authorization};
 use crate::cloudflare_setup::{self, LimitWarning};
 use crate::settings::Settings;
+use crate::ui::{focus, scroll};
 use model::{Image, ImageList, LIMITS, Task, limit_labels};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,7 +398,7 @@ fn place(hwnd: HWND, id: i32, (x, y, width, height): (i32, i32, i32, i32), dpi: 
             let _ = MoveWindow(
                 child,
                 scale(x, dpi),
-                scale(y, dpi),
+                scale(y, dpi) - scroll::offset(hwnd),
                 scale(width, dpi),
                 scale(height, dpi),
                 false,
@@ -783,7 +784,7 @@ fn layout(hwnd: HWND, state: &State) -> i32 {
     let footer = bottom + 8;
     let button_y = footer + (FOOTER - ROW - 2) / 2;
     if !state.guided() {
-        fit_status(hwnd, dpi, scale(footer, dpi));
+        fit_status(hwnd, dpi, scale(footer, dpi) - scroll::offset(hwnd));
     }
     place(hwnd, ID_CLOSE, (right - 100, button_y, 100, ROW + 2), dpi);
     unsafe {
@@ -795,24 +796,29 @@ fn layout(hwnd: HWND, state: &State) -> i32 {
 /// Measures the text rows again and resizes the dialog to the new content
 /// height; for text that changed after the first layout.
 fn relayout(hwnd: HWND, state: &State) {
-    let (width, height) = window_size(state.dpi, layout(hwnd, state));
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            width,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        // Children moved without repainting; the parent clips them.
-        let _ = RedrawWindow(
-            hwnd,
-            None,
-            None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-        );
+    fit_window(hwnd, state, scroll::Place::Keep);
+}
+
+/// Lays the dialog out and gives it the size its content needs.
+fn fit_window(hwnd: HWND, state: &State, place: scroll::Place) {
+    let height = layout(hwnd, state);
+    let content = (scale(WIDTH, state.dpi), scale(height, state.dpi));
+    scroll::resize(hwnd, content, place);
+}
+
+/// The scale for the content of the dialog on the screen it is on: the DPI, enlarged by the
+/// Windows text size.
+fn current_scale(hwnd: HWND) -> u32 {
+    crate::ui::dialog_dpi(hwnd, unsafe { GetDpiForWindow(hwnd) }, WIDTH)
+}
+
+/// Follows a changed Windows text size; a minimized dialog does when it is restored.
+fn follow_scale(hwnd: HWND, state: &mut State) {
+    let scale = current_scale(hwnd);
+    if !unsafe { IsIconic(hwnd) }.as_bool() && scale != state.dpi {
+        state.dpi = scale;
+        state.refresh_fonts(hwnd);
+        relayout(hwnd, state);
     }
 }
 
@@ -864,7 +870,7 @@ fn set_status(hwnd: HWND, text: &str) {
     // The footer status sits centred in its band; the guided page keeps a
     // fixed three-line area.
     if control(hwnd, ID_TAB_FIRST).is_some() {
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        let dpi = current_scale(hwnd);
         fit_status(hwnd, dpi, footer_top(hwnd, dpi));
     }
 }
@@ -891,9 +897,7 @@ fn sync_actions(hwnd: HWND, state: &State) {
         (ID_DELETE, selected),
     ] {
         if let Some(button) = control(hwnd, id) {
-            unsafe {
-                let _ = EnableWindow(button, enabled);
-            }
+            focus::set_enabled(hwnd, button, enabled);
         }
     }
 }
@@ -1527,12 +1531,14 @@ fn complete(hwnd: HWND, state: &mut State, completion: Completion) {
                     show_tab(hwnd, state);
                     refresh(hwnd, state);
                 }
-                Err(error) => show_failure(
-                    hwnd,
-                    crate::i18n::t("Could not update the Worker; see the message for details."),
-                    crate::i18n::t("Worker update"),
-                    &error,
-                ),
+                Err(error) => {
+                    set_status(
+                        hwnd,
+                        crate::i18n::t("Could not update the Worker; see the message for details."),
+                    );
+                    // It can name the user's Cloudflare accounts.
+                    crate::ui::private_error(hwnd, crate::i18n::t("Worker update"), &error);
+                }
             }
         }
         Completion::Refresh(Ok((stats, images))) => show_loaded(hwnd, state, &stats, &images),
@@ -1663,11 +1669,7 @@ fn finish_install(hwnd: HWND, state: &mut State, installed: cloudflare_oauth::In
 }
 
 fn footer_top(hwnd: HWND, dpi: u32) -> i32 {
-    let mut client = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut client);
-    }
-    client.bottom - scale(FOOTER, dpi)
+    scroll::content_bottom(hwnd) - scale(FOOTER, dpi)
 }
 
 fn in_footer(id: i32, state: &State) -> bool {
@@ -1770,13 +1772,13 @@ fn paint_surface(hwnd: HWND, state: &State, hdc: HDC) {
         let _ = GetClientRect(hwnd, &mut client);
         let _ = FillRect(hdc, &client, state.content_brush);
     }
-    let top = footer_top(hwnd, state.dpi);
+    let top = footer_top(hwnd, state.dpi).min(client.bottom);
     unsafe {
         let footer = RECT { top, ..client };
         let _ = FillRect(hdc, &footer, state.footer_brush);
     }
     let guided = state.guided();
-    let bar = scale(TAB_BAR, state.dpi);
+    let bar = scale(TAB_BAR, state.dpi) - scroll::offset(hwnd);
     crate::drawing::with_pen(hdc, PS_SOLID, 1, crate::theme::tokens().stroke, || unsafe {
         let _ = windows::Win32::Graphics::Gdi::Polyline(
             hdc,
@@ -1841,7 +1843,7 @@ fn image_row_parts(row: RECT, dpi: u32) -> RowParts {
 }
 
 /// Windows 11 list item for `WM_DRAWITEM` of the image list: text on the
-/// list's fill, a selected row on a rounded `subtle_hover` background with
+/// list's fill, a selected row on a rounded `selection` background with
 /// an accent pill, and the focus visual only while the list has the keyboard
 /// focus.
 fn draw_image_row(draw: &DRAWITEMSTRUCT, state: &State) {
@@ -1867,8 +1869,8 @@ fn draw_image_row(draw: &DRAWITEMSTRUCT, state: &State) {
                 parts.background.bottom,
             ),
             crate::drawing::corner_diameter(crate::theme::RADIUS_CONTROL, dpi),
-            tokens.subtle_hover,
-            tokens.subtle_hover,
+            tokens.selection,
+            tokens.selection,
         );
         crate::drawing::rounded(
             hdc,
@@ -1903,7 +1905,11 @@ fn draw_image_row(draw: &DRAWITEMSTRUCT, state: &State) {
             &mut text,
             &mut area,
             dpi,
-            tokens.text,
+            if selected {
+                tokens.selection_text
+            } else {
+                tokens.text
+            },
             crate::drawing::Align::Left,
         );
     }
@@ -1989,6 +1995,9 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(answer) = crate::ui::dialog_message(hwnd, msg, wparam, lparam) {
+        return answer;
+    }
     let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
     match msg {
         WM_ERASEBKGND if !pointer.is_null() => LRESULT(1),
@@ -2065,16 +2074,13 @@ unsafe extern "system" fn wnd_proc(
                 state.content_brush.0 as isize
             })
         }
-        WM_SETTINGCHANGE if !pointer.is_null() => {
+        // The theme, a contrast theme with its colors, or the text size.
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE if !pointer.is_null() => {
             crate::theme::invalidate_theme_cache();
             let state = unsafe { &mut *pointer };
             state.refresh_brushes();
             unsafe {
-                crate::theme::apply_window_theme(
-                    hwnd,
-                    crate::theme::theme() == crate::theme::Theme::Dark,
-                    false,
-                );
+                crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
                 let _ = RedrawWindow(
                     hwnd,
                     None,
@@ -2082,46 +2088,25 @@ unsafe extern "system" fn wnd_proc(
                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
                 );
             }
+            follow_scale(hwnd, state);
+            LRESULT(0)
+        }
+        WM_SIZE if !pointer.is_null() && wparam.0 == SIZE_RESTORED as usize => {
+            follow_scale(hwnd, unsafe { &mut *pointer });
             LRESULT(0)
         }
         WM_DPICHANGED if !pointer.is_null() => {
             let state = unsafe { &mut *pointer };
-            state.dpi = ((wparam.0 & 0xffff) as u32).max(96);
+            state.dpi = current_scale(hwnd);
             state.refresh_fonts(hwnd);
-            let height = layout(hwnd, state);
-            let (width, height) = window_size(state.dpi, height);
-            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let place = if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                scroll::Place::At(suggested.left, suggested.top)
+            } else {
                 // Still being set up: centre at the new size on the target monitor.
-                position(
-                    hwnd,
-                    state.owner,
-                    target_monitor(state.owner),
-                    width,
-                    height,
-                );
-            } else if lparam.0 != 0 {
-                let rect = unsafe { &*(lparam.0 as *const RECT) };
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        rect.left,
-                        rect.top,
-                        width,
-                        height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            }
-            unsafe {
-                // Children moved without repainting; the parent clips them.
-                let _ = RedrawWindow(
-                    hwnd,
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-                );
-            }
+                centered(state.owner, target_monitor(state.owner))
+            };
+            fit_window(hwnd, state, place);
             LRESULT(0)
         }
         crate::ui::WM_SWITCH_TAB if !pointer.is_null() => {
@@ -2406,25 +2391,6 @@ pub fn show_for_upload(current: &Settings) -> Result<Option<Settings>> {
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
-fn window_size(dpi: u32, client_height: i32) -> (i32, i32) {
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: scale(WIDTH, dpi),
-        bottom: scale(client_height, dpi),
-    };
-    unsafe {
-        let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
-            &mut rect,
-            STYLE,
-            false,
-            Default::default(),
-            dpi,
-        );
-    }
-    (rect.right - rect.left, rect.bottom - rect.top)
-}
-
 /// The monitor the dialog opens on: the owner's, or the one under the cursor.
 fn target_monitor(owner: Option<HWND>) -> HMONITOR {
     match owner {
@@ -2457,10 +2423,10 @@ fn work_area(monitor: HMONITOR) -> Option<RECT> {
 }
 
 /// Centres the dialog on its owner, or on the monitor under the cursor.
-fn position(hwnd: HWND, owner: Option<HWND>, monitor: HMONITOR, width: i32, height: i32) {
+fn centered(owner: Option<HWND>, monitor: HMONITOR) -> scroll::Place {
     let Some(work) = work_area(monitor) else {
         crate::diagnostics::record("cloudflare view", "Could not measure the work area.");
-        return;
+        return scroll::Place::Keep;
     };
     let mut anchor = work;
     if let Some(owner) = owner
@@ -2468,24 +2434,7 @@ fn position(hwnd: HWND, owner: Option<HWND>, monitor: HMONITOR, width: i32, heig
     {
         anchor = work;
     }
-    let height = height.min(work.bottom - work.top);
-    let x = ((anchor.left + anchor.right - width) / 2)
-        .clamp(work.left, (work.right - width).max(work.left));
-    let y = ((anchor.top + anchor.bottom - height) / 2)
-        .clamp(work.top, (work.bottom - height).max(work.top));
-    if let Err(error) = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-    } {
-        crate::diagnostics::record("cloudflare view", &error.to_string());
-    }
+    scroll::Place::Centered { anchor, work }
 }
 
 fn show_impl(
@@ -2558,23 +2507,16 @@ fn show_impl(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state.as_mut() as *mut State as isize);
     }
-    state.dpi = monitor_dpi(monitor)
-        .unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) })
-        .max(96);
+    let dpi = monitor_dpi(monitor).unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) });
+    state.dpi = crate::ui::dialog_dpi(hwnd, dpi, WIDTH);
     build_controls(hwnd, &state)?;
     state.refresh_fonts(hwnd);
     unsafe {
-        crate::theme::apply_window_theme(
-            hwnd,
-            crate::theme::theme() == crate::theme::Theme::Dark,
-            false,
-        );
+        crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
     }
-    let height = layout(hwnd, &state);
     show_tab(hwnd, &state);
     sync_actions(hwnd, &state);
-    let (width, height) = window_size(state.dpi, height);
-    position(hwnd, owner, monitor, width, height);
+    fit_window(hwnd, &state, centered(owner, monitor));
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }

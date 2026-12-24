@@ -1,10 +1,12 @@
 //! Compact native settings dialog in the Windows 11 style: a selector bar of
 //! tabs on top, label/control rows with toggle switches and native combo boxes
-//! per tab, and a footer band with the commit buttons. No scrolling.
-use crate::hotkey::HotkeyConfig;
+//! per tab, and a footer band with the commit buttons. It scrolls only when the
+//! screen is too low for all of it.
+use crate::hotkey::{HotkeyConfig, PrintScreenOption};
 use crate::i18n::LanguagePreference;
 use crate::settings::{PRESET_COLORS, SaveFormat, Settings};
 use crate::theme::ThemePreference;
+use crate::ui::{focus, scroll};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -21,6 +23,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
+
+mod layout;
+mod swatch;
+use layout::{EDIT_FRAME_INSET, FOOTER, NOTE, TAB_BAR, WIDTH};
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("isolmaSS_SettingsClass");
 /// Posted when another language is chosen: the window is rebuilt in it.
@@ -45,7 +51,9 @@ pub struct SettingsWindowState {
     tab: usize,
     recording_hotkey: bool,
     original_hotkey: HotkeyConfig,
+    print_screen: PrintScreenOption,
     updating_thickness: bool,
+    /// The scale of everything in the window: the DPI, enlarged by the Windows text size.
     dpi: u32,
     owner: Option<HWND>,
     font: HFONT,
@@ -116,12 +124,15 @@ const ID_OPEN_CLOUD: i32 = 110;
 const ID_CLOUD_STATUS: i32 = 111;
 const ID_CLOUD_NOTE: i32 = 112;
 const ID_VERSION: i32 = 113;
-/// Notes under a control: the shortcut recorder's rejection, the language
-/// hint and the line width hint.
+/// Notes under a control: what is wrong with the shortcut, the language hint,
+/// the line width hint and the PrintScreen option of Windows.
 const ID_HOTKEY_NOTE: i32 = 114;
 const ID_LANGUAGE_NOTE: i32 = 115;
 const ID_THICKNESS_NOTE: i32 = 116;
+const ID_PRINT_SCREEN_NOTE: i32 = 117;
 const ID_HOTKEY_RECORD: i32 = 200;
+/// Switches the PrintScreen option of Windows.
+const ID_PRINT_SCREEN: i32 = 201;
 const ID_COLOR_FIRST: i32 = 300;
 const ID_COLOR_LAST: i32 = ID_COLOR_FIRST + PALETTE.len() as i32 - 1;
 const ID_COLOR_CUSTOM: i32 = 330;
@@ -316,6 +327,8 @@ const ALL_CONTROLS: &[i32] = &[
     ID_HOTKEY_NOTE,
     ID_LANGUAGE_NOTE,
     ID_THICKNESS_NOTE,
+    ID_PRINT_SCREEN_NOTE,
+    ID_PRINT_SCREEN,
     ID_TAB_FIRST,
     ID_TAB_FIRST + 1,
     ID_TAB_FIRST + 2,
@@ -329,6 +342,8 @@ fn tab_of(id: i32) -> Option<usize> {
         ID_LABEL_HOTKEY
         | ID_HOTKEY_RECORD
         | ID_HOTKEY_NOTE
+        | ID_PRINT_SCREEN_NOTE
+        | ID_PRINT_SCREEN
         | ID_LANGUAGE_NOTE
         | ID_LABEL_DELAY
         | ID_DELAY
@@ -359,6 +374,10 @@ fn tab_of(id: i32) -> Option<usize> {
 }
 
 fn show_tab(hwnd: HWND, state: &SettingsWindowState) {
+    // The selected tab takes over the focus of a control that is hidden below.
+    for index in 0..TAB_COUNT {
+        set_check(hwnd, ID_TAB_FIRST + index as i32, index == state.tab);
+    }
     let ids = ALL_CONTROLS
         .iter()
         .copied()
@@ -367,15 +386,21 @@ fn show_tab(hwnd: HWND, state: &SettingsWindowState) {
     for id in ids {
         let Some(tab) = tab_of(id) else { continue };
         let visible = tab == state.tab
-            && (id != ID_UPDATE_PROGRESS || state.update_status == UpdateStatus::Busy);
+            && match id {
+                ID_UPDATE_PROGRESS => state.update_status == UpdateStatus::Busy,
+                ID_PRINT_SCREEN_NOTE | ID_PRINT_SCREEN => {
+                    state.print_screen != PrintScreenOption::Hidden
+                }
+                _ => true,
+            };
         if let Some(child) = control(hwnd, id) {
+            if !visible {
+                focus::leave(hwnd, child);
+            }
             unsafe {
                 let _ = ShowWindow(child, if visible { SW_SHOW } else { SW_HIDE });
             }
         }
-    }
-    for index in 0..TAB_COUNT {
-        set_check(hwnd, ID_TAB_FIRST + index as i32, index == state.tab);
     }
     unsafe {
         let _ = InvalidateRect(hwnd, None, true);
@@ -395,21 +420,7 @@ const QUALITIES: [u8; 3] = [80, 90, 100];
 const TBM_GETPOS: u32 = WM_USER;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 
-// Design grid (96-DPI pixels).
-const WIDTH: i32 = 480;
-const TAB_BAR: i32 = 48;
-const MARGIN: i32 = 20;
-const CONTROL_X: i32 = 170;
-const ROW: i32 = 30;
-const PITCH: i32 = 36;
-const FOOTER: i32 = 60;
-/// A one-line note under a control, and the room it adds to the row above.
-const NOTE: i32 = 20;
-const NOTE_GAP: i32 = 18;
-/// Fluent text box around the line width edit: the edit sits this far inside
-/// its painted frame (horizontal, vertical), in design pixels.
-const EDIT_FRAME_INSET: (i32, i32) = (3, 4);
-/// Inner text margin of that edit, in design pixels.
+/// Inner text margin of the line width edit, in 96-DPI pixels.
 const EDIT_MARGIN: i32 = 2;
 
 fn tokens() -> crate::theme::Tokens {
@@ -535,207 +546,55 @@ fn set_text(hwnd: HWND, id: i32, text: &str) {
     }
 }
 
-fn place(hwnd: HWND, id: i32, (x, y, width, height): (i32, i32, i32, i32), dpi: u32) {
-    if let Some(child) = control(hwnd, id) {
-        unsafe {
-            let _ = MoveWindow(
-                child,
-                scale(x, dpi),
-                scale(y, dpi),
-                scale(width, dpi),
-                scale(height, dpi),
-                false,
-            );
+/// Places every control and returns the height of the content in design pixels.
+fn place_controls(hwnd: HWND, dpi: u32) -> i32 {
+    let note = |id: i32| measure_note(hwnd, dpi, id, layout::COLUMN);
+    let layout = layout::arrange(&layout::Measured {
+        tabs: tab_names()
+            .map(|name| crate::drawing::measure_ui_text(name).0 + 2 * crate::drawing::TAB_PADDING),
+        hotkey_note: note(ID_HOTKEY_NOTE),
+        print_screen_note: note(ID_PRINT_SCREEN_NOTE),
+        language_note: note(ID_LANGUAGE_NOTE).max(NOTE),
+    });
+    let scrolled = scroll::offset(hwnd);
+    for (id, (x, y, width, height)) in layout.controls {
+        if let Some(child) = control(hwnd, id) {
+            unsafe {
+                let _ = MoveWindow(
+                    child,
+                    scale(x, dpi),
+                    scale(y, dpi) - scrolled,
+                    scale(width, dpi),
+                    scale(height, dpi),
+                    false,
+                );
+            }
         }
     }
+    layout.height
 }
 
-/// Room a shortcut note of `height` design pixels adds below the shortcut row
-/// (0 while the note is empty): the rows below move down to just under it.
-fn warning_room(height: i32) -> i32 {
-    if height == 0 {
-        0
-    } else {
-        ROW + height + 4 - PITCH
-    }
-}
-
-/// Lays out every control and returns the client height in design pixels.
-fn layout(hwnd: HWND, dpi: u32) -> i32 {
-    let right = WIDTH - MARGIN;
-    let full = WIDTH - 2 * MARGIN;
-    let column = right - CONTROL_X;
-    let label = |id: i32, y: i32| place(hwnd, id, (MARGIN, y + 6, CONTROL_X - MARGIN - 8, 20), dpi);
-
-    // Selector bar: content-width tabs.
-    let mut x = MARGIN - 10;
-    for (index, name) in tab_names().iter().enumerate() {
-        let width = crate::drawing::measure_ui_text(name).0 + 2 * crate::drawing::TAB_PADDING;
-        place(hwnd, ID_TAB_FIRST + index as i32, (x, 6, width, 40), dpi);
-        x += width;
-    }
-    let top = TAB_BAR + 16;
-    let mut bottom = top;
-
-    // General
-    let mut y = top;
-    label(ID_LABEL_HOTKEY, y);
-    place(hwnd, ID_HOTKEY_RECORD, (CONTROL_X, y, column, ROW), dpi);
-    // The rejection note takes room below the row only while it is shown.
-    let warning = measure_note(hwnd, dpi, ID_HOTKEY_NOTE, column);
-    place(
-        hwnd,
-        ID_HOTKEY_NOTE,
-        (CONTROL_X, y + ROW, column, warning),
-        dpi,
-    );
-    y += PITCH + warning_room(warning);
-    label(ID_LABEL_DELAY, y);
-    place(hwnd, ID_DELAY, (CONTROL_X, y, 150, 200), dpi);
-    y += PITCH;
-    label(ID_LABEL_THEME, y);
-    place(hwnd, ID_THEME, (CONTROL_X, y, 150, 200), dpi);
-    y += PITCH;
-    label(ID_LABEL_LANGUAGE, y);
-    place(hwnd, ID_LANGUAGE, (CONTROL_X, y, 150, 200), dpi);
-    let language_note = measure_note(hwnd, dpi, ID_LANGUAGE_NOTE, column).max(NOTE);
-    place(
-        hwnd,
-        ID_LANGUAGE_NOTE,
-        (CONTROL_X, y + ROW, column, language_note),
-        dpi,
-    );
-    y += ROW + language_note + 8;
-    place(hwnd, ID_START_WITH_WINDOWS, (MARGIN, y, full, ROW), dpi);
-    y += PITCH;
-    place(hwnd, ID_NOTIFY_AFTER_SAVE, (MARGIN, y, full, ROW), dpi);
-    // The window always has the room one line of the shortcut note needs, so
-    // showing it does not resize the dialog.
-    bottom = bottom.max(y + PITCH + warning_room(NOTE) - warning_room(warning));
-
-    // Saving
-    let mut y = top;
-    label(ID_LABEL_FOLDER, y);
-    place(
-        hwnd,
-        ID_FOLDER_LABEL,
-        (CONTROL_X, y + 6, column - 96, 20),
-        dpi,
-    );
-    place(hwnd, ID_BROWSE, (right - 88, y, 88, ROW), dpi);
-    y += PITCH;
-    label(ID_LABEL_FORMAT, y);
-    place(hwnd, ID_FORMAT, (CONTROL_X, y, 150, 200), dpi);
-    y += PITCH;
-    label(ID_LABEL_QUALITY, y);
-    place(hwnd, ID_QUALITY, (CONTROL_X, y, 150, 200), dpi);
-    bottom = bottom.max(y + PITCH);
-
-    // Editor
-    let mut y = top;
-    place(hwnd, ID_LABEL_COLOR, (MARGIN, y + 6, full - 100, 20), dpi);
-    place(hwnd, ID_COLOR_CUSTOM, (right - 92, y, 92, ROW), dpi);
-    y += PITCH;
-    let per_row = 10;
-    let cell = full / per_row;
-    for index in 0..PALETTE.len() as i32 {
-        place(
-            hwnd,
-            ID_COLOR_FIRST + index,
-            (
-                MARGIN + index % per_row * cell,
-                y + index / per_row * 34,
-                cell,
-                32,
-            ),
-            dpi,
-        );
-    }
-    y += 2 * 34 + 10;
-    label(ID_LABEL_THICKNESS, y);
-    place(
-        hwnd,
-        ID_THICKNESS_SLIDER,
-        (CONTROL_X - 6, y, column - 64, ROW),
-        dpi,
-    );
-    // The edit sits inside the 40 × 28 text box painted around it.
-    let (inset_x, inset_y) = EDIT_FRAME_INSET;
-    place(
-        hwnd,
-        ID_THICKNESS_EDIT,
-        (
-            right - 62 + inset_x,
-            y + 1 + inset_y,
-            40 - 2 * inset_x,
-            28 - 2 * inset_y,
-        ),
-        dpi,
-    );
-    place(hwnd, ID_LABEL_PX, (right - 18, y + 6, 18, 20), dpi);
-    place(
-        hwnd,
-        ID_THICKNESS_NOTE,
-        (CONTROL_X, y + ROW, right - CONTROL_X, NOTE),
-        dpi,
-    );
-    y += PITCH + 4 + NOTE_GAP;
-    place(hwnd, ID_WINDOW_SNAP, (MARGIN, y, full, ROW), dpi);
-    y += PITCH;
-    place(hwnd, ID_CLOSE_AFTER_ACTION, (MARGIN, y, full, ROW), dpi);
-    bottom = bottom.max(y + PITCH);
-
-    // Sharing
-    let mut y = top;
-    place(hwnd, ID_CLOUD_NOTE, (MARGIN, y, full, 60), dpi);
-    y += 70;
-    place(hwnd, ID_CLOUD_STATUS, (MARGIN, y + 6, full - 190, 20), dpi);
-    place(hwnd, ID_OPEN_CLOUD, (right - 180, y, 180, ROW), dpi);
-    bottom = bottom.max(y + PITCH);
-
-    // Updates
-    let mut y = top;
-    place(hwnd, ID_CHECK_UPDATES, (MARGIN, y, full, ROW), dpi);
-    y += PITCH + 4;
-    place(hwnd, ID_VERSION, (MARGIN, y + 6, full - 140, 20), dpi);
-    place(hwnd, ID_CHECK_UPDATE, (right - 128, y, 128, ROW), dpi);
-    y += PITCH;
-    place(hwnd, ID_UPDATE_STATUS, (MARGIN, y, full, 40), dpi);
-    place(hwnd, ID_UPDATE_PROGRESS, (MARGIN, y + 44, full, 8), dpi);
-    bottom = bottom.max(y + 56);
-
-    let y = bottom + 8;
-    let footer_y = y + (FOOTER - ROW - 2) / 2;
-    // Primary action first, as in Windows 11 dialogs.
-    place(hwnd, ID_SAVE, (right - 196, footer_y, 96, ROW + 2), dpi);
-    place(hwnd, ID_CANCEL, (right - 92, footer_y, 92, ROW + 2), dpi);
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, true);
-    }
-    y + FOOTER
+/// Lays the window out at the scale `dpi` and gives it the size its content needs.
+fn relayout(hwnd: HWND, dpi: u32, place: scroll::Place) {
+    let height = place_controls(hwnd, dpi);
+    scroll::resize(hwnd, (scale(WIDTH, dpi), scale(height, dpi)), place);
 }
 
 fn footer_top(hwnd: HWND, dpi: u32) -> i32 {
-    let mut client = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut client);
-    }
-    client.bottom - scale(FOOTER, dpi)
+    scroll::content_bottom(hwnd) - scale(FOOTER, dpi)
 }
 
 fn paint_surface(hwnd: HWND, state: &SettingsWindowState, hdc: HDC) {
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut client);
-        let _ = FillRect(hdc, &client, state.content_brush);
-        let footer = RECT {
-            top: footer_top(hwnd, state.dpi),
-            ..client
-        };
-        let _ = FillRect(hdc, &footer, state.footer_brush);
     }
-    let top = footer_top(hwnd, state.dpi);
-    let bar = scale(TAB_BAR, state.dpi);
+    let top = footer_top(hwnd, state.dpi).min(client.bottom);
+    let bar = scale(TAB_BAR, state.dpi) - scroll::offset(hwnd);
+    unsafe {
+        let _ = FillRect(hdc, &client, state.content_brush);
+        let _ = FillRect(hdc, &RECT { top, ..client }, state.footer_brush);
+    }
     crate::drawing::with_pen(hdc, PS_SOLID, 1, tokens().stroke, || unsafe {
         let _ = windows::Win32::Graphics::Gdi::Polyline(
             hdc,
@@ -949,48 +808,7 @@ fn draw_button(draw: &windows::Win32::UI::Controls::NMCUSTOMDRAW, state: &Settin
             let _ = FillRect(hdc, &rect, background);
         }
         let color = crate::annotation::bgra_to_colorref(PALETTE[(id - ID_COLOR_FIRST) as usize]);
-        let diameter = scale(20, dpi);
-        let x = (rect.right - diameter) / 2;
-        let y = (rect.bottom - diameter) / 2;
-        if look.selected || look.hot {
-            // A ring around the chip: accent (2 px) when chosen, subtle on hover.
-            let ring = scale(4, dpi);
-            let ring_color = if look.selected {
-                tokens.accent_ink
-            } else {
-                tokens.stroke
-            };
-            for inset in 0..if look.selected { 2 } else { 1 } {
-                rounded(
-                    hdc,
-                    crate::capture::Rect::new(
-                        x - ring + inset,
-                        y - ring + inset,
-                        x + diameter + ring - inset,
-                        y + diameter + ring - inset,
-                    ),
-                    diameter + ring * 2,
-                    tokens.card,
-                    ring_color,
-                );
-            }
-        }
-        rounded(
-            hdc,
-            crate::capture::Rect::new(x, y, x + diameter, y + diameter),
-            diameter,
-            color,
-            tokens.stroke,
-        );
-        if look.focus && !look.selected {
-            let chip = RECT {
-                left: x,
-                top: y,
-                right: x + diameter,
-                bottom: y + diameter,
-            };
-            crate::drawing::focus_ring(hdc, chip, diameter / 2, dpi);
-        }
+        swatch::draw(hdc, rect, color, dpi, look);
     } else if id == ID_COLOR_CUSTOM {
         // The button shows the current colour; its dot is ringed in accent
         // when that colour is not one of the palette chips.
@@ -1070,6 +888,8 @@ fn create_settings_controls(hwnd: HWND) -> Result<()> {
         BS_PUSHBUTTON | BS_NOTIFY | WS_GROUP.0 as i32,
     )?;
     create_note(hwnd, ID_HOTKEY_NOTE, false, false)?;
+    create_note(hwnd, ID_PRINT_SCREEN_NOTE, false, false)?;
+    create_button(hwnd, ID_PRINT_SCREEN, "", BS_PUSHBUTTON)?;
     label(ID_LABEL_DELAY, fixed_text(ID_LABEL_DELAY))?;
     create_combo(hwnd, ID_DELAY)?;
 
@@ -1297,9 +1117,7 @@ fn set_check(hwnd: HWND, id: i32, checked: bool) {
 
 fn set_quality_enabled(hwnd: HWND, enabled: bool) {
     if let Some(combo) = control(hwnd, ID_QUALITY) {
-        unsafe {
-            let _ = EnableWindow(combo, enabled);
-        }
+        focus::set_enabled(hwnd, combo, enabled);
     }
     // The label stays enabled (a disabled STATIC is drawn embossed);
     // WM_CTLCOLORSTATIC greys it instead.
@@ -1327,6 +1145,9 @@ fn refresh_colors(hwnd: HWND, settings: &Settings) {
             ID_COLOR_FIRST + index as i32,
             *color == settings.default_color,
         );
+    }
+    if let Some(first) = control(hwnd, ID_COLOR_FIRST) {
+        focus::keep_radio_group_reachable(first, PALETTE.contains(&settings.default_color));
     }
     if let Some(custom) = control(hwnd, ID_COLOR_CUSTOM) {
         unsafe {
@@ -1501,10 +1322,10 @@ fn set_update_status(
         }
     }
     set_text(owner, ID_UPDATE_STATUS, message);
+    if let Some(button) = control(owner, ID_CHECK_UPDATE) {
+        focus::set_enabled(owner, button, status == UpdateStatus::Idle);
+    }
     unsafe {
-        if let Some(button) = control(owner, ID_CHECK_UPDATE) {
-            let _ = EnableWindow(button, status == UpdateStatus::Idle);
-        }
         if let Some(progress) = control(owner, ID_UPDATE_PROGRESS) {
             let _ = ShowWindow(
                 progress,
@@ -1521,11 +1342,7 @@ fn set_update_status(
 fn apply_theme(hwnd: HWND, state: &mut SettingsWindowState) {
     crate::theme::set_preference(state.settings.theme_preference);
     unsafe {
-        crate::theme::apply_window_theme(
-            hwnd,
-            crate::theme::theme() == crate::theme::Theme::Dark,
-            false,
-        );
+        crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
     }
     state.refresh_brushes();
     unsafe {
@@ -1613,7 +1430,7 @@ fn apply_language(hwnd: HWND, state: &mut SettingsWindowState) {
 
 /// Sets every text of the window in the current language and fits the window to
 /// the new text lengths. The tab, the values and the settings stay as they are.
-fn retranslate(hwnd: HWND, state: &SettingsWindowState) {
+fn retranslate(hwnd: HWND, state: &mut SettingsWindowState) {
     let title = wide_string(crate::i18n::t("isolmaSS Settings"));
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
@@ -1633,35 +1450,15 @@ fn retranslate(hwnd: HWND, state: &SettingsWindowState) {
     if !control_text(hwnd, ID_THICKNESS_NOTE).is_empty() {
         set_text(hwnd, ID_THICKNESS_NOTE, thickness_problem());
     }
-    // A rejection note names the key the user pressed: it is not kept.
-    clear_note(hwnd, ID_HOTKEY_NOTE);
     if !state.recording_hotkey {
         refresh_hotkey(hwnd, &state.settings);
     }
+    // A refusal names the key the user pressed: it is not kept.
+    refresh_shortcut_notes(hwnd, state, None);
     refresh_cloud(hwnd, &state.settings);
     fill_choice_combos(hwnd, &state.settings);
-    let height = layout(hwnd, state.dpi);
-    let (width, height) = window_size(hwnd, state.dpi, height);
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            width,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        // Moved children are clipped out of the parent's repaint.
-        let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
-            hwnd,
-            None,
-            None,
-            windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-                | windows::Win32::Graphics::Gdi::RDW_ERASE
-                | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
-        );
-    }
+    show_tab(hwnd, state);
+    relayout(hwnd, state.dpi, scroll::Place::Keep);
 }
 
 /// The note under the line width field while its value is not accepted.
@@ -1672,8 +1469,8 @@ fn thickness_problem() -> &'static str {
 /// Starts listening for a new shortcut on the record button.
 fn begin_recording(hwnd: HWND, state: &mut SettingsWindowState) {
     state.recording_hotkey = true;
-    crate::hotkey::set_recording_window(Some(hwnd));
-    set_hotkey_note(hwnd, state, "");
+    crate::hotkey::start_recording(hwnd);
+    show_shortcut_notes(hwnd, state, None);
     set_text(
         hwnd,
         ID_HOTKEY_RECORD,
@@ -1696,38 +1493,70 @@ fn end_recording(hwnd: HWND, state: &mut SettingsWindowState) {
     refresh_hotkey(hwnd, &state.settings);
 }
 
-/// Shows `text` (empty: hides it) in the note under the shortcut button and
-/// moves the rows below it; the window keeps its size unless the note needs
-/// more than one line.
-fn set_hotkey_note(hwnd: HWND, state: &SettingsWindowState, text: &str) {
-    let shown =
-        control(hwnd, ID_HOTKEY_NOTE).is_some_and(|note| unsafe { GetWindowTextLengthW(note) } > 0);
-    if text.is_empty() && !shown {
-        return;
+/// What Settings says about the PrintScreen option of Windows, and the button that switches it.
+fn print_screen_texts(option: PrintScreenOption) -> (&'static str, &'static str) {
+    match option {
+        PrintScreenOption::Hidden => ("", ""),
+        PrintScreenOption::TurnOff => (
+            crate::i18n::t(
+                "Windows opens its Snipping Tool with PrintScreen too. It can come up instead of isolmaSS, mainly over apps that run as administrator.",
+            ),
+            crate::i18n::t("Turn off in Windows"),
+        ),
+        PrintScreenOption::TurnOn => (
+            crate::i18n::t(
+                "The Windows option that opens the Snipping Tool with PrintScreen is off.",
+            ),
+            crate::i18n::t("Turn on in Windows"),
+        ),
     }
-    set_text(hwnd, ID_HOTKEY_NOTE, text);
-    let height = layout(hwnd, state.dpi);
-    let (width, height) = window_size(hwnd, state.dpi, height);
-    unsafe {
-        let _ = SetWindowPos(
+}
+
+/// Sets the notes under the shortcut button: the `refusal` of a pressed shortcut, or else what the
+/// user needs to know about the chosen one, and the PrintScreen option of Windows. Returns whether
+/// the rows below have to move.
+fn refresh_shortcut_notes(
+    hwnd: HWND,
+    state: &mut SettingsWindowState,
+    refusal: Option<String>,
+) -> bool {
+    let shortcut = &state.settings.hotkey;
+    let note = refusal
+        .or_else(|| crate::hotkey::shortcut_note(shortcut, &state.original_hotkey))
+        .unwrap_or_default();
+    let print_screen = crate::hotkey::print_screen_option(shortcut);
+    let (explanation, button) = print_screen_texts(print_screen);
+    let changed = print_screen != state.print_screen || note != control_text(hwnd, ID_HOTKEY_NOTE);
+    state.print_screen = print_screen;
+    set_text(hwnd, ID_HOTKEY_NOTE, &note);
+    set_text(hwnd, ID_PRINT_SCREEN_NOTE, explanation);
+    set_text(hwnd, ID_PRINT_SCREEN, button);
+    changed
+}
+
+/// [`refresh_shortcut_notes`] in the open window. It keeps its size unless the notes need more
+/// than the one line that is reserved for them.
+fn show_shortcut_notes(hwnd: HWND, state: &mut SettingsWindowState, refusal: Option<String>) {
+    if refresh_shortcut_notes(hwnd, state, refusal) {
+        show_tab(hwnd, state);
+        relayout(hwnd, state.dpi, scroll::Place::Keep);
+    }
+}
+
+/// Switches the PrintScreen option of Windows as the button offers. That applies at once and stays
+/// when Settings is cancelled, like a change in Windows itself.
+fn switch_print_screen_option(hwnd: HWND, state: &mut SettingsWindowState) {
+    let enable = state.print_screen == PrintScreenOption::TurnOn;
+    if let Err(error) = crate::hotkey::set_windows_print_screen_option(enable) {
+        crate::ui::error(
             hwnd,
-            None,
-            0,
-            0,
-            width,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        // Moved children are clipped out of the parent's repaint.
-        let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
-            hwnd,
-            None,
-            None,
-            windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-                | windows::Win32::Graphics::Gdi::RDW_ERASE
-                | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+            crate::i18n::t("Could not change the Windows setting"),
+            &error.to_string(),
         );
     }
+    // The key may be free for the shortcut now.
+    crate::hotkey::refresh_listener();
+    show_shortcut_notes(hwnd, state, None);
 }
 
 /// Empties a note without repainting a control that is already empty.
@@ -1754,6 +1583,7 @@ fn apply_button_action(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
             refresh_cloud(hwnd, &state.settings);
         }
         ID_HOTKEY_RECORD => begin_recording(hwnd, state),
+        ID_PRINT_SCREEN => switch_print_screen_option(hwnd, state),
         ID_COLOR_FIRST..=ID_COLOR_LAST => {
             state.settings.default_color = PALETTE[(id - ID_COLOR_FIRST) as usize];
             refresh_colors(hwnd, &state.settings);
@@ -1850,6 +1680,9 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(answer) = crate::ui::dialog_message(hwnd, msg, wparam, lparam) {
+        return answer;
+    }
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWindowState;
     if state_ptr.is_null() {
         if msg == WM_NCDESTROY {
@@ -1863,9 +1696,7 @@ unsafe extern "system" fn settings_wnd_proc(
     let state = unsafe { &mut *state_ptr };
     match msg {
         WM_NCDESTROY => {
-            if state.recording_hotkey {
-                crate::hotkey::set_recording_window(None);
-            }
+            crate::hotkey::finish_recording();
             unsafe {
                 let _ = KillTimer(hwnd, 1);
                 let _ = KillTimer(hwnd, 2);
@@ -1914,12 +1745,18 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_SETTINGCHANGE => {
+        // The theme, a contrast theme with its colors, or the text size.
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
             crate::theme::invalidate_theme_cache();
-            if crate::theme::is_color_setting_change(lparam) {
+            if msg == WM_SETTINGCHANGE && crate::theme::is_color_setting_change(lparam) {
                 crate::theme::refresh_native_menus();
             }
             apply_theme(hwnd, state);
+            follow_scale(hwnd, state);
+            LRESULT(0)
+        }
+        WM_SIZE if wparam.0 == SIZE_RESTORED as usize => {
+            follow_scale(hwnd, state);
             LRESULT(0)
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
@@ -1949,7 +1786,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         tokens.critical
                     } else if matches!(
                         id,
-                        ID_UPDATE_STATUS | ID_FOLDER_LABEL | ID_LABEL_PX | ID_LANGUAGE_NOTE
+                        ID_UPDATE_STATUS
+                            | ID_FOLDER_LABEL
+                            | ID_LABEL_PX
+                            | ID_LANGUAGE_NOTE
+                            | ID_PRINT_SCREEN_NOTE
                     ) {
                         tokens.text_secondary
                     } else {
@@ -2057,39 +1898,14 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            state.dpi = ((wparam.0 & 0xffff) as u32).max(96);
-            state.refresh_fonts(hwnd);
-            apply_edit_margins(hwnd, state.dpi);
-            let height = layout(hwnd, state.dpi);
-            let (width, height) = window_size(hwnd, state.dpi, height);
-            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let place = if unsafe { IsWindowVisible(hwnd) }.as_bool() {
                 let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        width,
-                        height,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
-                }
+                scroll::Place::At(suggested.left, suggested.top)
             } else {
                 // Still being set up: keep it centred at its new size.
-                center_dialog(hwnd, state.owner, width, height);
-            }
-            // Moved children are clipped out of the parent's repaint.
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
-                    hwnd,
-                    None,
-                    None,
-                    windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-                        | windows::Win32::Graphics::Gdi::RDW_ERASE
-                        | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
-                );
-            }
+                centered(state.owner)
+            };
+            rescale(hwnd, state, place);
             LRESULT(0)
         }
         WM_LANGUAGE_CHANGED => {
@@ -2201,25 +2017,25 @@ impl Drop for ModalOwner {
 const WINDOW_STYLE_FLAGS: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
-/// Outer window size for a client area of `WIDTH` × `client_height` design px.
-fn window_size(hwnd: HWND, dpi: u32, client_height: i32) -> (i32, i32) {
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: scale(WIDTH, dpi),
-        bottom: scale(client_height, dpi),
-    };
-    let _ = hwnd;
-    unsafe {
-        let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
-            &mut rect,
-            WINDOW_STYLE_FLAGS,
-            false,
-            Default::default(),
-            dpi,
-        );
+/// The scale for the content of the window on the screen it is on.
+fn current_scale(hwnd: HWND) -> u32 {
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+    crate::ui::dialog_dpi(hwnd, dpi, WIDTH)
+}
+
+/// Draws and lays out everything at the current scale.
+fn rescale(hwnd: HWND, state: &mut SettingsWindowState, place: scroll::Place) {
+    state.dpi = current_scale(hwnd);
+    state.refresh_fonts(hwnd);
+    apply_edit_margins(hwnd, state.dpi);
+    relayout(hwnd, state.dpi, place);
+}
+
+/// Follows a changed Windows text size; a minimized window does when it is restored.
+fn follow_scale(hwnd: HWND, state: &mut SettingsWindowState) {
+    if !unsafe { IsIconic(hwnd) }.as_bool() && current_scale(hwnd) != state.dpi {
+        rescale(hwnd, state, scroll::Place::Keep);
     }
-    (rect.right - rect.left, rect.bottom - rect.top)
 }
 
 /// Where the dialog opens: the work area of the monitor that holds its owner
@@ -2259,26 +2075,10 @@ fn dialog_placement(owner: Option<HWND>) -> Option<Placement> {
 }
 
 /// Centres the dialog on its owner (or on the monitor under the cursor).
-fn center_dialog(hwnd: HWND, owner: Option<HWND>, width: i32, height: i32) {
-    let Some(Placement { work, anchor }) = dialog_placement(owner) else {
-        return;
-    };
-    let height = height.min(work.bottom - work.top);
-    let x = ((anchor.left + anchor.right - width) / 2)
-        .clamp(work.left, (work.right - width).max(work.left));
-    let y = ((anchor.top + anchor.bottom - height) / 2)
-        .clamp(work.top, (work.bottom - height).max(work.top));
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
-    }
+fn centered(owner: Option<HWND>) -> scroll::Place {
+    dialog_placement(owner).map_or(scroll::Place::Keep, |Placement { work, anchor }| {
+        scroll::Place::Centered { anchor, work }
+    })
 }
 
 pub fn show_settings_dialog(current: &Settings, owner: Option<HWND>) -> Result<Option<Settings>> {
@@ -2304,6 +2104,7 @@ pub fn show_settings_dialog(current: &Settings, owner: Option<HWND>) -> Result<O
         tab: 0,
         recording_hotkey: false,
         original_hotkey: current.hotkey.clone(),
+        print_screen: PrintScreenOption::Hidden,
         updating_thickness: false,
         dpi: 96,
         owner,
@@ -2345,22 +2146,17 @@ pub fn show_settings_dialog(current: &Settings, owner: Option<HWND>) -> Result<O
             state.as_mut() as *mut SettingsWindowState as isize,
         );
     }
-    state.dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+    state.dpi = current_scale(hwnd);
     create_settings_controls(hwnd)?;
     state.refresh_fonts(hwnd);
     apply_edit_margins(hwnd, state.dpi);
     initialize_control_values(hwnd, &state.settings);
+    refresh_shortcut_notes(hwnd, &mut state, None);
     unsafe {
-        crate::theme::apply_window_theme(
-            hwnd,
-            crate::theme::theme() == crate::theme::Theme::Dark,
-            false,
-        );
+        crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
     }
-    let client_height = layout(hwnd, state.dpi);
     show_tab(hwnd, &state);
-    let (width, height) = window_size(hwnd, state.dpi, client_height);
-    center_dialog(hwnd, owner, width, height);
+    relayout(hwnd, state.dpi, centered(owner));
     if unsafe { SetTimer(hwnd, 1, 350, None) } == 0 {
         crate::diagnostics::record(
             "settings update polling",
@@ -2416,54 +2212,6 @@ fn choose_folder(owner: HWND) -> Result<Option<PathBuf>> {
     Ok(Some(PathBuf::from(path?)))
 }
 
-/// The shortcut text (parsed back by `HotkeyConfig`) for a pressed key, or
-/// `None` when the key cannot be part of a shortcut: an unsupported key, or a
-/// key without a modifier (PrintScreen needs none).
-fn shortcut_description(modifiers: u32, vk: u32) -> Option<String> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_SNAPSHOT,
-    };
-    let key = match vk {
-        0x30..=0x39 | 0x41..=0x5a => char::from_u32(vk)?.to_string(),
-        0x70..=0x87 => format!("F{}", vk - 0x6f),
-        vk if vk == VK_SNAPSHOT.0 as u32 => "PrintScreen".to_string(),
-        _ => return None,
-    };
-    let mut parts = Vec::with_capacity(5);
-    for (flag, name) in [
-        (MOD_CONTROL.0, "Ctrl"),
-        (MOD_ALT.0, "Alt"),
-        (MOD_SHIFT.0, "Shift"),
-        (MOD_WIN.0, "Win"),
-    ] {
-        if modifiers & flag != 0 {
-            parts.push(name.to_string());
-        }
-    }
-    if parts.is_empty() && vk != VK_SNAPSHOT.0 as u32 {
-        return None;
-    }
-    parts.push(key);
-    Some(parts.join("+"))
-}
-
-/// Combinations that must stay with the system and with text editing: Alt+F4
-/// closes windows, Ctrl+C/V/X/Z/Y/A/S are the editing commands, and Ctrl+Alt
-/// is AltGr on many keyboard layouts, so a global Ctrl+Alt+letter would
-/// swallow typed characters (Ctrl+Alt+Q is "@" on the Turkish-Q layout).
-fn is_reserved_shortcut(modifiers: u32, vk: u32) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
-    const F4: u32 = 0x73;
-    let modifiers = modifiers & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0);
-    let typed_key = matches!(vk, 0x30..=0x39 | 0x41..=0x5a);
-    let control_alt = MOD_CONTROL.0 | MOD_ALT.0;
-    let alt_gr = (modifiers & control_alt) == control_alt && (modifiers & MOD_WIN.0) == 0;
-    (modifiers == MOD_ALT.0 && vk == F4)
-        || (modifiers == MOD_CONTROL.0
-            && matches!(vk, 0x43 | 0x56 | 0x58 | 0x5a | 0x59 | 0x41 | 0x53))
-        || (alt_gr && typed_key)
-}
-
 /// The `MOD_*` bits of the modifier keys held down right now.
 fn pressed_modifiers() -> u32 {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -2487,59 +2235,46 @@ fn pressed_modifiers() -> u32 {
     modifiers
 }
 
-/// Takes a pressed shortcut while recording. Reserved combinations and ones
-/// another app holds are refused and the previous shortcut stays; PrintScreen is
-/// always accepted because the keyboard hook, not RegisterHotKey, serves it.
-/// Pressing the shortcut that was already chosen or is running always works.
+/// Takes a pressed shortcut while recording. A refused one leaves the previous shortcut and says
+/// why under the button. Pressing the shortcut that was already chosen or is running always works.
 fn record_shortcut(hwnd: HWND, state: &mut SettingsWindowState, vk: u32, modifiers: u32) {
+    let Some(candidate) = crate::hotkey::shortcut_description(modifiers, vk)
+        .and_then(|description| HotkeyConfig::from_str(&description))
+    else {
+        return;
+    };
+    let refusal = if candidate == state.settings.hotkey || candidate == state.original_hotkey {
+        None
+    } else {
+        crate::hotkey::refused_shortcut(&candidate).or_else(|| taken_shortcut(&candidate))
+    };
+    if refusal.is_none() {
+        state.settings.hotkey = candidate;
+    }
+    end_recording(hwnd, state);
+    show_shortcut_notes(hwnd, state, refusal);
+}
+
+/// The refusal of a shortcut that another program holds. PrintScreen is never one, because the
+/// keyboard hook, not RegisterHotKey, serves it.
+fn taken_shortcut(shortcut: &HotkeyConfig) -> Option<String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_SNAPSHOT,
     };
-    let Some(description) = shortcut_description(modifiers, vk) else {
-        return;
-    };
-    let Some(candidate) = HotkeyConfig::from_str(&description) else {
-        return;
-    };
-    end_recording(hwnd, state);
-    if candidate != state.settings.hotkey && candidate != state.original_hotkey {
-        if is_reserved_shortcut(modifiers, vk) {
-            set_hotkey_note(
-                hwnd,
-                state,
-                &crate::i18n::tf("{} is reserved. Choose another shortcut.", &[&description]),
-            );
-            return;
-        }
-        const PROBE_ID: i32 = 0x5a51;
-        if vk != VK_SNAPSHOT.0 as u32 {
-            match unsafe {
-                RegisterHotKey(
-                    HWND::default(),
-                    PROBE_ID,
-                    HOT_KEY_MODIFIERS(candidate.modifiers),
-                    candidate.vk,
-                )
-            } {
-                Ok(()) => {
-                    let _ = unsafe { UnregisterHotKey(HWND::default(), PROBE_ID) };
-                }
-                Err(_) => {
-                    crate::ui::error(
-                        hwnd,
-                        crate::i18n::t("Shortcut conflict"),
-                        &crate::i18n::tf(
-                            "{} is used by Windows or another app. The previous shortcut was kept; choose another key combination.",
-                            &[&description],
-                        ),
-                    );
-                    return;
-                }
-            }
-        }
+    const PROBE_ID: i32 = 0x5a51;
+    if shortcut.vk == VK_SNAPSHOT.0 as u32 || crate::hotkey::is_running(shortcut) {
+        return None;
     }
-    state.settings.hotkey = candidate;
-    refresh_hotkey(hwnd, &state.settings);
+    let modifiers = HOT_KEY_MODIFIERS(shortcut.modifiers);
+    let free = unsafe { RegisterHotKey(HWND::default(), PROBE_ID, modifiers, shortcut.vk) };
+    if free.is_ok() {
+        let _ = unsafe { UnregisterHotKey(HWND::default(), PROBE_ID) };
+        return None;
+    }
+    Some(crate::i18n::tf(
+        "{} is used by Windows or another app. The previous shortcut was kept; choose another key combination.",
+        &[&shortcut.description],
+    ))
 }
 
 /// Keeps shortcut recording to the record button: only keys typed into it are
@@ -2581,14 +2316,15 @@ pub fn handle_key_recording(
         return true;
     }
     let modifiers = pressed_modifiers();
-    if shortcut_description(modifiers, key).is_none() {
+    if crate::hotkey::shortcut_description(modifiers, key).is_none() {
         return false;
     }
     record_shortcut(hwnd, state, key, modifiers);
     true
 }
 
-fn save_settings(settings: &mut Settings) -> std::result::Result<(), String> {
+/// Stores `settings` and brings the startup registration in line with them, or neither.
+pub(crate) fn save_settings(settings: &mut Settings) -> std::result::Result<(), String> {
     settings.validate().map_err(|error| error.to_string())?;
     let previous = crate::startup::StartupRegistration::read()?;
     // A registration that already fits the toggle skips the registry write (and its
@@ -2598,16 +2334,13 @@ fn save_settings(settings: &mut Settings) -> std::result::Result<(), String> {
         crate::startup::set_start_with_windows(settings.start_with_windows)?;
     }
     if let Err(error) = settings.save_merged() {
-        let rollback = if startup_changed {
-            previous
-                .restore()
-                .err()
-                .map(|error| format!(" Startup restoration also failed: {error}"))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        return Err(format!("{error}{rollback}"));
+        if startup_changed && let Err(rollback) = previous.restore() {
+            return Err(crate::i18n::tf(
+                "{} Startup restoration also failed: {}",
+                &[&error, &rollback],
+            ));
+        }
+        return Err(error.to_string());
     }
     Ok(())
 }
@@ -2617,12 +2350,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_note_takes_room_only_while_shown() {
-        assert_eq!(warning_room(0), 0);
-        // One note line pushes the next row 18 px further down than a plain
-        // row pitch, the gap the layout used to reserve all the time.
-        assert_eq!(warning_room(NOTE), 18);
-        assert_eq!(warning_room(2 * NOTE), warning_room(NOTE) + NOTE);
+    fn the_printscreen_row_has_texts_exactly_while_it_shows() {
+        let _lock = crate::settings::test_env::lock(&crate::i18n::TEST_LANGUAGE_LOCK);
+        assert_eq!(print_screen_texts(PrintScreenOption::Hidden), ("", ""));
+        let off = print_screen_texts(PrintScreenOption::TurnOff);
+        let on = print_screen_texts(PrintScreenOption::TurnOn);
+        for text in [off.0, off.1, on.0, on.1] {
+            assert!(!text.is_empty());
+        }
+        assert_ne!(off.1, on.1, "the button names what it does");
     }
 
     #[test]
