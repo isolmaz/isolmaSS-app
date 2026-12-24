@@ -680,6 +680,10 @@ fn smooth_stroke(
         }
         let mut pen = std::ptr::null_mut();
         if GdipCreatePen1(argb(color), width as f32, UnitPixel, &mut pen) == Ok {
+            if d >= w.max(h) {
+                // GDI+ draws a circle as short lines, whose miter joins stick out of the frame.
+                GdipSetPenLineJoin(pen, LineJoinRound);
+            }
             GdipDrawPath(graphics, pen, path);
             GdipDeletePen(pen);
             drawn = created;
