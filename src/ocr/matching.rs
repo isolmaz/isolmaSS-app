@@ -13,8 +13,8 @@ const MAX_PHONE_DIGITS: usize = 15;
 /// has at most this many digits; a longer run is two numbers side by side.
 const MAX_NATIONAL_DIGITS: usize = 13;
 
-/// The union of the word boxes of every e-mail address and phone number in `lines`, line by
-/// line in reading order.
+/// The union of the word covers of every e-mail address and phone number in `lines`, line by
+/// line in reading order. Matches made of the same words share one box.
 pub(super) fn sensitive_boxes(lines: &[OcrLine]) -> Vec<WordBox> {
     lines
         .iter()
@@ -33,10 +33,12 @@ fn line_boxes(words: &[OcrWord]) -> Vec<WordBox> {
     let mut found = emails;
     found.extend(find_phones(&without_emails));
     found.sort_unstable();
-    found
+    let mut boxes: Vec<WordBox> = found
         .into_iter()
-        .filter_map(|(start, end)| line.bounds(start, end))
-        .collect()
+        .filter_map(|(start, end)| line.cover(start, end))
+        .collect();
+    boxes.dedup();
+    boxes
 }
 
 /// The words of a line as one run of characters, remembering which word each came from.
@@ -58,7 +60,12 @@ impl<'a> LineText<'a> {
                 owner.push(None);
             }
             for ch in word.text.chars() {
-                chars.push(ch);
+                // The typographic hyphens and dashes separate digits like the plain hyphen.
+                chars.push(if matches!(ch, '\u{2010}'..='\u{2015}') {
+                    '-'
+                } else {
+                    ch
+                });
                 owner.push(Some(index));
             }
             before = Some(word);
@@ -70,14 +77,14 @@ impl<'a> LineText<'a> {
         }
     }
 
-    /// The union of the boxes of the words that `start..end` of the text touches; `None`
+    /// The union of the covers of the words that `start..end` of the text touches; `None`
     /// when an end of the range is not on a word.
-    fn bounds(&self, start: usize, end: usize) -> Option<WordBox> {
+    fn cover(&self, start: usize, end: usize) -> Option<WordBox> {
         let first = self.owner[start]?;
         let last = self.owner[end - 1]?;
         self.words[first..=last]
             .iter()
-            .map(|word| word.bounds)
+            .map(|word| word.cover)
             .reduce(WordBox::union)
     }
 }
@@ -88,8 +95,8 @@ fn separator(before: &OcrWord, after: &OcrWord) -> Option<char> {
     if before.text.ends_with('@') || after.text.starts_with('@') {
         return None;
     }
-    let gap = after.bounds.left - before.bounds.right;
-    let height = before.bounds.height().max(after.bounds.height());
+    let gap = after.upright.left - before.upright.right;
+    let height = before.upright.height().max(after.upright.height());
     Some(if gap > height { BREAK } else { ' ' })
 }
 
@@ -144,13 +151,15 @@ fn email_around(chars: &[char], at: usize) -> Option<(usize, usize)> {
 }
 
 /// Dot-separated labels that do not start or end with a hyphen, the last one a top-level
-/// domain of letters only.
+/// domain. Its letters may be read as digits ("c0m"), but digits alone end a version number
+/// or an IP address.
 fn valid_domain(domain: &[char]) -> bool {
     let mut labels = domain.rsplit(|&ch| ch == '.');
     let top = labels.next().unwrap_or_default();
     let mut hosts = labels.peekable();
     top.len() >= 2
-        && top.iter().all(|ch| ch.is_alphabetic())
+        && top.iter().all(|ch| ch.is_alphanumeric())
+        && top.iter().any(|ch| ch.is_alphabetic())
         && hosts.peek().is_some()
         && hosts.all(|label| !label.is_empty() && label[0] != '-' && label[label.len() - 1] != '-')
 }
@@ -199,7 +208,8 @@ fn phones_in_run(chars: &[char], start: usize, end: usize) -> Vec<(usize, usize)
     while i < groups.len() {
         match best[i].1 {
             Some((last, first)) => {
-                found.push((first, groups[last].1));
+                let end = groups[last].1;
+                found.push((first, extension_end(chars, end).unwrap_or(end)));
                 i = last + 1;
             }
             None => i += 1,
@@ -301,31 +311,75 @@ fn phone_span_end(chars: &[char], start: usize) -> usize {
 }
 
 fn is_phone(chars: &[char], start: usize, end: usize) -> bool {
-    Phone::parse(&chars[start..end]).is_some_and(|phone| phone.plausible())
-        && standalone(chars, start, end)
+    Phone::parse(&chars[start..end])
+        .is_some_and(|phone| phone.plausible() && standalone(&phone, chars, start, end))
 }
 
-/// Whether the text around `start..end` leaves it a number of its own: not the tail of a
-/// word or an amount of money, not part of a decimal, a time or a percentage, and not the
-/// digits of a `+` number whose sign is not part of the match.
-fn standalone(chars: &[char], start: usize, end: usize) -> bool {
+/// Whether the text around `phone`, which is `start..end` of `chars`, leaves it a number of
+/// its own: not the tail of a word or an amount of money, not part of a decimal, a time or a
+/// percentage, and not the digits of a `+` number whose sign is not part of the match.
+fn standalone(phone: &Phone, chars: &[char], start: usize, end: usize) -> bool {
     let before = start.checked_sub(1).map(|index| chars[index]);
     let after = chars.get(end).copied();
     let is_digit = |index: usize| chars.get(index).is_some_and(char::is_ascii_digit);
-    let glued_before = before.is_some_and(|ch| {
-        ch.is_alphanumeric() || matches!(ch, '_' | '+' | '$' | '€' | '£' | '¥' | '₺')
-    }) || (matches!(before, Some(',' | '.' | ':'))
-        && start.checked_sub(2).is_some_and(is_digit));
-    let glued_after = after.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '%' | ':'))
-        || (matches!(after, Some(',' | '.')) && is_digit(end + 1));
+    let (first, last) = (phone.groups[0], phone.groups[phone.groups.len() - 1]);
+    let glued_before = match before {
+        Some(',') => figure_comma(chars, start - 1) && !phone.needs(first),
+        Some('.' | ':') => start.checked_sub(2).is_some_and(is_digit),
+        Some('_' | '+' | '$' | '€' | '£' | '¥' | '₺') => true,
+        Some(ch) => ch.is_alphanumeric(),
+        None => false,
+    };
+    let glued_after = match after {
+        Some(',') => figure_comma(chars, end) && !phone.needs(last),
+        Some('.' | ':') => is_digit(end + 1),
+        Some('_' | '%') => true,
+        Some(ch) => ch.is_alphanumeric() && extension_end(chars, end).is_none(),
+        None => false,
+    };
     !glued_before && !glued_after
+}
+
+/// Whether the digits on both sides of the comma at `comma` read as one figure, with a short
+/// fraction ("1234567,89"), a thousands group ("12,345") or a longer fraction
+/// ("3,14159265"), instead of two values of a list ("1001,05321234567").
+fn figure_comma(chars: &[char], comma: usize) -> bool {
+    let whole = chars[..comma]
+        .iter()
+        .rev()
+        .take_while(|ch| ch.is_ascii_digit())
+        .count();
+    let rest = chars[comma + 1..]
+        .iter()
+        .take_while(|ch| ch.is_ascii_digit())
+        .count();
+    whole > 0 && rest > 0 && (rest <= 2 || (whole <= 3 && rest <= 8))
+}
+
+/// The end of the extension written after the number that ends at `end`: "x12", " ext. 12".
+fn extension_end(chars: &[char], end: usize) -> Option<usize> {
+    let skip = |from: usize, accepts: fn(char) -> bool| {
+        from + chars[from..].iter().take_while(|&&ch| accepts(ch)).count()
+    };
+    let mark = skip(end, |ch| ch == ' ');
+    let mark_end = skip(mark, char::is_alphabetic);
+    let is_mark = [&['x'][..], &['e', 'x', 't'][..]].iter().any(|word| {
+        chars[mark..mark_end]
+            .iter()
+            .map(char::to_ascii_lowercase)
+            .eq(word.iter().copied())
+    });
+    let digits = skip(mark_end, |ch| matches!(ch, '.' | ':' | ' '));
+    let last = skip(digits, |ch| ch.is_ascii_digit());
+    let ends = chars.get(last).is_none_or(|ch| !ch.is_alphanumeric());
+    (is_mark && ends && (1..=6).contains(&(last - digits))).then_some(last)
 }
 
 /// A candidate split into its groups of digits and the separators between them.
 pub(super) struct Phone<'a> {
     /// A `+` prefix or an area code in parentheses says the writer meant a phone number.
     formatted: bool,
-    /// Starts with the `00` of an international call.
+    /// Starts with the `+` or `00` of an international call.
     international: bool,
     groups: Vec<&'a [char]>,
     separators: Vec<&'a [char]>,
@@ -364,7 +418,7 @@ impl<'a> Phone<'a> {
         }
         Some(Self {
             formatted: plus || area_code,
-            international: groups[0].starts_with(&['0', '0']),
+            international: plus || groups[0].starts_with(&['0', '0']),
             groups,
             separators,
         })
@@ -373,7 +427,7 @@ impl<'a> Phone<'a> {
     /// Whether the digits read as a phone number rather than a date, a version, an address,
     /// an amount or a list of figures.
     fn plausible(&self) -> bool {
-        let digits: usize = self.groups.iter().map(|group| group.len()).sum();
+        let digits = self.digits();
         let most = if self.formatted || self.international {
             MAX_PHONE_DIGITS
         } else {
@@ -394,9 +448,11 @@ impl<'a> Phone<'a> {
                     .all(|group| (2..=4).contains(&group.len()))
                 && !self.is_ipv4());
         // 12.345.678 or 1 234 567: an amount with thousands separators. Three-digit groups
-        // throughout (612 345 678) are how many countries write phone numbers, so they stay.
+        // throughout (612 345 678) are how many countries write phone numbers, so they stay,
+        // and no amount starts with a zero (06 123 456).
         let thousands = (dotted || self.only(' '))
             && self.groups[0].len() <= 2
+            && self.groups[0][0] != '0'
             && self.groups[1..].iter().all(|group| group.len() == 3);
         // Only the first group may be a single digit: "1 2 3 4 5 6 7" is a list, not a number.
         self.groups[1..].iter().all(|group| group.len() >= 2)
@@ -405,6 +461,28 @@ impl<'a> Phone<'a> {
             && !self.is_date()
             && !self.is_time_range()
             && !self.is_year_range()
+    }
+
+    fn digits(&self) -> usize {
+        self.groups.iter().map(|group| group.len()).sum()
+    }
+
+    /// Whether the number is only whole with `group`, its first or last one, so a comma next
+    /// to that group separates two values of a list: "0532 123 45 67,34". Next to a number
+    /// that is whole without it the group belongs to a figure: "0532 123 45 67 99,90". A whole
+    /// number has 10 digits, 11 with a country code, not counting the `00` before it.
+    fn needs(&self, group: &[char]) -> bool {
+        let prefix = if self.groups[0].starts_with(&['0', '0']) {
+            2
+        } else {
+            0
+        };
+        let digits = self.digits() - prefix;
+        let whole = if self.international { 11 } else { 10 };
+        // Next to a comma, groups of three digits throughout are an amount: 123.456.789.012,50.
+        let phone =
+            self.formatted || (digits >= 10 && self.groups.iter().any(|group| group.len() != 3));
+        phone && digits < whole + group.len()
     }
 
     /// Every separator is the single character `wanted`.

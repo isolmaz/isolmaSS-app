@@ -11,10 +11,7 @@ fn line(texts: &[&str]) -> OcrLine {
     let mut words = Vec::new();
     for text in texts {
         let right = left + 6.0 * text.chars().count() as f32;
-        words.push(OcrWord {
-            text: (*text).to_string(),
-            bounds: WordBox::new(left, 0.0, right, 10.0),
-        });
+        words.push(word(text, WordBox::new(left, 0.0, right, 10.0)));
         left = right + 3.0;
     }
     OcrLine {
@@ -23,15 +20,20 @@ fn line(texts: &[&str]) -> OcrLine {
     }
 }
 
+/// A word of an image with upright text.
+fn word(text: &str, bounds: WordBox) -> OcrWord {
+    OcrWord::new(text.to_string(), bounds, 0.0, (0, 0))
+}
+
 /// The boxes found in one line of `texts`.
 fn found(texts: &[&str]) -> Vec<WordBox> {
     sensitive_boxes(&[line(texts)])
 }
 
-/// The box around words `first..=last` of the line `texts`.
+/// The box that covers words `first..=last` of the line `texts`.
 fn around(texts: &[&str], first: usize, last: usize) -> WordBox {
     let words = line(texts).words;
-    words[first].bounds.union(words[last].bounds)
+    words[first].cover.union(words[last].cover)
 }
 
 struct Canned {
@@ -74,8 +76,23 @@ fn e_mail_addresses_are_found_whatever_surrounds_them() {
         "E-mail:john@example.com.",
         "john@example.com-",
         "-john@example.com",
+        "\u{2013}john@example.com",
     ] {
         assert_eq!(found(&[text]), vec![around(&[text], 0, 0)], "{text}");
+    }
+}
+
+#[test]
+fn a_top_level_domain_with_a_letter_read_as_a_digit_still_ends_an_address() {
+    for text in [
+        "john@example.c0m",
+        "john@example.0rg",
+        "john@mail.example.c0",
+    ] {
+        assert_eq!(found(&[text]), vec![around(&[text], 0, 0)], "{text}");
+    }
+    for text in ["package@4.17.21", "root@10.0.0.12", "john@example.42"] {
+        assert!(found(&[text]).is_empty(), "{text}");
     }
 }
 
@@ -88,7 +105,6 @@ fn text_that_only_looks_like_an_address_is_left_alone() {
         "a@b.c",
         "john@-x.com",
         "john@example..com",
-        "john@example.c0m",
         "-@example.com",
     ] {
         assert!(found(&[text]).is_empty(), "{text}");
@@ -132,6 +148,132 @@ fn phone_numbers_are_found_in_the_usual_notations() {
     ] {
         assert_eq!(found(&words), vec![around(&words, 0, last)], "{words:?}");
     }
+}
+
+#[test]
+fn a_number_before_a_colon_is_found_unless_the_colon_joins_digits() {
+    for (words, last) in [
+        (vec!["+90", "532", "123", "45", "67:", "Merhaba"], 4),
+        (vec!["05321234567:", "Ali"], 0),
+        (vec!["(212)", "555-0199:", "Bob"], 1),
+    ] {
+        assert_eq!(found(&words), vec![around(&words, 0, last)], "{words:?}");
+    }
+    for words in [
+        vec!["1234567:1"],
+        vec!["1:1234567"],
+        vec!["1920:1080:"],
+        vec!["12:30:45:"],
+        vec!["15.01.2024:", "note"],
+    ] {
+        assert!(found(&words).is_empty(), "{words:?}");
+    }
+}
+
+#[test]
+fn numbers_between_the_commas_of_a_list_are_found() {
+    for (words, first, last) in [
+        (vec!["1001,05321234567,2024"], 0, 0),
+        (vec!["1,05321234567"], 0, 0),
+        (vec!["1,612345678"], 0, 0),
+        (vec!["1001,5551234,2024"], 0, 0),
+        (vec!["5321234567,12"], 0, 0),
+        (vec!["7,+905321234567,34"], 0, 0),
+        (vec!["0090", "532", "123", "45", "67,34"], 0, 4),
+        (vec!["(212)", "555-0199,15"], 0, 1),
+        (vec!["1001,0532", "123", "45", "67,2024"], 0, 3),
+        (vec!["1,0532", "123", "45", "67,34"], 0, 3),
+        // Two numbers in one recognized word share its box.
+        (vec!["05321234567,05337654321"], 0, 0),
+    ] {
+        assert_eq!(
+            found(&words),
+            vec![around(&words, first, last)],
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
+fn a_comma_inside_a_figure_does_not_make_its_digits_a_number() {
+    for words in [
+        vec!["1234567,89"],
+        vec!["3,14159265"],
+        vec!["41,0082376"],
+        vec!["1,234,567"],
+        vec!["1,234,567,890"],
+        vec!["12.345.678,90"],
+        vec!["123.456.789.012,50"],
+        vec!["100", "000", "000,50"],
+        vec!["99,90", "12345"],
+        vec!["12500", "12,50"],
+        vec!["12500", "12,345"],
+        vec!["12500", "32,4567"],
+        vec!["15.01.2024,192.168.100.200"],
+    ] {
+        assert!(found(&words).is_empty(), "{words:?}");
+    }
+}
+
+#[test]
+fn a_price_beside_a_whole_number_is_not_part_of_it() {
+    let after = ["0532", "123", "45", "67", "99,90"];
+    assert_eq!(found(&after), vec![around(&after, 0, 3)]);
+    let before = ["99,90", "5321234567"];
+    assert_eq!(found(&before), vec![around(&before, 1, 1)]);
+}
+
+#[test]
+fn a_leading_zero_makes_groups_of_three_a_number_instead_of_an_amount() {
+    for words in [vec!["06", "123", "456"], vec!["01.234.567"]] {
+        let last = words.len() - 1;
+        assert_eq!(found(&words), vec![around(&words, 0, last)], "{words:?}");
+    }
+    assert!(found(&["0.123.456"]).is_empty(), "a version number");
+}
+
+#[test]
+fn typographic_dashes_count_as_hyphens() {
+    for dash in '\u{2010}'..='\u{2015}' {
+        let number = format!("0532{dash}123{dash}45{dash}67");
+        assert_eq!(
+            found(&[&number]),
+            vec![around(&[&number], 0, 0)],
+            "{dash:?}"
+        );
+        for figure in [
+            format!("2019{dash}2024"),
+            format!("2024{dash}01{dash}15"),
+            format!("09.00{dash}18.00"),
+        ] {
+            assert!(found(&[&figure]).is_empty(), "{figure}");
+        }
+    }
+}
+
+#[test]
+fn an_extension_is_covered_with_its_number() {
+    for words in [
+        vec!["(212)", "555-0199x12"],
+        vec!["(212)", "555-0199X12"],
+        vec!["(212)", "555-0199", "x12"],
+        vec!["(212)", "555-0199", "ext.", "1234"],
+        vec!["(212)", "555-0199ext12"],
+    ] {
+        let last = words.len() - 1;
+        assert_eq!(found(&words), vec![around(&words, 0, last)], "{words:?}");
+    }
+    // Not an extension: another word, no digits, or more digits than one has.
+    for words in [
+        vec!["5551234max12"],
+        vec!["5551234x"],
+        vec!["5551234x1234567"],
+        vec!["5551234x12b"],
+    ] {
+        assert!(found(&words).is_empty(), "{words:?}");
+    }
+    let next = ["5551234", "x", "axis"];
+    assert_eq!(found(&next), vec![around(&next, 0, 0)]);
 }
 
 #[test]
@@ -259,18 +401,12 @@ fn an_order_number_before_a_number_never_leaves_digits_uncovered() {
 
 #[test]
 fn words_far_apart_are_not_one_number() {
+    let first = word("1234", WordBox::new(0.0, 0.0, 24.0, 10.0));
     let near = [
-        OcrWord {
-            text: "1234".into(),
-            bounds: WordBox::new(0.0, 0.0, 24.0, 10.0),
-        },
-        OcrWord {
-            text: "5678".into(),
-            bounds: WordBox::new(30.0, 0.0, 54.0, 10.0),
-        },
+        first.clone(),
+        word("5678", WordBox::new(30.0, 0.0, 54.0, 10.0)),
     ];
-    let mut far = near.clone();
-    far[1].bounds = WordBox::new(124.0, 0.0, 148.0, 10.0);
+    let far = [first, word("5678", WordBox::new(124.0, 0.0, 148.0, 10.0))];
     let lines = |words: &[OcrWord]| {
         vec![OcrLine {
             text: "1234 5678".into(),
@@ -279,9 +415,89 @@ fn words_far_apart_are_not_one_number() {
     };
     assert_eq!(
         sensitive_boxes(&lines(&near)),
-        vec![WordBox::new(0.0, 0.0, 54.0, 10.0)]
+        vec![WordBox::new(-2.0, -2.0, 56.0, 12.0)]
     );
     assert!(sensitive_boxes(&lines(&far)).is_empty());
+}
+
+#[test]
+fn turned_words_are_told_apart_along_the_line_and_covered_where_they_stand() {
+    // A line running straight down the middle of a 200 x 200 image: turned upright, the
+    // engine sees it level, x 40..160 at y 95..105.
+    let turned = |text: &str, left: f32, right: f32| {
+        OcrWord::new(
+            text.into(),
+            WordBox::new(left, 95.0, right, 105.0),
+            90.0,
+            (200, 200),
+        )
+    };
+    let lines = |words: Vec<OcrWord>| {
+        vec![OcrLine {
+            text: String::new(),
+            words,
+        }]
+    };
+    let near = lines(vec![turned("1234", 40.0, 64.0), turned("5678", 70.0, 94.0)]);
+    let covers = sensitive_boxes(&near);
+    assert_eq!(covers.len(), 1, "the two words are one number");
+    assert_near(covers[0], WordBox::new(93.0, 38.0, 107.0, 96.0));
+    let columns = lines(vec![
+        turned("1234", 40.0, 64.0),
+        turned("5678", 136.0, 160.0),
+    ]);
+    assert!(sensitive_boxes(&columns).is_empty());
+}
+
+// ---- text angle -----------------------------------------------------------------------
+
+fn assert_near(found: WordBox, expected: WordBox) {
+    for (a, b) in [
+        (found.left, expected.left),
+        (found.top, expected.top),
+        (found.right, expected.right),
+        (found.bottom, expected.bottom),
+    ] {
+        assert!((a - b).abs() < 0.01, "{found:?} is not {expected:?}");
+    }
+}
+
+#[test]
+fn a_box_turns_clockwise_around_the_centre_and_stays_exact_without_an_angle() {
+    let center = (100.0, 50.0);
+    // To the right of the centre.
+    let right = WordBox::new(140.1, 45.0, 180.3, 55.0);
+    assert_eq!(right.turned(0.0, center), right);
+    // Clockwise on the screen: right goes below, below goes left.
+    assert_near(
+        right.turned(90.0, center),
+        WordBox::new(95.0, 90.1, 105.0, 130.3),
+    );
+    assert_near(
+        right.turned(-90.0, center),
+        WordBox::new(95.0, -30.3, 105.0, 9.9),
+    );
+    assert_near(
+        right.turned(180.0, center),
+        WordBox::new(19.7, 45.0, 59.9, 55.0),
+    );
+}
+
+#[test]
+fn a_slanted_box_is_enclosed_with_all_four_corners() {
+    // A 3-4-5 triangle: cos 0.8, sin 0.6. The corners (+-10, +-5) go to (11, 2), (5, 10)
+    // and their opposites.
+    let angle = 0.6_f32.asin().to_degrees();
+    let slanted = WordBox::new(-10.0, -5.0, 10.0, 5.0).turned(angle, (0.0, 0.0));
+    assert_near(slanted, WordBox::new(-11.0, -10.0, 11.0, 10.0));
+}
+
+#[test]
+fn a_word_of_a_turned_image_is_covered_around_the_centre_of_that_image() {
+    let bounds = WordBox::new(140.0, 45.0, 180.0, 55.0);
+    let word = OcrWord::new("word".into(), bounds, 90.0, (200, 100));
+    assert_eq!(word.upright, bounds);
+    assert_near(word.cover, WordBox::new(93.0, 88.0, 107.0, 132.0));
 }
 
 #[test]
@@ -360,12 +576,10 @@ fn an_image_within_the_limit_goes_to_the_engine_as_it_is() {
 fn a_large_image_is_averaged_down_and_its_boxes_map_back() {
     // 5 x 1 shrunk to 2 x 1: the first pixel covers two sources, the second three.
     let image = gray(5, 1, &[0, 10, 20, 30, 40]);
+    let bounds = WordBox::new(1.0, 0.0, 2.0, 1.0);
     let found = vec![OcrLine {
         text: "w".into(),
-        words: vec![OcrWord {
-            text: "w".into(),
-            bounds: WordBox::new(1.0, 0.0, 2.0, 1.0),
-        }],
+        words: vec![word("w", bounds)],
     }];
     let engine = Canned::new(2, Ok(found));
     let lines = recognize(&engine, &image).unwrap();
@@ -373,9 +587,32 @@ fn a_large_image_is_averaged_down_and_its_boxes_map_back() {
     assert_eq!((seen[0].width, seen[0].height), (2, 1));
     assert_eq!(seen[0].origin, (3, 4));
     assert_eq!(seen[0].bgra, [5, 5, 5, 255, 30, 30, 30, 255]);
-    // x grows by 5 / 2, y by 1 / 1.
-    assert_eq!(lines[0].words[0].bounds, WordBox::new(2.5, 0.0, 5.0, 1.0));
+    // x grows by 5 / 2, y by 1 / 1, the 2 px of padding with them.
+    assert_eq!(
+        lines[0].words[0].cover,
+        WordBox::new(2.5 - 5.0, -2.0, 5.0 + 5.0, 3.0)
+    );
+    assert_eq!(lines[0].words[0].upright, bounds);
     assert_eq!(lines[0].text, "w");
+}
+
+#[test]
+fn the_padding_of_a_redaction_grows_with_the_shrinking_of_the_image() {
+    // Three source pixels to one the engine sees: the word at 20..60 x 10..20 there is
+    // 60..180 x 30..60 here, and 2 px of padding there are 6 px here.
+    let image = gray(300, 90, &[0; 300 * 90]);
+    let found = vec![OcrLine {
+        text: "a@b.com".into(),
+        words: vec![word("a@b.com", WordBox::new(20.0, 10.0, 60.0, 20.0))],
+    }];
+    let recognized = recognize(&Canned::new(100, Ok(found)), &image);
+    assert_eq!(
+        resolve(Intent::RedactSensitive, recognized, image.area()),
+        Resolution::Redact {
+            rects: vec![Rect::new(3 + 54, 4 + 24, 3 + 186, 4 + 66)],
+            message: t("Redacted 1 item").into(),
+        }
+    );
 }
 
 #[test]
@@ -394,10 +631,7 @@ const AREA: Rect = Rect::new(100, 100, 500, 400);
 fn word_at(text: &str, left: f32, top: f32, right: f32, bottom: f32) -> Vec<OcrLine> {
     vec![OcrLine {
         text: text.into(),
-        words: vec![OcrWord {
-            text: text.into(),
-            bounds: WordBox::new(left, top, right, bottom),
-        }],
+        words: vec![word(text, WordBox::new(left, top, right, bottom))],
     }]
 }
 

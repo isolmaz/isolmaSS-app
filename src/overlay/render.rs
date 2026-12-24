@@ -92,35 +92,39 @@ impl OverlayState {
         });
     }
 
+    /// What the notice says: the transient one, else what a running recognition is doing.
+    pub(super) fn notice_text(&self) -> Option<&str> {
+        self.notice.as_deref().or_else(|| self.recognition.busy())
+    }
+
     /// Places the notice of this frame beside the action bar, clear of the tool rail, the
     /// width wheel and the readout. Without a notice or a toolbar there is nothing to place.
     fn place_notice(&mut self) {
-        self.notice_rect =
-            self.notice
-                .as_deref()
-                .zip(self.toolbar.as_ref())
-                .map(|(text, toolbar)| {
-                    let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
-                    let width = crate::drawing::measure_text(text, -scale(13)).0 + scale(12) * 2;
-                    let selection = self.committed_selection.unwrap_or_default();
-                    place_notice(
-                        (width, scale(30)),
-                        toolbar.action_bounds,
-                        selection,
-                        selection_work_viewport(&self.capture, selection),
-                        &[
-                            toolbar.tool_bounds,
-                            toolbar.wheel_bounds.unwrap_or_default(),
-                            self.hud_rect.unwrap_or_default(),
-                        ],
-                        scale(8),
-                    )
-                });
+        self.notice_rect = self
+            .notice_text()
+            .zip(self.toolbar.as_ref())
+            .map(|(text, toolbar)| {
+                let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
+                let width = crate::drawing::measure_text(text, -scale(13)).0 + scale(12) * 2;
+                let selection = self.committed_selection.unwrap_or_default();
+                place_notice(
+                    (width, scale(30)),
+                    toolbar.action_bounds,
+                    selection,
+                    selection_work_viewport(&self.capture, selection),
+                    &[
+                        toolbar.tool_bounds,
+                        toolbar.wheel_bounds.unwrap_or_default(),
+                        self.hud_rect.unwrap_or_default(),
+                    ],
+                    scale(8),
+                )
+            });
     }
 
     /// The notice is an amber card with ink text, the look of a primary button.
     fn render_notice(&self) {
-        let (Some(text), Some(bounds)) = (self.notice.as_deref(), self.notice_rect) else {
+        let (Some(text), Some(bounds)) = (self.notice_text(), self.notice_rect) else {
             return;
         };
         let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
@@ -214,7 +218,7 @@ impl OverlayState {
                     unsafe {
                         let _ = GdiFlush();
                     }
-                    let rect = Rect::normalized(*start, *current);
+                    let rect = frame_between(*start, *current, sel);
                     let kind = if *redact {
                         AnnotationKind::Redact { rect }
                     } else {
@@ -229,7 +233,7 @@ impl OverlayState {
                     AnnotationObject::new(
                         0,
                         AnnotationKind::Rectangle {
-                            rect: Rect::normalized(*start, *current),
+                            rect: frame_between(*start, *current, sel),
                             color: self.active_color,
                             thickness: self.active_thickness,
                         },
@@ -240,7 +244,7 @@ impl OverlayState {
                     AnnotationObject::new(
                         0,
                         AnnotationKind::Ellipse {
-                            rect: Rect::normalized(*start, *current),
+                            rect: frame_between(*start, *current, sel),
                             color: self.active_color,
                             thickness: self.active_thickness,
                         },
@@ -516,7 +520,7 @@ impl OverlayState {
 
                 // Render the contextual L-shaped editor toolbar.
                 if policy.toolbar_and_tooltip {
-                    let can_undo = self.history.can_undo();
+                    let can_undo = self.can_undo();
                     let can_redo = self.history.can_redo();
                     let selected = if self.active_tool == ToolKind::Select {
                         self.selected_id

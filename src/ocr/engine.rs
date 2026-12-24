@@ -36,7 +36,7 @@ impl Engine for SystemEngine {
             .RecognizeAsync(&bitmap)
             .and_then(|operation| operation.get())
             .map_err(failed)?;
-        lines_of(&result).map_err(failed)
+        lines_of(&result, image).map_err(failed)
     }
 }
 
@@ -73,16 +73,26 @@ fn bitmap_of(image: &OcrImage) -> windows::core::Result<SoftwareBitmap> {
     )
 }
 
-fn lines_of(result: &OcrResult) -> windows::core::Result<Vec<OcrLine>> {
+fn lines_of(result: &OcrResult, image: &OcrImage) -> windows::core::Result<Vec<OcrLine>> {
+    // The word boxes are those of the image with its text turned upright by this angle. An
+    // angle the engine could not tell is null, which the bindings report as an error without
+    // an error code; the boxes then fit the image as it is.
+    let angle = match result.TextAngle() {
+        Ok(angle) => angle.Value()? as f32,
+        Err(error) if error.code().is_ok() => 0.0,
+        Err(error) => return Err(error),
+    };
     let mut lines = Vec::new();
     for line in result.Lines()? {
         let mut words = Vec::new();
         for word in line.Words()? {
             let rect = word.BoundingRect()?;
-            words.push(OcrWord {
-                text: word.Text()?.to_string(),
-                bounds: WordBox::new(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height),
-            });
+            words.push(OcrWord::new(
+                word.Text()?.to_string(),
+                WordBox::new(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height),
+                angle,
+                (image.width, image.height),
+            ));
         }
         lines.push(OcrLine {
             text: line.Text()?.to_string(),

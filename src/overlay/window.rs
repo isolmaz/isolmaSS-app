@@ -141,7 +141,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
     }
     match msg {
         WM_EDITOR_SAVE_AS => {
-            if state_ptr.is_null() {
+            if state_ptr.is_null() || unsafe { (*state_ptr).export_blocked(hwnd) } {
                 return LRESULT(0);
             }
             let format = unsafe { (*state_ptr).settings.save_format };
@@ -247,6 +247,9 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
             match result {
                 Ok(Some(settings)) => {
                     state.settings = settings;
+                    if state.export_blocked(hwnd) {
+                        return LRESULT(0);
+                    }
                     match state.upload_selection(hwnd) {
                         Ok(()) => hidden.stay_hidden(),
                         Err(error) => {
@@ -276,6 +279,9 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             let state = unsafe { &mut *state_ptr };
+            if state.export_blocked(hwnd) {
+                return LRESULT(0);
+            }
             if let Err(error) = state.pin_selection(hwnd) {
                 OverlayState::show_action_error(hwnd, crate::i18n::t("Pin failed"), &error);
             }
@@ -477,6 +483,15 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
+        // Another window took the mouse in the middle of a press: a dialog, Alt+Tab, the lock
+        // screen. The editor's own releases clear the flag before they cause this message.
+        WM_CAPTURECHANGED => {
+            if !state_ptr.is_null() && lparam.0 != hwnd.0 as isize && MOUSE_HELD.take() {
+                unsafe { (*state_ptr).lose_mouse(hwnd) };
+            }
+            LRESULT(0)
+        }
+
         WM_MOUSEMOVE => {
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
@@ -547,13 +562,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                             && (state.committed_selection.is_some()
                                 || exceeds_drag_threshold(start, pt, drag_threshold(state.dpi)))
                         {
-                            let adjusted_pt = if shift_down {
-                                snap_square(start, pt)
-                            } else {
-                                pt
-                            };
-                            let new_sel = Rect::normalized(start, adjusted_pt)
-                                .clamp(state.capture.width, state.capture.height);
+                            let new_sel = dragged_region(&state.capture, start, pt, shift_down);
                             let dirty = state
                                 .committed_selection
                                 .map_or(new_sel, |old| old.union(&new_sel))
@@ -592,29 +601,11 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                             if let Some(mut sel) = state.committed_selection {
                                 match drag.action {
                                     DragSelectionAction::Move => {
-                                        let w = sel.width();
-                                        let h = sel.height();
-                                        let target_left = (sel.left + dx).clamp(0, max_w - w);
-                                        let target_top = (sel.top + dy).clamp(0, max_h - h);
-                                        let actual_dx = target_left - sel.left;
-                                        let actual_dy = target_top - sel.top;
-
-                                        if actual_dx != 0 || actual_dy != 0 {
-                                            sel.left += actual_dx;
-                                            sel.right += actual_dx;
-                                            sel.top += actual_dy;
-                                            sel.bottom += actual_dy;
-                                            state.committed_selection = Some(sel);
-
-                                            for obj in &mut state.objects {
-                                                obj.translate(actual_dx, actual_dy);
-                                            }
-                                        }
+                                        state.move_region(sel, dx, dy);
                                     }
                                     DragSelectionAction::Resize(zone) => {
-                                        // The edge keeps the offset it was grabbed at.
-                                        let edge_x = client_x - drag.grab.0;
-                                        let edge_y = client_y - drag.grab.1;
+                                        let (edge_x, edge_y) =
+                                            grabbed_edge(&state.capture, pt, drag.grab);
                                         match zone {
                                             SelectionHitZone::TopLeftCorner => {
                                                 sel.left = edge_x.clamp(0, (sel.right - 8).max(0));
@@ -671,57 +662,11 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                             return LRESULT(0);
                         }
 
-                        // 2. Moving or resizing the selected object. The preview mutates
-                        // freely, while history receives one Modify command on button-up.
-                        if let Some(drag) = state.dragging_object.as_ref() {
-                            let drag_id = drag.id;
-                            let action = drag.action;
-                            let last_pos = drag.last_pos;
-                            let original_kind = &drag.original_kind;
-                            let selection = state.committed_selection.unwrap_or_default();
-                            let dirty = if let Some(object) =
-                                state.objects.iter_mut().find(|object| object.id == drag_id)
-                            {
-                                let old_bounds = object.bounds();
-                                match action {
-                                    DragObjectAction::Move => {
-                                        let bounds = object.geometry_bounds();
-                                        let requested_dx = client_x - last_pos.0;
-                                        let requested_dy = client_y - last_pos.1;
-                                        let min_dx = selection.left - bounds.left;
-                                        let max_dx = selection.right - bounds.right;
-                                        let min_dy = selection.top - bounds.top;
-                                        let max_dy = selection.bottom - bounds.bottom;
-                                        let dx = if min_dx <= max_dx {
-                                            requested_dx.clamp(min_dx, max_dx)
-                                        } else {
-                                            0
-                                        };
-                                        let dy = if min_dy <= max_dy {
-                                            requested_dy.clamp(min_dy, max_dy)
-                                        } else {
-                                            0
-                                        };
-                                        object.translate(dx, dy);
-                                    }
-                                    DragObjectAction::Resize(handle, grab) => {
-                                        let cursor = (pt.0 - grab.0, pt.1 - grab.1);
-                                        object.resize_from(
-                                            original_kind,
-                                            handle,
-                                            cursor,
-                                            selection,
-                                        );
-                                    }
-                                }
-                                old_bounds.union(&object.bounds()).inflate(8, 8)
-                            } else {
-                                Rect::default()
-                            };
-                            if let Some(drag) = state.dragging_object.as_mut() {
-                                drag.last_pos = pt;
+                        // 2. Moving or resizing the selected object
+                        if state.dragging_object.is_some() {
+                            if let Some(dirty) = state.drag_object(pt) {
+                                state.redraw_region(hwnd, dirty);
                             }
-                            state.redraw_region(hwnd, dirty);
                             return LRESULT(0);
                         }
 
@@ -730,7 +675,9 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                         if let Some(shape) = &mut state.drawing_shape {
                             match shape {
                                 InProgressDrawing::Rectangle { start, current }
-                                | InProgressDrawing::Ellipse { start, current } => {
+                                | InProgressDrawing::Ellipse { start, current }
+                                | InProgressDrawing::Blur { start, current, .. } => {
+                                    let pt = drag_reach(&state.capture, *start, pt);
                                     *current = frame_drag_end(*start, pt, shift_down, region);
                                 }
                                 InProgressDrawing::Arrow { start, current }
@@ -746,16 +693,6 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                                     {
                                         points.push(pt);
                                     }
-                                }
-                                InProgressDrawing::Blur { start, current, .. } => {
-                                    *current = clamp_point(
-                                        if shift_down {
-                                            snap_square(*start, pt)
-                                        } else {
-                                            pt
-                                        },
-                                        region,
-                                    );
                                 }
                             }
                             state.redraw_chrome(hwnd);
@@ -796,8 +733,8 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                 unsafe {
                     let _ = SetForegroundWindow(hwnd);
                     let _ = SetFocus(hwnd);
-                    SetCapture(hwnd);
                 }
+                hold_mouse(hwnd);
                 state.last_down_mode = Some(state.mode);
                 state.pending_reselect = None;
 
@@ -916,6 +853,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                                         object.resize_grab(handle, pt),
                                     ),
                                     last_pos: pt,
+                                    moved: false,
                                     original_kind: object.kind.clone(),
                                 });
                                 return LRESULT(0);
@@ -961,6 +899,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                                             id,
                                             action: DragObjectAction::Move,
                                             last_pos: pt,
+                                            moved: false,
                                             original_kind,
                                         });
                                         state.redraw(hwnd);
@@ -1096,7 +1035,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                 let client_y = ((lparam.0 >> 16) as i32) as i16 as i32;
                 let pt = (client_x, client_y);
 
-                let _ = unsafe { ReleaseCapture() };
+                release_mouse();
                 let shift_down = (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
                 state.pending_reselect = None;
                 state.text_dragging = false;
@@ -1138,7 +1077,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
 
                 match state.mode {
                     OverlayMode::DraggingSelection => {
-                        state.reselecting = false;
+                        state.finish_reselect();
                         if let Some(start) = state.drag_start.take() {
                             if !exceeds_drag_threshold(start, pt, drag_threshold(state.dpi)) {
                                 if state.settings.enable_window_snap {
@@ -1169,13 +1108,8 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                                     state.redraw(hwnd);
                                 }
                             } else {
-                                let final_pt = if shift_down {
-                                    snap_square(start, pt)
-                                } else {
-                                    pt
-                                };
-                                let drag_rect = Rect::normalized(start, final_pt)
-                                    .clamp(state.capture.width, state.capture.height);
+                                let drag_rect =
+                                    dragged_region(&state.capture, start, pt, shift_down);
 
                                 if drag_rect.width() >= 8 && drag_rect.height() >= 8 {
                                     state.commit_selection(hwnd, drag_rect);
@@ -1306,30 +1240,16 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                                     current,
                                     redact,
                                 } => {
-                                    let final_cur = clamp_point(
-                                        if shift_down {
-                                            snap_square(start, current)
+                                    dragged_frame(start, current, shift_down, region).map(|rect| {
+                                        make(if redact {
+                                            AnnotationKind::Redact { rect }
                                         } else {
-                                            current
-                                        },
-                                        region,
-                                    );
-                                    let r = Rect::normalized(start, final_cur);
-                                    if r.width() >= 6 && r.height() >= 6 {
-                                        Some(AnnotationObject::new(
-                                            state.next_id,
-                                            if redact {
-                                                AnnotationKind::Redact { rect: r }
-                                            } else {
-                                                AnnotationKind::Blur {
-                                                    rect: r,
-                                                    block_size: DEFAULT_BLUR_BLOCK,
-                                                }
-                                            },
-                                        ))
-                                    } else {
-                                        None
-                                    }
+                                            AnnotationKind::Blur {
+                                                rect,
+                                                block_size: DEFAULT_BLUR_BLOCK,
+                                            }
+                                        })
+                                    })
                                 }
                             };
 

@@ -204,6 +204,38 @@ fn undo_and_redo_buttons_walk_the_history() {
 }
 
 #[test]
+fn the_undo_button_brings_back_the_drawings_a_new_region_discarded() {
+    let enabled = |state: &OverlayState, action| {
+        let toolbar = state.toolbar.as_ref().expect("a laid-out toolbar");
+        toolbar
+            .buttons
+            .iter()
+            .any(|button| button.item == ToolbarItem::Action(action) && button.is_enabled)
+    };
+    let window = TestWindow::new();
+    let mut state = backbuffer_state(640, 480);
+    let original = Rect::new(100, 100, 400, 300);
+    state.set_selection_active(original);
+    state.composite_scene();
+    assert!(!enabled(&state, ToolbarAction::Undo), "nothing to undo");
+
+    state.add_test_rectangle(Rect::new(150, 150, 250, 250));
+    state.begin_reselect((450, 350));
+    state.finish_reselect();
+    state.commit_selection(window.0, Rect::new(450, 350, 550, 450));
+    state.composite_scene();
+    assert!(enabled(&state, ToolbarAction::Undo));
+    assert!(!enabled(&state, ToolbarAction::Redo));
+    activate(
+        &mut state,
+        &window,
+        ToolbarItem::Action(ToolbarAction::Undo),
+    );
+    assert_eq!(state.committed_selection(), Some(original));
+    assert_eq!(state.object_count(), 1);
+}
+
+#[test]
 fn undo_and_redo_buttons_move_the_selection_back_and_forth() {
     let window = TestWindow::new();
     let mut state = state_with_rectangle();

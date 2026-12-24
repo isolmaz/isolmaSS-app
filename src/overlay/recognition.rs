@@ -2,7 +2,8 @@
 //! the clipboard, Redact emails and phone numbers (Ctrl+Shift+R) covers them. The selection is
 //! read from the scene the export renders, so annotations, redactions included, are part of
 //! what is recognized and nothing hidden leaks. The engine runs on a worker thread; its
-//! result returns to the editor window as a message.
+//! result returns to the editor window as a message. Until a redaction has its result, the
+//! selection cannot be exported.
 use super::*;
 use crate::ocr::{Engine, OcrImage, Recognized, Resolution};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// whose window handle Windows may have reused, is told from one this editor waits for.
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
-/// Where the worker leaves its result.
+/// Where the worker leaves its result. The worker lets go of its share when it ends.
 type Outcome = Arc<Mutex<Option<Recognized>>>;
 
 /// A recognition running on a worker thread.
@@ -23,6 +24,14 @@ pub(super) struct RecognitionJob {
     /// The selection, in capture pixels, whose pixels were read.
     pub(super) area: Rect,
     pub(super) outcome: Outcome,
+}
+
+impl RecognitionJob {
+    /// What the result of the worker asks the editor to do; `None` when it left none.
+    fn resolution(&self) -> Option<Resolution> {
+        let recognized = self.outcome.lock().ok().and_then(|mut slot| slot.take())?;
+        Some(crate::ocr::resolve(self.intent, recognized, self.area))
+    }
 }
 
 pub(super) struct RecognitionState {
@@ -38,15 +47,47 @@ impl RecognitionState {
             engine: Arc::new(crate::ocr::SystemEngine),
         }
     }
+
+    /// What the running job is doing, shown as a notice for as long as it runs.
+    pub(super) fn busy(&self) -> Option<&'static str> {
+        self.job.as_ref().map(|job| match job.intent {
+            Intent::CopyText => crate::i18n::t("Reading the text…"),
+            Intent::RedactSensitive => crate::i18n::t("Looking for emails and phone numbers…"),
+        })
+    }
+}
+
+/// Adds one opaque redaction per rectangle to a session as a single undo step. The rectangles
+/// are capture pixels: wherever its region has moved since they were read, they cover what was
+/// recognized there.
+fn add_redactions(
+    objects: &mut Vec<AnnotationObject>,
+    history: &mut HistoryManager,
+    next_id: &mut usize,
+    rects: Vec<Rect>,
+) {
+    let added: Vec<AnnotationObject> = rects
+        .into_iter()
+        .map(|rect| {
+            let object = AnnotationObject::new(*next_id, AnnotationKind::Redact { rect });
+            *next_id += 1;
+            object
+        })
+        .collect();
+    history.record(EditCommand::AddMany(added.clone()));
+    objects.extend(added);
 }
 
 impl OverlayState {
     /// Reads the selection as the export renders it and recognizes its text in the
     /// background; the result returns as `WM_EDITOR_RECOGNIZED`. Nothing happens without a
-    /// finished selection (not one still being drawn, moved or resized) or while an earlier
-    /// recognition is still running.
+    /// finished selection (not one still being drawn, moved or resized), and while an earlier
+    /// recognition is still running a notice says so.
     pub(super) fn start_recognition(&mut self, hwnd: HWND, intent: Intent) {
         if self.recognition.job.is_some() {
+            let busy =
+                crate::i18n::t("Text recognition is still running. Try again when it finishes.");
+            self.show_notice(hwnd, busy.to_owned());
             return;
         }
         let Some(selection) = self.committed_selection.filter(|_| {
@@ -107,7 +148,12 @@ impl OverlayState {
         spawned: std::io::Result<()>,
     ) {
         match spawned {
-            Ok(()) => self.recognition.job = Some(job),
+            Ok(()) => {
+                self.recognition.job = Some(job);
+                // An older notice makes room for what the job is doing.
+                self.notice = None;
+                self.redraw_chrome(hwnd);
+            }
             Err(error) => Self::show_action_error(
                 hwnd,
                 crate::i18n::t("Text recognition failed"),
@@ -116,26 +162,96 @@ impl OverlayState {
         }
     }
 
-    /// Applies the result of job `id`. A result for any other job, such as one started in an
-    /// editor that has since closed, is dropped.
+    /// Whether an automatic redaction of this session is still running.
+    pub(super) fn is_redacting(&self) -> bool {
+        self.recognition
+            .job
+            .as_ref()
+            .is_some_and(|job| job.intent == Intent::RedactSensitive)
+    }
+
+    /// Whether Copy, Save, Save as, Upload and Pin have to be refused because an automatic
+    /// redaction is still running: the image would leave without its boxes. A notice says so.
+    /// A worker that has ended cannot refuse them forever, even if its message was lost: its
+    /// result is applied here, and once the user has seen it the next export goes through.
+    pub(super) fn export_blocked(&mut self, hwnd: HWND) -> bool {
+        if !self.is_redacting() {
+            return false;
+        }
+        let ended = self
+            .recognition
+            .job
+            .as_mut()
+            .and_then(|job| Arc::get_mut(&mut job.outcome).is_some().then_some(job.id));
+        if let Some(id) = ended {
+            self.finish_recognition(hwnd, id);
+        } else {
+            let wait = crate::i18n::t(
+                "Not exported: the redaction is still running. Try again when it finishes.",
+            );
+            self.show_notice(hwnd, wait.to_owned());
+        }
+        true
+    }
+
+    /// Applies the result of job `id`, to the session it was started in when that one has been
+    /// discarded since. A result for any other job, such as one started in an editor that has
+    /// closed, is dropped.
     pub(super) fn finish_recognition(&mut self, hwnd: HWND, id: u64) {
-        let Some(job) = self.recognition.job.take_if(|job| job.id == id) else {
+        if let Some(job) = self.recognition.job.take_if(|job| job.id == id) {
+            // The notice about the running job goes.
+            self.redraw_chrome(hwnd);
+            if let Some(resolution) = job.resolution() {
+                self.apply_resolution(hwnd, &job, resolution);
+            }
             return;
-        };
-        let recognized = job.outcome.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(recognized) = recognized {
-            let resolution = crate::ocr::resolve(job.intent, recognized, job.area);
-            self.apply_resolution(hwnd, job.area, resolution);
+        }
+        let waiting = self.discarded_sessions.iter_mut().find_map(|session| {
+            let job = session.redaction.take_if(|job| job.id == id)?;
+            Some((session, job.resolution()?))
+        });
+        match waiting {
+            Some((session, Resolution::Redact { rects, .. })) => add_redactions(
+                &mut session.objects,
+                &mut session.history,
+                &mut self.next_id,
+                rects,
+            ),
+            Some((_, Resolution::Error { title, message })) => {
+                Self::show_action_error(hwnd, title, &message)
+            }
+            _ => {}
         }
     }
 
-    fn apply_resolution(&mut self, hwnd: HWND, area: Rect, resolution: Resolution) {
+    fn apply_resolution(&mut self, hwnd: HWND, job: &RecognitionJob, resolution: Resolution) {
+        // A region that was moved or enlarged meanwhile shows pixels nobody looked at.
+        let unread = job.intent == Intent::RedactSensitive
+            && self
+                .committed_selection
+                .is_some_and(|region| intersect_rects(region, job.area) != region);
+        let notice = |message: String| {
+            if unread {
+                crate::i18n::t("The selection changed meanwhile. Run the redaction again.")
+                    .to_owned()
+            } else {
+                message
+            }
+        };
         match resolution {
             Resolution::Copy { text, message } => self.copy_recognized_text(hwnd, &text, message),
             Resolution::Redact { rects, message } => {
-                self.redact_recognized(hwnd, area, rects, message)
+                add_redactions(
+                    &mut self.objects,
+                    &mut self.history,
+                    &mut self.next_id,
+                    rects,
+                );
+                self.selected_id = None;
+                self.redraw(hwnd);
+                self.show_notice(hwnd, notice(message));
             }
-            Resolution::Notice(message) => self.show_notice(hwnd, message),
+            Resolution::Notice(message) => self.show_notice(hwnd, notice(message)),
             Resolution::Error { title, message } => Self::show_action_error(hwnd, title, &message),
         }
     }
@@ -158,27 +274,5 @@ impl OverlayState {
                 Self::show_action_error(hwnd, crate::i18n::t("Copy failed"), &error.to_string())
             }
         }
-    }
-
-    /// Adds one opaque redaction per rectangle as a single undo step. The rectangles belong
-    /// to the selection that was read; once it has moved or gone they would cover the wrong
-    /// pixels, so they are dropped.
-    fn redact_recognized(&mut self, hwnd: HWND, area: Rect, rects: Vec<Rect>, message: String) {
-        if self.committed_selection != Some(area) {
-            return;
-        }
-        let objects: Vec<AnnotationObject> = rects
-            .into_iter()
-            .map(|rect| {
-                let object = AnnotationObject::new(self.next_id, AnnotationKind::Redact { rect });
-                self.next_id += 1;
-                object
-            })
-            .collect();
-        self.history.record(EditCommand::AddMany(objects.clone()));
-        self.objects.extend(objects);
-        self.selected_id = None;
-        self.redraw(hwnd);
-        self.show_notice(hwnd, message);
     }
 }

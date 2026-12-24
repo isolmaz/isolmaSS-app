@@ -11,8 +11,9 @@ mod tests;
 
 pub use engine::SystemEngine;
 
-/// Margin, in pixels, a redaction keeps around the words it covers so no glyph edge peeks out.
-const REDACTION_PADDING: i32 = 2;
+/// Margin a redaction keeps around the words it covers so no glyph edge peeks out, in pixels
+/// of the image the engine read: a word is found no more precisely than that.
+const REDACTION_PADDING: f32 = 2.0;
 
 /// A word's box in image pixels. The engine reports fractions of a pixel, and a shrunk image
 /// maps back to fractions as well.
@@ -50,12 +51,61 @@ impl WordBox {
     fn scaled(self, x: f32, y: f32) -> Self {
         Self::new(self.left * x, self.top * y, self.right * x, self.bottom * y)
     }
+
+    fn inflated(self, margin: f32) -> Self {
+        Self::new(
+            self.left - margin,
+            self.top - margin,
+            self.right + margin,
+            self.bottom + margin,
+        )
+    }
+
+    /// The box around this one turned clockwise by `degrees` around `center`; exactly this
+    /// one for 0. Rows are counted downwards, so clockwise turns the x axis towards the
+    /// y axis.
+    fn turned(self, degrees: f32, center: (f32, f32)) -> Self {
+        if degrees == 0.0 {
+            return self;
+        }
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let corner = |x: f32, y: f32| {
+            let (dx, dy) = (x - center.0, y - center.1);
+            let (x, y) = (
+                center.0 + dx * cos - dy * sin,
+                center.1 + dx * sin + dy * cos,
+            );
+            Self::new(x, y, x, y)
+        };
+        corner(self.left, self.top)
+            .union(corner(self.right, self.top))
+            .union(corner(self.left, self.bottom))
+            .union(corner(self.right, self.bottom))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrWord {
     pub text: String,
-    pub bounds: WordBox,
+    /// The box as the engine reports it: with the text turned upright. Distances between
+    /// words are measured between these.
+    pub upright: WordBox,
+    /// The part of the image that hides the word: its box where the word stands in the
+    /// image, with [`REDACTION_PADDING`] around it.
+    pub cover: WordBox,
+}
+
+impl OcrWord {
+    /// A word the engine found at `upright` in an image of `size` pixels whose text is turned
+    /// clockwise by `angle` degrees around the centre of the image.
+    pub fn new(text: String, upright: WordBox, angle: f32, size: (i32, i32)) -> Self {
+        let center = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        Self {
+            text,
+            upright,
+            cover: upright.turned(angle, center).inflated(REDACTION_PADDING),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +115,9 @@ pub struct OcrLine {
 }
 
 impl OcrLine {
+    /// The line with its covers, padding included, in the pixels of an image `x` times as
+    /// wide and `y` times as tall. The upright boxes are only compared with each other and
+    /// keep their size.
     fn scaled(self, x: f32, y: f32) -> Self {
         Self {
             text: self.text,
@@ -72,8 +125,8 @@ impl OcrLine {
                 .words
                 .into_iter()
                 .map(|word| OcrWord {
-                    text: word.text,
-                    bounds: word.bounds.scaled(x, y),
+                    cover: word.cover.scaled(x, y),
+                    ..word
                 })
                 .collect(),
         }
@@ -198,12 +251,12 @@ pub trait Engine: Send + Sync {
     /// The longest side, in pixels, of an image the engine takes.
     fn max_dimension(&self) -> u32;
 
-    /// The lines found in `image`, with word boxes in the pixels of that image.
+    /// The lines found in `image`, with the covers of the words in the pixels of that image.
     fn recognize(&self, image: &OcrImage) -> Recognized;
 }
 
 /// Recognizes the text in `image`. An image with a side beyond the engine's limit is shrunk
-/// first; the word boxes always come back in the pixels of `image`.
+/// first; the covers of the words always come back in the pixels of `image`.
 pub fn recognize(engine: &dyn Engine, image: &OcrImage) -> Recognized {
     let (width, height) = fit(image.width, image.height, engine.max_dimension());
     if (width, height) == (image.width, image.height) {
@@ -317,23 +370,17 @@ fn clipboard_text(lines: &[OcrLine]) -> String {
 }
 
 /// One rectangle in capture pixels for each e-mail address and phone number in `lines`,
-/// which were recognized in the pixels of `area`: the match's word boxes, rounded outwards,
-/// padded, and kept inside `area`.
+/// which were recognized in the pixels of `area`: the covers of the match's words, rounded
+/// outwards and kept inside `area`.
 fn redaction_rects(lines: &[OcrLine], area: Rect) -> Vec<Rect> {
     matching::sensitive_boxes(lines)
         .into_iter()
-        .filter_map(|bounds| {
-            let padded = Rect::new(
-                area.left + bounds.left.floor() as i32 - REDACTION_PADDING,
-                area.top + bounds.top.floor() as i32 - REDACTION_PADDING,
-                area.left + bounds.right.ceil() as i32 + REDACTION_PADDING,
-                area.top + bounds.bottom.ceil() as i32 + REDACTION_PADDING,
-            );
+        .filter_map(|cover| {
             let inside = Rect::new(
-                padded.left.max(area.left),
-                padded.top.max(area.top),
-                padded.right.min(area.right),
-                padded.bottom.min(area.bottom),
+                (area.left + cover.left.floor() as i32).max(area.left),
+                (area.top + cover.top.floor() as i32).max(area.top),
+                (area.left + cover.right.ceil() as i32).min(area.right),
+                (area.top + cover.bottom.ceil() as i32).min(area.bottom),
             );
             (!inside.is_empty()).then_some(inside)
         })

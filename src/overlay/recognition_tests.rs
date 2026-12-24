@@ -1,5 +1,6 @@
 //! Copy text (Ctrl+Shift+C) and Redact emails and phone numbers (Ctrl+Shift+R): how the
-//! commands start, that a second request waits, and what a finished recognition changes.
+//! commands start, that a second request and the exports wait, and what a finished
+//! recognition changes.
 //! The engine is canned, so no recognition language is needed.
 use super::recognition::RecognitionJob;
 use super::test_support::*;
@@ -51,10 +52,12 @@ impl Engine for Gated {
 fn word(text: &str, left: f32, top: f32, right: f32, bottom: f32) -> OcrLine {
     OcrLine {
         text: text.to_string(),
-        words: vec![OcrWord {
-            text: text.to_string(),
-            bounds: WordBox::new(left, top, right, bottom),
-        }],
+        words: vec![OcrWord::new(
+            text.to_string(),
+            WordBox::new(left, top, right, bottom),
+            0.0,
+            (400, 300),
+        )],
     }
 }
 
@@ -332,6 +335,13 @@ fn a_second_request_while_one_runs_is_ignored() {
         .as_ref()
         .expect("the first job runs on");
     assert_eq!((job.id, job.intent), (id, Intent::CopyText));
+    assert_eq!(
+        state.notice_text(),
+        Some(crate::i18n::t(
+            "Text recognition is still running. Try again when it finishes."
+        )),
+        "nobody takes the redaction for started"
+    );
     release.send(()).unwrap();
     settle(&mut state, &window);
     assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
@@ -384,16 +394,236 @@ fn a_result_for_another_job_is_dropped_and_an_empty_one_frees_the_editor() {
     assert_eq!(state.object_count(), 3);
 }
 
+fn run_again() -> Option<&'static str> {
+    Some(crate::i18n::t(
+        "The selection changed meanwhile. Run the redaction again.",
+    ))
+}
+
 #[test]
-fn redactions_are_dropped_once_the_selection_has_moved() {
+fn redactions_cover_what_was_read_even_after_the_selection_moved() {
     let window = TestWindow::new();
     let (mut state, _) = state_with(Ok(sensitive_lines()));
     state.start_recognition(window.0, Intent::RedactSensitive);
-    state.committed_selection = Some(Rect::new(110, 100, 510, 400));
+    // Shift+Right: the region goes 10 px on, the pixels that were read do not.
+    assert_eq!(state.handle_key_down(window.0, 39, SHIFT).0, 0);
+    assert_eq!(
+        state.committed_selection(),
+        Some(Rect::new(110, 100, 510, 400))
+    );
     settle(&mut state, &window);
-    assert!(redact_rects(&state).is_empty());
+    assert_eq!(redact_rects(&state), vec![EMAIL_RECT, PHONE_RECT]);
     assert!(state.recognition.job.is_none());
+    assert_eq!(
+        state.notice.as_deref(),
+        run_again(),
+        "the strip that came into the region was not read"
+    );
+}
+
+#[test]
+fn nothing_found_in_a_selection_that_has_moved_since_asks_to_run_again() {
+    let window = TestWindow::new();
+    let (mut state, _) = state_with(Ok(Vec::new()));
+    state.start_recognition(window.0, Intent::RedactSensitive);
+    state.committed_selection = Some(Rect::new(100, 90, 500, 390));
+    settle(&mut state, &window);
+    assert_eq!(state.notice.as_deref(), run_again());
+}
+
+#[test]
+fn a_selection_that_only_shrank_has_been_read_completely() {
+    let window = TestWindow::new();
+    let (mut state, _) = state_with(Ok(sensitive_lines()));
+    state.start_recognition(window.0, Intent::RedactSensitive);
+    state.committed_selection = Some(Rect::new(100, 100, 480, 300));
+    settle(&mut state, &window);
+    assert_eq!(redact_rects(&state), vec![EMAIL_RECT, PHONE_RECT]);
+    assert_eq!(
+        state.notice,
+        Some(crate::i18n::tf("Redacted {} items", &[&2]))
+    );
+}
+
+#[test]
+fn the_redactions_of_a_discarded_selection_wait_in_it() {
+    let window = TestWindow::new();
+    let (mut state, _) = state_with(Ok(sensitive_lines()));
+    state.start_recognition(window.0, Intent::RedactSensitive);
+    state.begin_reselect((520, 420));
+    state.finish_reselect();
+    state.set_selection_active(Rect::new(520, 420, 620, 470));
+    assert!(
+        !state.export_blocked(window.0),
+        "the new region has no redaction to wait for"
+    );
+    settle(&mut state, &window);
+    assert_eq!(state.object_count(), 0);
     assert_eq!(state.notice, None);
+
+    state.undo();
+    assert_eq!(redact_rects(&state), vec![EMAIL_RECT, PHONE_RECT]);
+    assert_eq!(state.object_count(), 3);
+    assert!(!state.export_blocked(window.0));
+    state.undo();
+    assert_eq!(state.object_count(), 1, "both boxes are one undo step");
+}
+
+#[test]
+fn a_selection_put_back_before_its_redaction_is_ready_still_waits_for_it() {
+    let window = TestWindow::new();
+    let (mut state, _, release) = gated_state();
+    state.start_recognition(window.0, Intent::RedactSensitive);
+    state.discard_session();
+    assert!(!state.is_redacting());
+    assert!(state.restore_discarded_session());
+    assert!(state.export_blocked(window.0));
+    release.send(()).unwrap();
+    settle(&mut state, &window);
+    assert!(!state.export_blocked(window.0));
+}
+
+#[test]
+fn a_redaction_that_fails_for_a_discarded_selection_is_reported() {
+    let _ = take_action_error();
+    let window = TestWindow::new();
+    let (mut state, _) = state_with(Err(OcrFailure::Failed("boom".into())));
+    state.start_recognition(window.0, Intent::RedactSensitive);
+    state.discard_session();
+    settle(&mut state, &window);
+    let (_, message) = take_action_error().expect("the failure is reported");
+    assert_eq!(message, "boom");
+}
+
+#[test]
+fn a_running_job_says_what_it_does_until_it_is_done() {
+    let window = TestWindow::new();
+    for (letter, text) in [
+        ('c', crate::i18n::t("Reading the text…")),
+        ('r', crate::i18n::t("Looking for emails and phone numbers…")),
+    ] {
+        let (mut state, _, release) = gated_state();
+        state.notice = Some("older".into());
+        press(&mut state, &window, letter, CTRL | SHIFT);
+        assert_eq!(state.notice_text(), Some(text));
+        // A passing notice covers it for a moment only.
+        state.show_notice(window.0, "passing".into());
+        assert_eq!(state.notice_text(), Some("passing"));
+        state.clear_notice(window.0);
+        assert_eq!(state.notice_text(), Some(text));
+        state.composite_scene();
+        assert!(state.notice_rect.is_some(), "it is drawn as a notice");
+        release.send(()).unwrap();
+        settle(&mut state, &window);
+        state.clear_notice(window.0);
+        assert_eq!(state.notice_text(), None);
+    }
+}
+
+/// Every way to ask for an export: the shortcuts and the toolbar and menu commands.
+fn request_exports(state: &mut OverlayState, window: &TestWindow, mut check: impl FnMut(&str)) {
+    for (letter, mods) in [
+        ('c', CTRL),
+        ('s', CTRL),
+        ('s', CTRL | SHIFT),
+        ('u', CTRL),
+        ('t', CTRL),
+        ('\r', 0),
+    ] {
+        press(state, window, letter, mods);
+        check(&format!("{letter:?} with {mods}"));
+    }
+    for action in [
+        ToolbarAction::Copy,
+        ToolbarAction::Save,
+        ToolbarAction::Upload,
+        ToolbarAction::Pin,
+    ] {
+        state.activate_toolbar_item(window.0, ToolbarItem::Action(action), (0, 0));
+        check(&format!("{action:?}"));
+    }
+}
+
+#[test]
+fn nothing_is_exported_while_a_redaction_is_running() {
+    let _ = take_action_error();
+    let window = TestWindow::new();
+    let folder = TempDir::new("export-while-redacting");
+    let (mut state, _, release) = gated_state();
+    state.settings.save_directory = folder.0.clone();
+    state.settings.close_after_action = true;
+    press(&mut state, &window, 'r', CTRL | SHIFT);
+    let refused =
+        crate::i18n::t("Not exported: the redaction is still running. Try again when it finishes.");
+    request_exports(&mut state, &window, |request| {
+        for message in [
+            WM_EDITOR_SAVE_AS,
+            WM_EDITOR_PIN,
+            WM_EDITOR_CLOUD_SETUP,
+            WM_CLOSE,
+        ] {
+            assert!(!window.has(message), "{request}: message {message:#x}");
+        }
+        assert!(window.exists(), "{request}");
+    });
+    assert_eq!(state.notice_text(), Some(refused));
+    assert!(folder.entries().is_empty());
+    assert!(!state.committed_result);
+    assert!(take_action_error().is_none());
+    // Copy text waits as well.
+    press(&mut state, &window, 'c', CTRL | SHIFT);
+    assert_eq!(job_intent(&state), Some(Intent::RedactSensitive));
+
+    release.send(()).unwrap();
+    settle(&mut state, &window);
+    press(&mut state, &window, 's', CTRL);
+    assert_eq!(
+        folder.entries().len(),
+        1,
+        "the finished job lets it through"
+    );
+}
+
+#[test]
+fn exports_do_not_wait_for_copy_text() {
+    let window = TestWindow::new();
+    let (mut state, _, release) = gated_state();
+    state.start_recognition(window.0, Intent::CopyText);
+    assert!(!state.export_blocked(window.0));
+    release.send(()).unwrap();
+    settle(&mut state, &window);
+}
+
+#[test]
+fn a_redaction_whose_message_got_lost_is_applied_instead_of_blocking_for_good() {
+    let window = TestWindow::new();
+    let (mut state, _) = state_with(Ok(sensitive_lines()));
+    state.start_recognition(window.0, Intent::RedactSensitive);
+    let _lost = wait_for_result(&window);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Refused every time, the last time too: the user has not seen the boxes yet.
+    while state.is_redacting() {
+        assert!(state.export_blocked(window.0));
+        assert!(Instant::now() < deadline, "the worker ends");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(redact_rects(&state), vec![EMAIL_RECT, PHONE_RECT]);
+    assert_eq!(
+        state.notice,
+        Some(crate::i18n::tf("Redacted {} items", &[&2]))
+    );
+    assert!(!state.export_blocked(window.0));
+}
+
+#[test]
+fn a_failed_redaction_is_reported_and_lets_exports_through() {
+    let _ = take_action_error();
+    let window = TestWindow::new();
+    let (mut state, _) = state_with(Err(OcrFailure::Failed("boom".into())));
+    state.start_recognition(window.0, Intent::RedactSensitive);
+    settle(&mut state, &window);
+    assert!(take_action_error().is_some());
+    assert!(!state.export_blocked(window.0));
 }
 
 #[test]
@@ -416,12 +646,14 @@ fn a_worker_that_cannot_start_is_reported() {
     let (mut state, _) = state_with(Ok(Vec::new()));
     let job = RecognitionJob {
         id: 1,
-        intent: Intent::CopyText,
+        intent: Intent::RedactSensitive,
         area: Rect::new(100, 100, 500, 400),
         outcome: Arc::default(),
     };
     state.adopt_recognition(window.0, job, Err(std::io::Error::other("no thread")));
     assert!(state.recognition.job.is_none());
+    assert!(!state.export_blocked(window.0));
+    assert_eq!(state.notice_text(), None);
     let (title, message) = take_action_error().expect("the failure is reported");
     assert_eq!(title, crate::i18n::t("Text recognition failed"));
     assert_eq!(message, "no thread");

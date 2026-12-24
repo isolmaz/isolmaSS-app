@@ -596,6 +596,18 @@ impl AnnotationObject {
         }
     }
 
+    /// Moves this annotation along with the region it was drawn in. Blur and Redact stay:
+    /// they belong to the captured pixels they cover, and a moving region leaves those where
+    /// they are.
+    pub fn follow_region(&mut self, dx: i32, dy: i32) {
+        if !matches!(
+            self.kind,
+            AnnotationKind::Blur { .. } | AnnotationKind::Redact { .. }
+        ) {
+            self.translate(dx, dy);
+        }
+    }
+
     pub fn geometry_bounds(&self) -> Rect {
         match &self.kind {
             AnnotationKind::Rectangle { rect, .. }
@@ -1276,7 +1288,8 @@ pub(crate) fn render_highlight(
 }
 
 /// Applies a fast mosaic pixelation / box-average blur directly to a 32-bit BGRA buffer.
-/// Makes underlying text completely unreadable while keeping smooth performance.
+/// It is a visual effect, not redaction: every block still carries the average of the pixels
+/// below it, from which text can be guessed.
 pub fn apply_pixelate_blur(
     buffer: &mut [u8],
     width: i32,
@@ -1411,6 +1424,8 @@ pub enum EditCommand {
     Selection {
         before: Rect,
         after: Rect,
+        /// How far the annotations that follow the region moved with it
+        /// ([`AnnotationObject::follow_region`]).
         shift: (i32, i32),
     },
     Modify {
@@ -1535,6 +1550,11 @@ impl HistoryManager {
         !self.redo_stack.is_empty()
     }
 
+    /// Whether there is nothing to undo and nothing to redo.
+    pub fn is_empty(&self) -> bool {
+        !self.can_undo() && !self.can_redo()
+    }
+
     /// Reverses the last action, updating `objects`.
     pub fn undo(&mut self, objects: &mut Vec<AnnotationObject>) -> bool {
         let Some(cmd) = self.undo_stack.pop() else {
@@ -1567,7 +1587,7 @@ impl HistoryManager {
                 shift,
             } => {
                 for object in objects.iter_mut() {
-                    object.translate(-shift.0, -shift.1);
+                    object.follow_region(-shift.0, -shift.1);
                 }
                 self.selection_update = Some(before);
                 self.redo_stack.push(EditCommand::Selection {
@@ -1627,7 +1647,7 @@ impl HistoryManager {
                 shift,
             } => {
                 for object in objects.iter_mut() {
-                    object.translate(shift.0, shift.1);
+                    object.follow_region(shift.0, shift.1);
                 }
                 self.selection_update = Some(after);
                 self.undo_stack.push(EditCommand::Selection {
@@ -2083,6 +2103,104 @@ mod tests {
             history.take_selection_update(),
             Some(Rect::new(2, 1, 52, 51))
         );
+    }
+
+    fn region_move(before: Rect, shift: (i32, i32)) -> EditCommand {
+        EditCommand::Selection {
+            before,
+            after: Rect::new(
+                before.left + shift.0,
+                before.top + shift.1,
+                before.right + shift.0,
+                before.bottom + shift.1,
+            ),
+            shift,
+        }
+    }
+
+    #[test]
+    fn only_blur_and_redact_stay_behind_when_the_region_moves() {
+        let rect = Rect::new(10, 10, 30, 20);
+        for fixed in [redact_kind(rect), blur_kind(rect)] {
+            let mut object = object(fixed.clone());
+            object.follow_region(7, -3);
+            assert_eq!(object.kind, fixed);
+        }
+        for kind in [
+            rectangle_kind(rect, 2),
+            arrow_kind((1, 2), (30, 40), 2),
+            pen_kind(&[(1, 2), (3, 4)], 2),
+            highlight_kind(&[(1, 2), (3, 4)], 2),
+            step_kind((20, 20), 10),
+            text_kind((5, 5), "a", 20),
+        ] {
+            let mut moved = object(kind.clone());
+            let mut expected = object(kind);
+            moved.follow_region(7, -3);
+            expected.translate(7, -3);
+            assert_eq!(moved.kind, expected.kind);
+        }
+    }
+
+    #[test]
+    fn undoing_and_redoing_region_moves_leaves_redactions_on_their_pixels() {
+        let t0 = Instant::now();
+        let start = Rect::new(0, 0, 50, 50);
+        let redaction = redact_kind(Rect::new(20, 20, 40, 30));
+        let mut objects = vec![
+            AnnotationObject::new(1, frame_at(0)),
+            AnnotationObject::new(2, redaction.clone()),
+        ];
+        let mut history = HistoryManager::default();
+        // Two merged moves of the region, (2, 1) in total.
+        history.record_merge_at(region_move(start, (2, 0)), MergeKey::Nudge, t0);
+        history.record_merge_at(
+            region_move(Rect::new(2, 0, 52, 50), (0, 1)),
+            MergeKey::Nudge,
+            t0 + Duration::from_millis(50),
+        );
+        // Then the redaction itself moves, and the region once more.
+        let moved_redaction = redact_kind(Rect::new(25, 20, 45, 30));
+        history.record(EditCommand::Modify {
+            id: 2,
+            old_kind: redaction.clone(),
+            new_kind: moved_redaction.clone(),
+        });
+        history.record(region_move(Rect::new(2, 1, 52, 51), (10, 10)));
+        objects[0].translate(12, 11);
+        objects[1].kind = moved_redaction.clone();
+        let frame = objects[0].kind.clone();
+
+        assert!(history.undo(&mut objects));
+        assert_eq!(objects[1].kind, moved_redaction);
+        assert!(history.undo(&mut objects));
+        assert_eq!(objects[1].kind, redaction);
+        assert!(history.undo(&mut objects));
+        assert_eq!(history.take_selection_update(), Some(start));
+        assert_eq!(objects[0].kind, frame_at(0));
+        assert_eq!(objects[1].kind, redaction);
+        assert!(!history.can_undo());
+
+        while history.redo(&mut objects) {}
+        assert_eq!(
+            history.take_selection_update(),
+            Some(Rect::new(12, 11, 62, 61))
+        );
+        assert_eq!(objects[0].kind, frame);
+        assert_eq!(objects[1].kind, moved_redaction);
+    }
+
+    #[test]
+    fn a_history_is_empty_without_steps_in_either_direction() {
+        let mut history = HistoryManager::default();
+        let mut objects = vec![AnnotationObject::new(7, frame_at(1))];
+        assert!(history.is_empty());
+        history.record(nudge(7, 0, 1));
+        assert!(!history.is_empty());
+        history.undo(&mut objects);
+        assert!(!history.is_empty(), "the step can still be redone");
+        history.clear();
+        assert!(history.is_empty());
     }
 
     #[test]

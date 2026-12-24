@@ -880,6 +880,178 @@ fn arrows_move_the_selection_and_its_objects_together() {
 }
 
 #[test]
+fn a_redaction_keeps_covering_its_pixels_when_the_selection_is_nudged_and_undone() {
+    let window = TestWindow::new();
+    let mut state = state_with_rectangle();
+    let start = state.committed_selection().unwrap();
+    let redaction = AnnotationKind::Redact {
+        rect: Rect::new(120, 120, 220, 140),
+    };
+    state.history.record(EditCommand::Add(AnnotationObject::new(
+        50,
+        redaction.clone(),
+    )));
+    state
+        .objects
+        .push(AnnotationObject::new(50, redaction.clone()));
+    // 100 px of room on the left: the eleventh nudge goes nowhere.
+    for _ in 0..11 {
+        press(&mut state, &window, LEFT, SHIFT);
+    }
+    press(&mut state, &window, DOWN, 0);
+    let moved = Rect::new(0, 101, 400, 401);
+    let moved_frame = Rect::new(50, 151, 150, 251);
+    assert_eq!(state.committed_selection(), Some(moved));
+    assert_eq!(rectangle_of(&state.objects[0]), moved_frame);
+    assert_eq!(state.objects[1].kind, redaction);
+
+    press(&mut state, &window, key('z'), CTRL);
+    assert_eq!(state.committed_selection(), Some(start));
+    assert_eq!(
+        rectangle_of(&state.objects[0]),
+        Rect::new(150, 150, 250, 250)
+    );
+    assert_eq!(state.objects[1].kind, redaction);
+
+    press(&mut state, &window, key('y'), CTRL);
+    assert_eq!(state.committed_selection(), Some(moved));
+    assert_eq!(rectangle_of(&state.objects[0]), moved_frame);
+    assert_eq!(state.objects[1].kind, redaction);
+}
+
+#[test]
+fn nudging_an_object_that_sticks_out_moves_it_only_the_way_that_was_asked_for() {
+    let window = TestWindow::new();
+    let mut state = state_with_rectangle();
+    state.committed_selection = Some(Rect::new(200, 100, 500, 400));
+    let id = state.objects[0].id;
+    state.set_selected_id(Some(id));
+    press(&mut state, &window, UP, 0);
+    assert_eq!(
+        rectangle_of(&state.objects[0]),
+        Rect::new(150, 149, 250, 249)
+    );
+    press(&mut state, &window, RIGHT, 0);
+    assert_eq!(
+        rectangle_of(&state.objects[0]),
+        Rect::new(151, 149, 251, 249)
+    );
+}
+
+/// A state whose selection was moved 20 px to the right before, with the first object
+/// selected and `gesture` in progress.
+fn state_in_gesture(gesture: impl FnOnce(&mut OverlayState)) -> OverlayState {
+    let mut state = state_with_rectangle();
+    let before = state.committed_selection().unwrap();
+    let shift = state.move_region(before, 20, 0);
+    let after = state.committed_selection().unwrap();
+    state.history.record(EditCommand::Selection {
+        before,
+        after,
+        shift,
+    });
+    state.selected_id = Some(state.objects[0].id);
+    gesture(&mut state);
+    state
+}
+
+#[test]
+fn keys_change_nothing_while_the_mouse_is_in_the_middle_of_a_gesture() {
+    let window = TestWindow::new();
+    let gestures: [fn(&mut OverlayState); 6] = [
+        |state| state.begin_test_selection_move(),
+        |state| state.begin_test_rectangle_gesture((300, 300), (350, 350)),
+        |state| {
+            state.dragging_object = Some(DragObjectState {
+                id: state.objects[0].id,
+                action: DragObjectAction::Move,
+                last_pos: (200, 200),
+                moved: true,
+                original_kind: state.objects[0].kind.clone(),
+            });
+        },
+        |state| {
+            state.thickness_input = Some(String::new());
+            state.thickness_drag = Some(ThicknessDrag {
+                start_y: 0,
+                start_value: state.active_thickness,
+                picked: state.active_thickness,
+                moved: true,
+            });
+        },
+        |state| state.pending_reselect = Some((10, 10)),
+        |state| {
+            state.set_text_edit(Some(TextEditState::new(
+                (200, 200),
+                "abc".to_string(),
+                [0, 0, 0, 255],
+                22,
+                None,
+            )));
+            state.text_dragging = true;
+        },
+    ];
+    for (index, gesture) in gestures.into_iter().enumerate() {
+        let mut state = state_in_gesture(gesture);
+        let selection = state.committed_selection();
+        let kind = state.objects[0].kind.clone();
+        let (tool, thickness) = (state.active_tool, state.active_thickness);
+        for (vk, mods) in [
+            (key('z'), CTRL),
+            (key('y'), CTRL),
+            (key('a'), CTRL),
+            (key('p'), 0),
+            (DELETE, 0),
+            (BACK, 0),
+            (LEFT, 0),
+            (UP, SHIFT),
+            (DOWN, CTRL),
+            (RETURN, 0),
+        ] {
+            press(&mut state, &window, vk, mods);
+        }
+        assert!(state.has_active_gesture(), "gesture {index} goes on");
+        assert_eq!(state.committed_selection(), selection, "gesture {index}");
+        assert_eq!(state.object_count(), 1, "gesture {index}");
+        assert_eq!(state.objects[0].kind, kind, "gesture {index}");
+        assert_eq!(
+            (state.active_tool, state.active_thickness),
+            (tool, thickness),
+            "gesture {index}"
+        );
+        assert!(window.exists(), "gesture {index}");
+        // The history still holds the two steps from before the gesture, and nothing else.
+        assert!(!state.history.can_redo(), "gesture {index}");
+        assert!(state.history.undo(&mut state.objects), "gesture {index}");
+        assert!(state.history.undo(&mut state.objects), "gesture {index}");
+        assert!(!state.history.can_undo(), "gesture {index}");
+        assert_eq!(state.object_count(), 0, "gesture {index}");
+    }
+}
+
+#[test]
+fn ctrl_z_after_releasing_a_new_region_brings_the_drawings_back() {
+    let window = TestWindow::new();
+    let mut state = state_with_rectangle();
+    let original = state.committed_selection();
+    state.begin_reselect((600, 450));
+    // Not while the new region is still being dragged: Esc is the key for that.
+    press(&mut state, &window, key('z'), CTRL);
+    assert_eq!(state.mode(), OverlayMode::DraggingSelection);
+    state.finish_reselect();
+    state.commit_selection(window.0, Rect::new(600, 450, 700, 550));
+    assert_eq!(state.object_count(), 0);
+    press(&mut state, &window, key('z'), CTRL);
+    assert_eq!(state.committed_selection(), original);
+    assert_eq!(state.object_count(), 1);
+    assert!(state.scene_dirty);
+    // Nothing was undone in the session that came back, so there is nothing to redo.
+    press(&mut state, &window, key('y'), CTRL);
+    assert_eq!(state.committed_selection(), original);
+    assert_eq!(state.object_count(), 1);
+}
+
+#[test]
 fn the_selection_stays_inside_the_capture_when_moved_with_arrows() {
     let window = TestWindow::new();
     let mut state = state_with_rectangle();
