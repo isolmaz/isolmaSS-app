@@ -9,6 +9,7 @@ Everything about using the app. Sharing and the Worker are covered in [CLOUDFLAR
 1. Start `isolmass.exe`; it stays in the notification area. Launching it again opens Settings of the running instance. If the taskbar is not ready yet, the capture shortcut already works and the icon appears as soon as Windows accepts it.
 2. Press **PrintScreen**, click the tray icon, or choose **Take screenshot** from the tray menu. The shortcut and an optional delay are configurable; the notification that announces a delayed capture is gone before the screenshot is taken. **Capture last region** in the tray menu opens the editor with the region you last copied, saved, uploaded or pinned already selected. Copy, Save, Upload and Pin to screen set it; it is forgotten when the app quits, and the menu item is grayed out until one of them has run. The region is cut to the bounding rectangle of the screens that are connected now; if it no longer touches any monitor, or less than 8 × 8 pixels of it remain, the editor opens without a region.
 3. Drag a region of at least 8 × 8 pixels, or click a visible window or an open menu when window snapping is on; a click on the desktop selects that monitor. **Ctrl+A** selects the whole monitor under the pointer instead (with a region already selected, it changes that region to the monitor, and Ctrl+Z undoes it). Resize from the corners or edge midpoints; drag the size label above the top-left corner to move the selection. Drawings move along with it, except **Blur** and **Redact** boxes: they stay on the pixels they cover.
+   Screenshots have standard 8-bit color. On a monitor with Windows HDR on, they can look brighter or paler than the screen.
 4. Draw with **Select/move**, **Frame**, **Arrow** and **Pen**, or open the chevron for **Ellipse**, **Line**, **Highlighter**, **Text**, **Numbered steps**, **Blur**, opaque **Redact** and **Pick color**. F10/Apps lists every command, also those without a button. Select a drawing to move, recolor, resize, change its width or delete it. The dashed selection box sits outside the stroke, so it never cuts through a thick line. Undo and redo cover every edit, up to the last 50 steps.
 5. Choose **Copy**, **Save**, Save as (Ctrl+Shift+S), **Upload** or **Pin to screen** (Ctrl+T). Editor chrome, handles and unfinished previews never appear in the output.
 
@@ -102,7 +103,7 @@ Uninstall isolmaSS in **Windows Settings › Apps**. This always removes the pro
 
 ## Files and privacy
 
-- Screenshots: the Windows Pictures folder → `Screenshots` by default.
+- Screenshots: the Windows Pictures folder → `Screenshots` by default. If OneDrive backs up Pictures, it syncs them as well.
 - Settings: `%APPDATA%\isolmaSS\settings.json` (at most 64 KiB, validated, saved atomically under a cross-process lock). It holds the Worker address but **no key or token**.
 - Worker keys and the optional image password: `%LOCALAPPDATA%\isolmaSS\cloud-credentials.bin`, encrypted for the current Windows user with DPAPI.
 - Upload staging: an encoded copy of the selection in `%TEMP%\isolmaSS\upload`, deleted when the upload card closes. A copy left there because the app was ended, or because a failed upload could not be saved when it quit, is removed by the same 24-hour sweep as the drag copies.
