@@ -17,6 +17,8 @@ const OPEN_FOLDER: usize = 102;
 const CHECK_UPDATES: usize = 103;
 const RECENT_FIRST: usize = 104;
 const CAPTURE_LAST_REGION: usize = 109;
+const COPY_LAST_LINK: usize = 110;
+const RETRY_UPLOAD: usize = 111;
 const EXIT: usize = 200;
 
 struct PopupMenu(HMENU);
@@ -36,6 +38,20 @@ fn last_region_flags(region: Option<Rect>) -> MENU_ITEM_FLAGS {
     } else {
         MF_STRING | MF_GRAYED
     }
+}
+
+/// The upload commands that apply right now, the keyboard route to what the mouse-only
+/// upload card offers: `link` is the link of this session's last upload, `failed` whether
+/// a failed upload is still open.
+fn upload_items(link: Option<&str>, failed: bool) -> Vec<(usize, &'static str)> {
+    let mut items = Vec::new();
+    if link.is_some() {
+        items.push((COPY_LAST_LINK, crate::i18n::t("&Copy last link")));
+    }
+    if failed {
+        items.push((RETRY_UPLOAD, crate::i18n::t("&Retry failed upload")));
+    }
+    items
 }
 
 fn append(menu: HMENU, id: usize, text: &str, flags: MENU_ITEM_FLAGS) -> Result<()> {
@@ -65,6 +81,10 @@ pub(super) fn show(
         crate::i18n::t("Capture &last region"),
         last_region_flags(crate::capture::last_region()),
     )?;
+    let last_link = crate::upload::last_link();
+    for (id, label) in upload_items(last_link.as_deref(), crate::toast::has_failed_upload()) {
+        append(menu.0, id, label, MF_STRING)?;
+    }
     append(menu.0, SETTINGS, crate::i18n::t("&Settings"), MF_STRING)?;
     append(
         menu.0,
@@ -130,6 +150,16 @@ pub(super) fn show(
     Ok(match selected {
         CAPTURE => Some(TrayCommand::Capture(Instant::now())),
         CAPTURE_LAST_REGION => Some(TrayCommand::CaptureLastRegion(Instant::now())),
+        // Done here rather than queued: the main loop runs commands only after an open
+        // window has closed, and a link must not reach the clipboard that late.
+        COPY_LAST_LINK => {
+            crate::toast::copy_last_link(owner);
+            None
+        }
+        RETRY_UPLOAD => {
+            crate::toast::retry_failed_upload();
+            None
+        }
         SETTINGS => Some(TrayCommand::Settings),
         OPEN_FOLDER => Some(TrayCommand::OpenFolder),
         CHECK_UPDATES => Some(TrayCommand::CheckUpdates),
@@ -150,5 +180,20 @@ mod tests {
     fn capture_last_region_is_grayed_out_until_a_region_exists() {
         assert_eq!(last_region_flags(None), MF_STRING | MF_GRAYED);
         assert_eq!(last_region_flags(Some(Rect::new(0, 0, 10, 10))), MF_STRING);
+    }
+
+    #[test]
+    fn upload_items_appear_only_when_they_apply() {
+        let ids = |link, failed| -> Vec<usize> {
+            upload_items(link, failed)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let link = Some("https://share.example.workers.dev/i/1");
+        assert!(ids(None, false).is_empty(), "nothing was uploaded yet");
+        assert_eq!(ids(link, false), [COPY_LAST_LINK]);
+        assert_eq!(ids(None, true), [RETRY_UPLOAD]);
+        assert_eq!(ids(link, true), [COPY_LAST_LINK, RETRY_UPLOAD]);
     }
 }

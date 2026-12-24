@@ -34,7 +34,9 @@ The Cloudflare window shows your Worker's usage, sets your limits and lists your
 
 **Setup is a one-time wizard.** The first upload asks you to sign in to Cloudflare in your browser and approve two permissions; the app then creates the Worker for you. You don't paste keys or use a command line. Passwords for new uploads, upload and storage limits, and automatic expiry are built in. Details: [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md).
 
-When the upload card says *Uploaded · link copied*, you can also **drag the image from the card** into a chat, a browser upload field or Explorer: the drop receives the image as a file, and text fields receive the link.
+**How long links last.** By default an image and its link are deleted after 30 days, or earlier once 50 newer images have been uploaded. Change both under **Limits** in the Cloudflare window.
+
+When the upload card says *Uploaded · link copied*, you can **delete the image again** right there, or **drag it from the card** into a chat, a browser upload field or Explorer: the drop receives the image as a file, and text fields receive the link. If an upload fails, the card keeps the screenshot until you choose **Try again** or **Save**.
 
 ## Capture
 

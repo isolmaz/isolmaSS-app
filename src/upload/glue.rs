@@ -1,13 +1,29 @@
-//! The two upload steps that need the live system: the HTTPS request to the user's
+//! The upload steps that need the live system: the HTTPS requests to the user's
 //! Worker over the real internet and the browser launch through the shell. What is
 //! sent, what is accepted and which links may be opened is decided in the parent module.
-use super::{Prepared, browser_target, send_with};
+use super::{Prepared, SendFailure, browser_target, delete_with, send_with};
 use crate::cloudflare_setup::{self, UploadProgress};
+use std::sync::atomic::AtomicBool;
 
 /// Sends the prepared screenshot (blocking) and returns its share link.
-/// `progress` receives `(bytes sent, total bytes)` while the file is written.
-pub fn send(prepared: &Prepared, progress: UploadProgress<'_>) -> Result<String, String> {
-    send_with(prepared, progress, &mut cloudflare_setup::api_request)
+/// `progress` receives `(bytes sent, total bytes)` while the file is written; setting
+/// `cancel` meanwhile stops the upload.
+pub fn send(
+    prepared: &Prepared,
+    progress: UploadProgress<'_>,
+    cancel: &AtomicBool,
+) -> Result<String, SendFailure> {
+    send_with(
+        prepared,
+        progress,
+        cancel,
+        &mut cloudflare_setup::upload_request,
+    )
+}
+
+/// Deletes the uploaded image behind `url` (blocking).
+pub fn delete(prepared: &Prepared, url: &str) -> Result<(), String> {
+    delete_with(prepared, url, &mut cloudflare_setup::api_request)
 }
 
 /// Opens a validated share link in the default browser.

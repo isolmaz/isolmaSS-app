@@ -521,7 +521,7 @@ pub fn backdrop_supported() -> bool {
 }
 
 /// The Windows build number from the registry, if it can be read.
-fn read_build_number() -> Option<u32> {
+pub(crate) fn read_build_number() -> Option<u32> {
     use std::ffi::c_void;
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 

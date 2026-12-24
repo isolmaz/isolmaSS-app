@@ -2,26 +2,61 @@
 //! encodes the image ([`prepare`]); sending happens on a background thread
 //! owned by the upload toast ([`crate::toast`]), so the editor closes at once.
 use crate::capture::Rect;
-use crate::cloudflare_setup::{self, CloudCredentials, RequestBody, UploadProgress};
+use crate::cloudflare_setup::{
+    self, CloudCredentials, Failure, MAX_UPLOAD_BYTES, RequestBody, UploadProgress,
+};
 use crate::save::save_buffer_to_image;
 use crate::settings::{SaveFormat, Settings};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+pub mod card;
 mod glue;
-pub use glue::{open_link, send};
+pub use glue::{delete, open_link, send};
 
+/// Posted to the toast when the result of its request is ready.
 pub const WM_UPLOAD_DONE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 41;
 /// Posted to the toast while the file is written: WPARAM is the share of the
-/// body already sent in per-mille, LPARAM the number of the attempt.
+/// body already sent in per-mille.
 pub const WM_UPLOAD_PROGRESS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 42;
 
 /// The encoded screenshot on disk; removed when the last owner drops it.
-struct TemporaryScreenshot(PathBuf);
+struct TemporaryScreenshot {
+    path: PathBuf,
+    /// Open without delete sharing: a failed upload's card can stay for days, and no sweep
+    /// of old files, by this or another process, may remove its image.
+    hold: Option<std::fs::File>,
+    /// Leaves the file to the sweep of old files when the last owner is gone.
+    keep: AtomicBool,
+}
+
+impl TemporaryScreenshot {
+    /// Takes over the encoded file at `path`.
+    fn own(path: PathBuf) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        let hold = std::fs::File::options()
+            .read(true)
+            .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+            .open(&path)
+            .ok();
+        Self {
+            path,
+            hold,
+            keep: AtomicBool::new(false),
+        }
+    }
+}
+
 impl Drop for TemporaryScreenshot {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0)
+        // Windows does not delete the file while it is held.
+        self.hold = None;
+        if *self.keep.get_mut() {
+            return;
+        }
+        if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             crate::diagnostics::record("temporary upload cleanup", &error.to_string());
@@ -36,18 +71,40 @@ pub struct Prepared {
     file: Arc<TemporaryScreenshot>,
     bytes: u64,
     format: SaveFormat,
+    /// The image is a JPEG because the PNG was too large to upload.
+    converted: bool,
     credentials: CloudCredentials,
+    /// The screenshots folder of the settings the image was prepared with.
+    save_directory: PathBuf,
 }
 
 impl Prepared {
     /// The encoded image on disk, there for as long as this value or a clone of it lives.
     pub fn path(&self) -> &Path {
-        &self.file.0
+        &self.file.path
     }
 
     /// File extension of the encoded image, without the dot.
     pub fn extension(&self) -> &'static str {
         self.format.extension()
+    }
+
+    /// The upload card of this image.
+    pub fn card(&self) -> card::Card {
+        card::Card::new(self.credentials.share_password.is_some(), self.converted)
+    }
+
+    /// Copies the encoded image into the screenshots folder, named like any saved screenshot.
+    pub fn save(&self) -> Result<PathBuf, String> {
+        crate::save::save_encoded(self.path(), &self.save_directory, self.format)
+    }
+
+    /// [`Self::save`] for a card that goes away without the user having decided about its
+    /// image. If that fails, the encoded file outlives this value and stays in the staging
+    /// folder until the sweep of old files.
+    pub fn rescue(&self) -> Result<PathBuf, String> {
+        self.save()
+            .inspect_err(|_| self.file.keep.store(true, Ordering::Release))
     }
 }
 
@@ -62,8 +119,31 @@ pub fn staging_directory() -> PathBuf {
     std::env::temp_dir().join("isolmaSS").join("upload")
 }
 
-/// Encodes the already-flattened editor selection to a private temporary file.
+/// Encodes the already-flattened editor selection to a private temporary file. A PNG that is
+/// too large for any Worker is encoded as JPEG instead; if that is too large as well, the
+/// editor gets the error while the capture is still open.
 pub fn prepare(
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    selection: &Rect,
+    settings: &Settings,
+) -> Result<Prepared, String> {
+    prepare_within(
+        &staging_directory(),
+        MAX_UPLOAD_BYTES,
+        pixels,
+        width,
+        height,
+        selection,
+        settings,
+    )
+}
+
+/// [`prepare`] with `directory` as the staging folder and `limit` as the largest upload.
+fn prepare_within(
+    directory: &Path,
+    limit: u64,
     pixels: &[u8],
     width: i32,
     height: i32,
@@ -74,14 +154,50 @@ pub fn prepare(
         crate::i18n::t("Connect Cloudflare in Settings > Sharing before uploading.").to_string()
     })?;
     let credentials = cloudflare_setup::load_credentials(origin)?;
+    let encode_as = |format| {
+        encode(
+            directory,
+            pixels,
+            width,
+            height,
+            selection,
+            format,
+            settings.jpeg_quality,
+        )
+    };
+    let mut format = settings.save_format;
+    let (mut file, mut bytes) = encode_as(format)?;
+    let converted = format == SaveFormat::Png && bytes > limit;
+    if converted {
+        format = SaveFormat::Jpeg;
+        (file, bytes) = encode_as(format)?;
+    }
+    if bytes > limit {
+        return Err(cloudflare_setup::too_large_message(bytes));
+    }
+    Ok(Prepared {
+        file: Arc::new(file),
+        bytes,
+        format,
+        converted,
+        credentials,
+        save_directory: settings.save_directory.clone(),
+    })
+}
+
+/// Encodes the selection to a new file in `directory` and returns it with its size.
+fn encode(
+    directory: &Path,
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    selection: &Rect,
+    format: SaveFormat,
+    jpeg_quality: u8,
+) -> Result<(TemporaryScreenshot, u64), String> {
     let unique = cloudflare_setup::generate_token()?;
-    let directory = staging_directory();
-    let output = directory.join(format!(
-        "isolmass-upload-{unique}.{}",
-        settings.save_format.extension()
-    ));
-    let file = Arc::new(TemporaryScreenshot(output.clone()));
-    let bytes = std::fs::create_dir_all(&directory)
+    let output = directory.join(format!("isolmass-upload-{unique}.{}", format.extension()));
+    std::fs::create_dir_all(directory)
         .map_err(crate::save::describe)
         .and_then(|_| {
             save_buffer_to_image(
@@ -90,21 +206,91 @@ pub fn prepare(
                 height,
                 selection,
                 &output,
-                settings.save_format,
-                settings.jpeg_quality,
+                format,
+                jpeg_quality,
             )
         })
-        .and_then(|_| std::fs::metadata(&output).map_err(crate::save::describe))
+        .map(TemporaryScreenshot::own)
+        .and_then(|file| {
+            let size = std::fs::metadata(&file.path).map_err(crate::save::describe)?;
+            Ok((file, size.len()))
+        })
         .map_err(|error| {
             crate::i18n::tf("Could not prepare the screenshot for upload: {}", &[&error])
-        })?
-        .len();
-    Ok(Prepared {
-        file,
-        bytes,
-        format: settings.save_format,
-        credentials,
+        })
+}
+
+/// Why an upload brought no link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendFailure {
+    pub reason: String,
+    /// The Worker may have stored the image all the same.
+    pub maybe_stored: bool,
+}
+
+/// The shape of [`cloudflare_setup::upload_request`]: origin, bearer token, content type,
+/// image password, image file, progress callback and cancel flag; the status and body back.
+type UploadRequest<'a> = dyn FnMut(
+        &str,
+        &str,
+        &str,
+        Option<&str>,
+        &Path,
+        UploadProgress<'_>,
+        &AtomicBool,
+    ) -> Result<(u32, Vec<u8>), Failure>
+    + 'a;
+
+/// Sends the prepared screenshot through `request`, the HTTPS call to the Worker
+/// ([`send`] passes [`cloudflare_setup::upload_request`]), and returns its share link.
+fn send_with(
+    prepared: &Prepared,
+    progress: UploadProgress<'_>,
+    cancel: &AtomicBool,
+    request: &mut UploadRequest<'_>,
+) -> Result<String, SendFailure> {
+    let type_name = match prepared.format {
+        SaveFormat::Png => "image/png",
+        SaveFormat::Jpeg => "image/jpeg",
+    };
+    let origin = prepared.credentials.origin.as_str();
+    let (status, body) = request(
+        origin,
+        &prepared.credentials.upload_token,
+        type_name,
+        prepared.credentials.share_password.as_deref(),
+        prepared.path(),
+        progress,
+        cancel,
+    )
+    .map_err(|failure| SendFailure {
+        reason: failure.message,
+        maybe_stored: failure.delivered,
+    })?;
+    if status != 201 {
+        return Err(SendFailure {
+            reason: cloudflare_setup::rejection(status, &body, Some(prepared.bytes)),
+            maybe_stored: false,
+        });
+    }
+    receipt_link(origin, &body).map_err(|reason| SendFailure {
+        reason,
+        maybe_stored: true,
     })
+}
+
+/// The share link in the Worker's answer to a stored upload.
+fn receipt_link(origin: &str, body: &[u8]) -> Result<String, String> {
+    let receipt: UploadReceipt = serde_json::from_slice(body).map_err(|_| {
+        crate::i18n::t("Cloudflare returned an invalid upload response.").to_string()
+    })?;
+    if !is_share_link(origin, &receipt.url) || receipt.url != format!("{origin}/i/{}", receipt.id) {
+        return Err(crate::i18n::t(
+            "Cloudflare returned a link that does not belong to this installation.",
+        )
+        .to_string());
+    }
+    Ok(receipt.url)
 }
 
 /// The shape of [`cloudflare_setup::api_request`]: origin, path, method, bearer token,
@@ -121,45 +307,48 @@ type ApiRequest<'a> = dyn FnMut(
     ) -> Result<(u32, Vec<u8>), String>
     + 'a;
 
-/// Sends the prepared screenshot through `request`, the HTTPS call to the Worker
-/// ([`send`] passes [`cloudflare_setup::api_request`]), and returns its share link.
-fn send_with(
-    prepared: &Prepared,
-    progress: UploadProgress<'_>,
-    request: &mut ApiRequest<'_>,
-) -> Result<String, String> {
-    let type_name = match prepared.format {
-        SaveFormat::Png => "image/png",
-        SaveFormat::Jpeg => "image/jpeg",
-    };
-    let origin = prepared.credentials.origin.as_str();
+/// Deletes the image behind `url`, a link [`send_with`] returned for `prepared`, through
+/// `request` ([`delete`] passes [`cloudflare_setup::api_request`]). An image the Worker no
+/// longer has counts as deleted.
+fn delete_with(prepared: &Prepared, url: &str, request: &mut ApiRequest<'_>) -> Result<(), String> {
+    let id = url.rsplit_once('/').map_or(url, |(_, id)| id);
     let (status, body) = request(
-        origin,
-        "/api/upload",
-        "POST",
-        &prepared.credentials.upload_token,
-        Some(type_name),
-        prepared.credentials.share_password.as_deref(),
-        RequestBody::File(&prepared.file.0),
-        progress,
+        &prepared.credentials.origin,
+        &format!("/api/images/{id}"),
+        "DELETE",
+        &prepared.credentials.admin_token,
+        None,
+        None,
+        RequestBody::Bytes(&[]),
+        None,
     )?;
-    if status != 201 {
-        return Err(cloudflare_setup::rejection(
-            status,
-            &body,
-            Some(prepared.bytes),
-        ));
+    match status {
+        200..=299 | 404 => Ok(()),
+        _ => Err(cloudflare_setup::rejection(status, &body, None)),
     }
-    let receipt: UploadReceipt = serde_json::from_slice(&body).map_err(|_| {
-        crate::i18n::t("Cloudflare returned an invalid upload response.").to_string()
-    })?;
-    if !is_share_link(origin, &receipt.url) || receipt.url != format!("{origin}/i/{}", receipt.id) {
-        return Err(crate::i18n::t(
-            "Cloudflare returned a link that does not belong to this installation.",
-        )
-        .to_string());
+}
+
+/// The link of this session's last upload, for the tray menu.
+static LAST_LINK: Mutex<Option<String>> = Mutex::new(None);
+
+fn last_link_slot() -> MutexGuard<'static, Option<String>> {
+    LAST_LINK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn last_link() -> Option<String> {
+    last_link_slot().clone()
+}
+
+pub fn remember_link(url: &str) {
+    *last_link_slot() = Some(url.to_owned());
+}
+
+/// Stops offering `url`, whose image was deleted.
+pub fn forget_link(url: &str) {
+    let mut last = last_link_slot();
+    if last.as_deref() == Some(url) {
+        *last = None;
     }
-    Ok(receipt.url)
 }
 
 /// True for `<origin>/i/<32-character id>`: the only links the app copies or
@@ -190,7 +379,6 @@ fn browser_target(url: &str) -> Result<Vec<u16>, String> {
 mod tests {
     use super::*;
     use crate::settings::test_env::{Sandbox, TempDir, lock};
-    use std::sync::Mutex;
 
     const ORIGIN: &str = "https://isolmass-share-abc.example.workers.dev";
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -278,8 +466,7 @@ mod tests {
         )
         .expect("prepare");
 
-        let path = prepared.file.0.clone();
-        assert_eq!(prepared.path(), path.as_path());
+        let path = prepared.path().to_owned();
         assert_eq!(prepared.extension(), "png");
         assert_eq!(path.parent(), Some(staging_directory().as_path()));
         let name = path.file_name().unwrap().to_str().unwrap();
@@ -313,11 +500,136 @@ mod tests {
             &connected(SaveFormat::Jpeg),
         )
         .expect("prepare");
-        let path = prepared.file.0.clone();
+        let path = prepared.path().to_owned();
         assert!(path.extension().is_some_and(|extension| extension == "jpg"));
         assert_eq!(&std::fs::read(&path).unwrap()[..2], [0xFF, 0xD8]);
         assert_eq!(prepared.format, SaveFormat::Jpeg);
         assert_eq!(prepared.extension(), "jpg");
+    }
+
+    /// Pixels that a PNG cannot compress, like a photo at its worst.
+    fn noise(width: i32, height: i32) -> Vec<u8> {
+        let mut state = 0x2545_f491u32;
+        (0..width * height * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 8) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_png_that_is_too_large_to_upload_becomes_a_jpeg() {
+        let sandbox = Sandbox::new("upload_convert");
+        cloudflare_setup::save_credentials(&credentials(None)).expect("store the keys");
+        let (width, height) = (200, 200);
+        let capture = noise(width, height);
+        // A folder of its own: other tests use the real one at the same time.
+        let staging = sandbox.path().join("staging");
+        let staged = || std::fs::read_dir(&staging).expect("staging folder").count();
+        let within = |limit, format| {
+            prepare_within(
+                &staging,
+                limit,
+                &capture,
+                width,
+                height,
+                &Rect::new(0, 0, width, height),
+                &connected(format),
+            )
+        };
+        let png = within(u64::MAX, SaveFormat::Png).expect("no limit").bytes;
+        let jpeg = within(u64::MAX, SaveFormat::Jpeg).expect("no limit").bytes;
+        assert!(jpeg < png, "{jpeg} < {png}");
+
+        let exact = within(png, SaveFormat::Png).expect("a PNG at the limit");
+        assert_eq!(exact.format, SaveFormat::Png);
+        assert!(!exact.converted);
+
+        let converted = within(png - 1, SaveFormat::Png).expect("a JPEG instead");
+        assert_eq!(converted.format, SaveFormat::Jpeg);
+        assert_eq!(converted.bytes, jpeg, "with the configured quality");
+        assert!(converted.converted, "the card says so");
+        assert_eq!(&std::fs::read(converted.path()).unwrap()[..2], [0xFF, 0xD8]);
+        assert_eq!(staged(), 2, "the refused PNG is deleted");
+
+        // A capture that does not fit as JPEG either is refused while the editor is open.
+        for format in [SaveFormat::Png, SaveFormat::Jpeg] {
+            assert_eq!(
+                within(jpeg - 1, format).err(),
+                Some(cloudflare_setup::too_large_message(jpeg))
+            );
+        }
+        drop((exact, converted));
+        assert_eq!(staged(), 0, "no refused or finished upload stays");
+    }
+
+    #[test]
+    fn an_owned_image_survives_every_sweep_until_its_last_owner_is_gone() {
+        let dir = TempDir::new("upload_hold");
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, b"image").unwrap();
+        let owned = TemporaryScreenshot::own(path.clone());
+        assert!(
+            std::fs::remove_file(&path).is_err(),
+            "nobody else can delete the only copy"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"image",
+            "readable meanwhile"
+        );
+        drop(owned);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn saving_copies_the_image_and_a_failed_rescue_keeps_the_encoded_file() {
+        let _state = crate::save::recent::isolated();
+        let dir = TempDir::new("upload_save");
+        let mut upload = prepared(&dir, SaveFormat::Jpeg, None, b"encoded image");
+        let encoded = upload.path().to_owned();
+        let saved = upload.save().expect("a copy in the screenshots folder");
+        assert_eq!(saved.parent(), Some(upload.save_directory.as_path()));
+        assert_eq!(saved.extension().unwrap(), "jpg");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"encoded image");
+        assert!(encoded.exists(), "the upload can still be tried again");
+
+        // The folder's name is taken by a file: neither saving nor rescuing works.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        upload.save_directory = blocked;
+        assert!(upload.save().is_err());
+        assert!(upload.rescue().is_err());
+        drop(upload);
+        assert!(encoded.exists(), "left for the sweep instead of being lost");
+
+        let upload = prepared(&dir, SaveFormat::Png, None, b"encoded image");
+        assert!(upload.rescue().is_ok());
+        let encoded = upload.path().to_owned();
+        drop(upload);
+        assert!(!encoded.exists(), "the saved copy replaces it");
+    }
+
+    #[test]
+    fn the_card_knows_about_the_password_and_the_conversion() {
+        let dir = TempDir::new("upload_card");
+        let plain = prepared(&dir, SaveFormat::Png, None, b"image");
+        assert_eq!(plain.card(), card::Card::new(false, false));
+        let protected = prepared(
+            &dir,
+            SaveFormat::Png,
+            Some("correct horse battery"),
+            b"image",
+        );
+        assert_eq!(protected.card(), card::Card::new(true, false));
+        let converted = Prepared {
+            converted: true,
+            ..plain
+        };
+        assert_eq!(converted.card(), card::Card::new(false, true));
     }
 
     #[test]
@@ -386,14 +698,14 @@ mod tests {
         let dir = TempDir::new("upload_cleanup");
         let file = dir.path().join("shot.png");
         std::fs::write(&file, b"image").unwrap();
-        drop(TemporaryScreenshot(file.clone()));
+        drop(TemporaryScreenshot::own(file.clone()));
         assert!(!file.exists());
         // Already gone: nothing to report.
-        drop(TemporaryScreenshot(file));
+        drop(TemporaryScreenshot::own(file));
         // Not deletable (a folder): the failure is recorded, the folder stays.
         let folder = dir.path().join("folder.png");
         std::fs::create_dir(&folder).unwrap();
-        drop(TemporaryScreenshot(folder.clone()));
+        drop(TemporaryScreenshot::own(folder.clone()));
         assert!(folder.is_dir());
     }
 
@@ -404,14 +716,25 @@ mod tests {
         password: Option<&str>,
         content: &[u8],
     ) -> Prepared {
-        let path = dir.path().join("upload.bin");
+        let name = cloudflare_setup::generate_token().expect("a unique name");
+        let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
         Prepared {
-            file: Arc::new(TemporaryScreenshot(path)),
+            file: Arc::new(TemporaryScreenshot::own(path)),
             bytes: content.len() as u64,
             format,
+            converted: false,
             credentials: credentials(password),
+            save_directory: dir.path().join("shots"),
         }
+    }
+
+    /// `send_with` for tests that neither watch nor cancel the upload.
+    fn send_plainly(
+        upload: &Prepared,
+        request: &mut UploadRequest<'_>,
+    ) -> Result<String, SendFailure> {
+        send_with(upload, None, &AtomicBool::new(false), request)
     }
 
     fn receipt(origin: &str, id: &str, url_id: &str) -> Vec<u8> {
@@ -434,20 +757,19 @@ mod tests {
             );
             let reported = Mutex::new(Vec::new());
             let progress = |sent: u64, total: u64| lock(&reported).push((sent, total));
+            let cancel = AtomicBool::new(true);
             let mut seen = None;
             let link = send_with(
                 &upload,
                 Some(&progress),
-                &mut |origin, path, method, bearer, content_type, password, body, progress| {
-                    let mut sent_file = None;
-                    if let RequestBody::File(file) = body {
-                        sent_file = Some(std::fs::read(file).unwrap());
-                    }
+                &cancel,
+                &mut |origin, bearer, content_type, password, image, progress, cancel| {
                     seen = Some((
-                        (origin.to_string(), path.to_string(), method.to_string()),
-                        (bearer.to_string(), content_type.map(str::to_string)),
+                        (origin.to_string(), bearer.to_string()),
+                        content_type.to_string(),
                         password.map(str::to_string),
-                        sent_file,
+                        std::fs::read(image).unwrap(),
+                        cancel.load(Ordering::Acquire),
                     ));
                     progress.expect("the progress callback is passed on")(13, 26);
                     Ok((201, receipt(ORIGIN, &id, &id)))
@@ -456,28 +778,19 @@ mod tests {
             .expect("share link");
 
             assert_eq!(link, format!("{ORIGIN}/i/{id}"));
-            let (target, authorization, password, body) = seen.expect("the request was made");
+            let (target, type_name, password, body, cancelled) =
+                seen.expect("the request was made");
             assert_eq!(
                 target,
-                (
-                    ORIGIN.to_string(),
-                    "/api/upload".to_string(),
-                    "POST".to_string()
-                )
+                (ORIGIN.to_string(), upload.credentials.upload_token.clone())
             );
-            assert_eq!(
-                authorization,
-                (
-                    upload.credentials.upload_token.clone(),
-                    Some(expected_type.to_string())
-                )
-            );
+            assert_eq!(type_name, expected_type);
             assert_eq!(password.as_deref(), Some("correct horse battery"));
             assert_eq!(
-                body.as_deref(),
-                Some(b"encoded image".as_slice()),
+                body, b"encoded image",
                 "the screenshot is sent from its file"
             );
+            assert!(cancelled, "the card's cancel flag reaches the request");
             assert_eq!(*lock(&reported), [(13, 26)]);
         }
     }
@@ -486,17 +799,26 @@ mod tests {
     fn send_reports_network_failures_unchanged() {
         let dir = TempDir::new("upload_offline");
         let upload = prepared(&dir, SaveFormat::Png, None, b"image");
-        let error = send_with(
-            &upload,
-            None,
-            &mut |_, _, _, _, _, password, _, progress| {
+        // Only an image that was sent in full can be online without a link.
+        for delivered in [false, true] {
+            let failure = send_plainly(&upload, &mut |_, _, _, password, _, progress, _| {
                 assert_eq!(password, None, "no image password configured");
                 assert!(progress.is_none());
-                Err("offline".to_string())
-            },
-        )
-        .unwrap_err();
-        assert_eq!(error, "offline");
+                Err(Failure {
+                    message: "offline".to_string(),
+                    delivered,
+                    ..Failure::default()
+                })
+            })
+            .unwrap_err();
+            assert_eq!(
+                failure,
+                SendFailure {
+                    reason: "offline".to_string(),
+                    maybe_stored: delivered,
+                }
+            );
+        }
     }
 
     #[test]
@@ -505,10 +827,12 @@ mod tests {
         let dir = TempDir::new("upload_rejected_file");
         let upload = prepared(&dir, SaveFormat::Png, None, &vec![0; 1_500_000]);
         let rejected = |status: u32, body: &[u8]| {
-            send_with(&upload, None, &mut |_, _, _, _, _, _, _, _| {
+            let failure = send_plainly(&upload, &mut |_, _, _, _, _, _, _| {
                 Ok((status, body.to_vec()))
             })
-            .unwrap_err()
+            .unwrap_err();
+            assert!(!failure.maybe_stored, "a refused image is not online");
+            failure.reason
         };
         assert!(rejected(401, b"{}").contains("no longer matches your Worker"));
         let too_large = rejected(413, b"");
@@ -528,10 +852,10 @@ mod tests {
         let dir = TempDir::new("upload_receipt");
         let upload = prepared(&dir, SaveFormat::Png, None, b"image");
         let answer = |body: Vec<u8>| {
-            send_with(&upload, None, &mut |_, _, _, _, _, _, _, _| {
-                Ok((201, body.clone()))
-            })
-            .unwrap_err()
+            let failure = send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((201, body.clone())))
+                .unwrap_err();
+            assert!(failure.maybe_stored, "the Worker did accept the image");
+            failure.reason
         };
         let id = "B2".repeat(16);
         assert_eq!(
@@ -550,5 +874,65 @@ mod tests {
             foreign,
             "the link must name the id of the receipt"
         );
+    }
+
+    #[test]
+    fn deleting_asks_the_admin_api_for_the_uploaded_image() {
+        let _sandbox = Sandbox::new("upload_delete");
+        let dir = TempDir::new("upload_delete_file");
+        let upload = prepared(&dir, SaveFormat::Png, None, b"image");
+        let id = "D4".repeat(16);
+        let url = format!("{ORIGIN}/i/{id}");
+        let mut asked = Vec::new();
+        let mut delete = |status: u32, body: &[u8]| {
+            delete_with(
+                &upload,
+                &url,
+                &mut |origin, path, method, bearer, content_type, password, _, _| {
+                    assert_eq!((content_type, password), (None, None));
+                    asked.push([origin, path, method, bearer].map(str::to_string));
+                    Ok((status, body.to_vec()))
+                },
+            )
+        };
+        assert_eq!(delete(200, br#"{"deleted":true}"#), Ok(()));
+        assert_eq!(
+            delete(404, br#"{"error":"Image not found."}"#),
+            Ok(()),
+            "an image that is already gone needs no deletion"
+        );
+        let refused = delete(401, b"{}").unwrap_err();
+        assert!(refused.contains("Reconnect"), "{refused}");
+        let expected = [
+            ORIGIN,
+            &format!("/api/images/{id}"),
+            "DELETE",
+            &upload.credentials.admin_token,
+        ]
+        .map(str::to_string);
+        assert_eq!(asked, vec![expected; 3]);
+
+        assert_eq!(
+            delete_with(&upload, &url, &mut |_, _, _, _, _, _, _, _| {
+                Err("offline".to_string())
+            }),
+            Err("offline".to_string())
+        );
+    }
+
+    #[test]
+    fn the_last_link_is_offered_until_its_image_is_deleted() {
+        let (first, second) = (format!("{ORIGIN}/i/1"), format!("{ORIGIN}/i/2"));
+        remember_link(&first);
+        remember_link(&second);
+        assert_eq!(last_link().as_deref(), Some(second.as_str()));
+        forget_link(&first);
+        assert_eq!(
+            last_link().as_deref(),
+            Some(second.as_str()),
+            "deleting an older image leaves the last link alone"
+        );
+        forget_link(&second);
+        assert_eq!(last_link(), None);
     }
 }

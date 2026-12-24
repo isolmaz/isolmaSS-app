@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{
@@ -272,6 +273,10 @@ fn remove_secret(path: PathBuf) -> Result<(), String> {
     }
 }
 
+/// A WinHTTP connection or request handle, used and closed only by the thread that opened
+/// it. WinHTTP does not allow another thread to close a handle that a synchronous call is
+/// using, so cancelling a request only sets a flag, which the sending thread checks between
+/// its calls before it closes its own handle.
 struct InternetHandle(*mut c_void);
 impl Drop for InternetHandle {
     fn drop(&mut self) {
@@ -295,6 +300,60 @@ pub enum RequestBody<'a> {
 /// Receives `(bytes sent, total bytes)` while a file body is being written.
 pub type UploadProgress<'a> = Option<&'a (dyn Fn(u64, u64) + Sync)>;
 
+/// The largest body the app sends, which is also the highest per-image limit a Worker
+/// accepts in its settings.
+pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Where a request connects: a Cloudflare host over HTTPS, or the plain-HTTP loopback
+/// server of the tests.
+#[derive(Clone, Copy)]
+struct Endpoint<'a> {
+    host: &'a str,
+    port: u16,
+    flags: WINHTTP_OPEN_REQUEST_FLAGS,
+}
+
+impl<'a> Endpoint<'a> {
+    fn https(host: &'a str) -> Self {
+        Self {
+            host,
+            port: INTERNET_DEFAULT_HTTPS_PORT,
+            flags: WINHTTP_FLAG_SECURE,
+        }
+    }
+}
+
+/// One request, apart from the server it goes to.
+#[derive(Clone, Copy)]
+struct Request<'a> {
+    path: &'a str,
+    method: &'a str,
+    bearer: Option<&'a str>,
+    content_type: Option<&'a str>,
+    password: Option<&'a str>,
+    body: RequestBody<'a>,
+    progress: UploadProgress<'a>,
+    /// Set from another thread to stop the request before its body is out.
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl Request<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
+
+    /// Fails once the request was cancelled. This is not asked any more when the whole
+    /// body is out: an image may be stored by then, and only the answer tells its link.
+    fn check_cancelled(&self) -> Result<(), Failure> {
+        if self.cancelled() {
+            Err(crate::i18n::t("Upload cancelled").to_string().into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Performs one HTTPS request to exactly the configured Worker origin; redirects
 /// and credential forwarding to other hosts are forbidden.
 #[allow(clippy::too_many_arguments)]
@@ -308,30 +367,58 @@ pub fn api_request(
     body: RequestBody<'_>,
     progress: UploadProgress<'_>,
 ) -> Result<(u32, Vec<u8>), String> {
-    if !valid_cloud_origin(origin)
-        || !path.starts_with("/api/")
-        || path.contains("..")
-        || path.contains(['#', '\\', '\r', '\n'])
-        || !matches!(method, "GET" | "POST" | "PUT" | "DELETE")
-        || bearer.len() != 43
-        || !bearer
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(
-            crate::i18n::t("The Cloudflare request has an invalid address or key.").to_string(),
-        );
-    }
-    https_request(
-        &origin[8..],
+    let request = Request {
         path,
         method,
-        Some(bearer),
+        bearer: Some(bearer),
         content_type,
         password,
         body,
         progress,
-    )
+        cancel: None,
+    };
+    worker_request(origin, &request).map_err(|failure| failure.message)
+}
+
+/// Sends an image file to the Worker's upload endpoint, with the checks of
+/// [`api_request`]. Setting `cancel` stops it while the image is still being sent.
+pub fn upload_request(
+    origin: &str,
+    bearer: &str,
+    content_type: &str,
+    password: Option<&str>,
+    image: &Path,
+    progress: UploadProgress<'_>,
+    cancel: &AtomicBool,
+) -> Result<(u32, Vec<u8>), Failure> {
+    let request = Request {
+        path: "/api/upload",
+        method: "POST",
+        bearer: Some(bearer),
+        content_type: Some(content_type),
+        password,
+        body: RequestBody::File(image),
+        progress,
+        cancel: Some(cancel),
+    };
+    worker_request(origin, &request)
+}
+
+fn worker_request(origin: &str, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
+    if !valid_cloud_origin(origin)
+        || !request.path.starts_with("/api/")
+        || request.path.contains("..")
+        || request.path.contains(['#', '\\', '\r', '\n'])
+        || !matches!(request.method, "GET" | "POST" | "PUT" | "DELETE")
+        || !request.bearer.is_some_and(valid_token)
+    {
+        return Err(
+            crate::i18n::t("The Cloudflare request has an invalid address or key.")
+                .to_string()
+                .into(),
+        );
+    }
+    https_request(Endpoint::https(&origin[8..]), request)
 }
 
 /// Fixed Cloudflare OAuth and management hosts; never send an OAuth bearer to
@@ -360,23 +447,38 @@ pub fn control_request(
     {
         return Err(crate::i18n::t("Invalid Cloudflare API target or access token.").to_string());
     }
-    https_request(host, path, method, bearer, content_type, None, body, None)
+    let request = Request {
+        path,
+        method,
+        bearer,
+        content_type,
+        password: None,
+        body,
+        progress: None,
+        cancel: None,
+    };
+    https_request(Endpoint::https(host), &request).map_err(|failure| failure.message)
 }
 
-/// A failed attempt; `retryable` marks transport failures where repeating the
-/// request cannot duplicate its effect.
-struct Failure {
-    message: String,
-    retryable: bool,
+/// Why a request got no answer.
+#[derive(Debug, Default)]
+pub struct Failure {
+    pub message: String,
+    /// A transport failure where repeating the request cannot duplicate its effect.
+    pub retryable: bool,
     /// The host name could not be resolved.
-    unresolved: bool,
+    pub unresolved: bool,
+    /// The connection broke while the body was being written: the server never had all
+    /// of it, but may have refused it.
+    pub cut_off: bool,
+    /// The whole body was sent, so the request may have taken effect.
+    pub delivered: bool,
 }
 impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self {
             message,
-            retryable: false,
-            unresolved: false,
+            ..Self::default()
         }
     }
 }
@@ -405,32 +507,13 @@ fn transient(error: &windows::core::Error) -> bool {
     .any(|&code| error.code() == windows::core::HRESULT::from_win32(code))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn https_request(
-    host: &str,
-    path: &str,
-    method: &str,
-    bearer: Option<&str>,
-    content_type: Option<&str>,
-    password: Option<&str>,
-    body: RequestBody<'_>,
-    progress: UploadProgress<'_>,
-) -> Result<(u32, Vec<u8>), String> {
+fn https_request(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
     const ATTEMPTS: u32 = 4;
     let mut attempt = 1;
     loop {
-        match https_attempt(
-            host,
-            path,
-            method,
-            bearer,
-            content_type,
-            password,
-            body,
-            progress,
-        ) {
+        match https_attempt(endpoint, request) {
             Ok(response) => return Ok(response),
-            Err(failure) if failure.retryable && attempt < ATTEMPTS => {
+            Err(failure) if failure.retryable && attempt < ATTEMPTS && !request.cancelled() => {
                 crate::diagnostics::record(
                     "cloudflare network",
                     &format!("attempt {attempt} failed, retrying: {}", failure.message),
@@ -438,20 +521,45 @@ fn https_request(
                 if failure.unresolved {
                     // A DNS server failure (e.g. an unreachable IPv6 resolver)
                     // is cached by Windows; drop that entry so the retry asks again.
-                    flush_dns_entry(host);
+                    flush_dns_entry(endpoint.host);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(400 * attempt as u64));
                 attempt += 1;
             }
             Err(failure) if failure.unresolved => {
-                return Err(crate::i18n::tf(
-                    "{} Your computer could not resolve {}. Try again in a few seconds; if it persists, check the DNS servers of your network adapter (especially unreachable IPv6 DNS addresses).",
-                    &[&failure.message, &host],
-                ));
+                return Err(Failure {
+                    message: crate::i18n::tf(
+                        "{} Your computer could not resolve {}. Try again in a few seconds; if it persists, check the DNS servers of your network adapter (especially unreachable IPv6 DNS addresses).",
+                        &[&failure.message, &endpoint.host],
+                    ),
+                    ..failure
+                });
             }
-            Err(failure) => return Err(failure.message),
+            Err(failure) if failure.cut_off => {
+                return refusal(endpoint, request).ok_or(failure);
+            }
+            Err(failure) => return Err(failure),
         }
     }
+}
+
+/// Asks once more, without the image, why an upload was cut off. A server that refuses an
+/// upload may answer and close the connection while the image is still being sent, and
+/// Windows drops an answer that was not read before the connection was reset. The Worker
+/// checks the key and the daily limit before the image and never stores an empty body, so
+/// this can only repeat a refusal; `None` when there is none.
+fn refusal(endpoint: Endpoint<'_>, request: &Request<'_>) -> Option<(u32, Vec<u8>)> {
+    if !matches!(request.body, RequestBody::File(_)) {
+        return None;
+    }
+    let question = Request {
+        body: RequestBody::Bytes(&[]),
+        progress: None,
+        ..*request
+    };
+    https_attempt(endpoint, &question)
+        .ok()
+        .filter(|(status, _)| !matches!(*status, 200..=299 | 400))
 }
 
 /// Removes one host from the Windows DNS client cache, including a cached
@@ -526,34 +634,31 @@ fn session() -> Result<*mut c_void, String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn https_attempt(
-    host: &str,
-    path: &str,
-    method: &str,
-    bearer: Option<&str>,
-    content_type: Option<&str>,
-    password: Option<&str>,
-    body: RequestBody<'_>,
-    progress: UploadProgress<'_>,
-) -> Result<(u32, Vec<u8>), Failure> {
-    let mut file = match body {
-        RequestBody::File(path) => Some(std::fs::File::open(path).map_err(|error| {
-            crate::i18n::tf("Could not read the screenshot file: {}", &[&error])
-        })?),
-        RequestBody::Bytes(_) => None,
+fn https_attempt(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
+    request.check_cancelled()?;
+    let mut file;
+    let mut bytes;
+    let (source, size) = match request.body {
+        RequestBody::File(path) => {
+            file = std::fs::File::open(path).map_err(|error| {
+                crate::i18n::tf("Could not read the screenshot file: {}", &[&error])
+            })?;
+            let size = file
+                .metadata()
+                .map_err(|error| {
+                    crate::i18n::tf("Could not read the screenshot size: {}", &[&error])
+                })?
+                .len();
+            (&mut file as &mut dyn Read, size)
+        }
+        RequestBody::Bytes(content) => {
+            bytes = content;
+            (&mut bytes as &mut dyn Read, content.len() as u64)
+        }
     };
-    let size = match body {
-        RequestBody::File(path) => std::fs::metadata(path)
-            .map_err(|error| crate::i18n::tf("Could not read the screenshot size: {}", &[&error]))?
-            .len(),
-        RequestBody::Bytes(bytes) => bytes.len() as u64,
-    };
-    if size > 10 * 1024 * 1024 {
-        return Err(match body {
-            RequestBody::File(_) => {
-                worker_failure_message(WorkerFailure::TooLarge(size), local_reset_time)
-            }
+    if size > MAX_UPLOAD_BYTES {
+        return Err(match request.body {
+            RequestBody::File(_) => too_large_message(size),
             RequestBody::Bytes(_) => {
                 crate::i18n::t("The screenshot or setup request exceeds the allowed size.")
                     .to_string()
@@ -562,14 +667,9 @@ fn https_attempt(
         .into());
     }
     let session = session()?;
-    let host_wide = wide(host);
+    let host_wide = wide(endpoint.host);
     let connection = InternetHandle(unsafe {
-        WinHttpConnect(
-            session,
-            PCWSTR(host_wide.as_ptr()),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        )
+        WinHttpConnect(session, PCWSTR(host_wide.as_ptr()), endpoint.port, 0)
     });
     if connection.0.is_null() {
         return Err(crate::i18n::tf(
@@ -578,9 +678,9 @@ fn https_attempt(
         )
         .into());
     }
-    let path_wide = wide(path);
-    let method_wide = wide(method);
-    let request = InternetHandle(unsafe {
+    let path_wide = wide(request.path);
+    let method_wide = wide(request.method);
+    let handle = InternetHandle(unsafe {
         WinHttpOpenRequest(
             connection.0,
             PCWSTR(method_wide.as_ptr()),
@@ -588,10 +688,10 @@ fn https_attempt(
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            endpoint.flags,
         )
     });
-    if request.0.is_null() {
+    if handle.0.is_null() {
         return Err(crate::i18n::tf(
             "Could not create the Cloudflare request: {}",
             &[&windows::core::Error::from_win32()],
@@ -600,17 +700,45 @@ fn https_attempt(
     }
     unsafe {
         WinHttpSetOption(
-            Some(request.0),
+            Some(handle.0),
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
         )
     }
     .map_err(|error| crate::i18n::tf("Could not disable Cloudflare redirects: {}", &[&error]))?;
+    let headers: Vec<u16> = request_headers(request)?.encode_utf16().collect();
+    // Nothing has reached the application yet when the connection itself fails,
+    // so this stage is safe to repeat for every method.
+    unsafe { WinHttpSendRequest(handle.0, Some(&headers), None, 0, size as u32, 0) }.map_err(
+        |error| Failure {
+            retryable: transient(&error),
+            unresolved: unresolved(&error),
+            message: crate::i18n::tf(
+                "Could not reach Cloudflare; check your internet connection: {}",
+                &[&error],
+            ),
+            ..Failure::default()
+        },
+    )?;
+    match write_body(&handle, request, source, size) {
+        Ok(()) => read_answer(&handle, request).map_err(|failure| Failure {
+            delivered: true,
+            ..failure
+        }),
+        // An answer that is already there says more than the broken connection.
+        Err(failure) if failure.cut_off => read_answer(&handle, request).map_err(|_| failure),
+        Err(failure) => Err(failure),
+    }
+}
+
+/// The header lines of `request`: the accepted answer, the bearer token, the content type
+/// and the image password.
+fn request_headers(request: &Request<'_>) -> Result<String, String> {
     let mut headers = String::from("Accept: application/json\r\n");
-    if let Some(bearer) = bearer {
+    if let Some(bearer) = request.bearer {
         headers.push_str(&format!("Authorization: Bearer {bearer}\r\n"));
     }
-    if let Some(content_type) = content_type {
+    if let Some(content_type) = request.content_type {
         let multipart = content_type
             .strip_prefix("multipart/form-data; boundary=isolmass-")
             .is_some_and(|boundary| {
@@ -628,18 +756,16 @@ fn https_attempt(
                     | "image/jpeg"
             )
         {
-            return Err(crate::i18n::t("Unsupported Cloudflare content type.")
-                .to_string()
-                .into());
+            return Err(crate::i18n::t("Unsupported Cloudflare content type.").to_string());
         }
         headers.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
-    if let Some(password) = password {
+    if let Some(password) = request.password {
         if password.chars().count() < 12
             || password.len() > 128
             || password.chars().any(char::is_control)
         {
-            return Err(crate::i18n::t("Invalid image password.").to_string().into());
+            return Err(crate::i18n::t("Invalid image password.").to_string());
         }
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -661,92 +787,79 @@ fn https_attempt(
         headers.push_str(&value);
         headers.push_str("\r\n");
     }
-    let headers: Vec<u16> = headers.encode_utf16().collect();
-    // Nothing has reached the application yet when the connection itself fails,
-    // so this stage is safe to repeat for every method.
-    unsafe { WinHttpSendRequest(request.0, Some(&headers), None, 0, size as u32, 0) }.map_err(
-        |error| Failure {
-            retryable: transient(&error),
-            unresolved: unresolved(&error),
-            message: crate::i18n::tf(
-                "Could not reach Cloudflare; check your internet connection: {}",
-                &[&error],
-            ),
-        },
-    )?;
+    Ok(headers)
+}
+
+/// Writes the `size` bytes of `source`, the body of `request`, unless it is cancelled
+/// before the last of them.
+fn write_body(
+    handle: &InternetHandle,
+    request: &Request<'_>,
+    source: &mut dyn Read,
+    size: u64,
+) -> Result<(), Failure> {
     let mut buffer = [0u8; 64 * 1024];
-    match body {
-        RequestBody::Bytes(bytes) => {
-            for chunk in bytes.chunks(buffer.len()) {
-                let mut written = 0;
-                unsafe {
-                    WinHttpWriteData(
-                        request.0,
-                        Some(chunk.as_ptr().cast()),
-                        chunk.len() as u32,
-                        &mut written,
-                    )
+    let mut reporter = ProgressReporter::new(request.progress, size);
+    let mut sent = 0u64;
+    while sent < size {
+        request.check_cancelled()?;
+        let length = (size - sent).min(buffer.len() as u64) as usize;
+        let piece = &mut buffer[..length];
+        source.read_exact(piece).map_err(|error| {
+            crate::i18n::tf("Could not read the screenshot file: {}", &[&error])
+        })?;
+        let mut written = 0;
+        unsafe {
+            WinHttpWriteData(
+                handle.0,
+                Some(piece.as_ptr().cast()),
+                length as u32,
+                &mut written,
+            )
+        }
+        .map_err(|error| Failure {
+            message: match request.body {
+                RequestBody::File(_) => {
+                    crate::i18n::tf("Could not send the screenshot: {}", &[&error])
                 }
-                .map_err(|error| {
+                RequestBody::Bytes(_) => {
                     crate::i18n::tf("Could not send data to Cloudflare: {}", &[&error])
-                })?;
-                if written as usize != chunk.len() {
-                    return Err(crate::i18n::t(
-                        "The Cloudflare connection closed before the upload finished.",
-                    )
-                    .to_string()
-                    .into());
                 }
-            }
+            },
+            cut_off: true,
+            ..Failure::default()
+        })?;
+        if written as usize != length {
+            return Err(Failure {
+                message: crate::i18n::t(
+                    "The Cloudflare connection closed before the upload finished.",
+                )
+                .to_string(),
+                cut_off: true,
+                ..Failure::default()
+            });
         }
-        RequestBody::File(_) => {
-            let source = file.as_mut().expect("file body opened above");
-            let mut reporter = ProgressReporter::new(progress, size);
-            let mut sent = 0u64;
-            loop {
-                let count = source.read(&mut buffer).map_err(|error| {
-                    crate::i18n::tf("Could not read the screenshot file: {}", &[&error])
-                })?;
-                if count == 0 {
-                    break;
-                }
-                let mut written = 0;
-                unsafe {
-                    WinHttpWriteData(
-                        request.0,
-                        Some(buffer.as_ptr().cast()),
-                        count as u32,
-                        &mut written,
-                    )
-                }
-                .map_err(|error| crate::i18n::tf("Could not send the screenshot: {}", &[&error]))?;
-                if written as usize != count {
-                    return Err(crate::i18n::t(
-                        "The Cloudflare connection closed before the upload finished.",
-                    )
-                    .to_string()
-                    .into());
-                }
-                sent += count as u64;
-                reporter.sent(sent);
-            }
-        }
+        sent += length as u64;
+        reporter.sent(sent);
     }
+    Ok(())
+}
+
+/// Waits for the answer to a request that was sent and returns its status and body.
+fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
     // A request that was delivered may already have taken effect; only reads
     // are repeated after a lost response.
-    unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.map_err(|error| {
-        Failure {
-            retryable: method == "GET" && transient(&error),
-            unresolved: false,
-            message: crate::i18n::tf("Cloudflare did not respond: {}", &[&error]),
-        }
+    unsafe { WinHttpReceiveResponse(handle.0, std::ptr::null_mut()) }.map_err(|error| Failure {
+        retryable: request.method == "GET" && transient(&error),
+        message: crate::i18n::tf("Cloudflare did not respond: {}", &[&error]),
+        ..Failure::default()
     })?;
     let mut status = 0u32;
     let mut status_bytes = std::mem::size_of::<u32>() as u32;
     let mut index = 0u32;
     unsafe {
         WinHttpQueryHeaders(
-            request.0,
+            handle.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some((&mut status as *mut u32).cast()),
@@ -755,10 +868,11 @@ fn https_attempt(
         )
     }
     .map_err(|error| crate::i18n::tf("Could not read the Cloudflare status code: {}", &[&error]))?;
+    let mut buffer = [0u8; 64 * 1024];
     let mut data = Vec::new();
     loop {
         let mut available = 0u32;
-        unsafe { WinHttpQueryDataAvailable(request.0, &mut available) }.map_err(|error| {
+        unsafe { WinHttpQueryDataAvailable(handle.0, &mut available) }.map_err(|error| {
             crate::i18n::tf("Could not read the Cloudflare response: {}", &[&error])
         })?;
         if available == 0 {
@@ -777,7 +891,7 @@ fn https_attempt(
             let limit = remaining.min(buffer.len());
             unsafe {
                 WinHttpReadData(
-                    request.0,
+                    handle.0,
                     buffer.as_mut_ptr().cast(),
                     limit as u32,
                     &mut count,
@@ -793,7 +907,7 @@ fn https_attempt(
             remaining -= count as usize;
         }
     }
-    if bearer.is_some_and(|value| {
+    if request.bearer.is_some_and(|value| {
         data.windows(value.len())
             .any(|part| part == value.as_bytes())
     }) {
@@ -936,17 +1050,10 @@ pub fn worker_failure_message(failure: WorkerFailure, reset: impl FnOnce() -> St
             "This computer's upload key no longer matches your Worker. Reconnect in Settings › Sharing.",
         )
         .to_string(),
-        WorkerFailure::TooLarge(bytes) => {
-            let separator = if crate::i18n::current() == crate::i18n::Language::Turkish {
-                ','
-            } else {
-                '.'
-            };
-            crate::i18n::tf(
-                "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › Saving or raise the limit in Cloudflare › Limits.",
-                &[&megabytes(bytes, separator)],
-            )
-        }
+        WorkerFailure::TooLarge(bytes) => crate::i18n::tf(
+            "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › Saving or raise the limit in Cloudflare › Limits.",
+            &[&megabytes(bytes, decimal_separator())],
+        ),
         WorkerFailure::DailyLimit => crate::i18n::tf(
             "Today's upload limit is reached. It resets at {}, or raise it in Cloudflare › Limits.",
             &[&reset()],
@@ -971,6 +1078,26 @@ pub fn rejection(status: u32, body: &[u8], upload_bytes: Option<u64>) -> String 
         classify_worker_failure(status, body, upload_bytes),
         local_reset_time,
     )
+}
+
+/// Why an image of `bytes` cannot go to any Worker: it is over [`MAX_UPLOAD_BYTES`], which
+/// no Worker setting raises.
+pub fn too_large_message(bytes: u64) -> String {
+    crate::i18n::tf(
+        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region or lower the JPEG quality in Settings › Saving.",
+        &[
+            &megabytes(bytes, decimal_separator()),
+            &(MAX_UPLOAD_BYTES / (1024 * 1024)),
+        ],
+    )
+}
+
+fn decimal_separator() -> char {
+    if crate::i18n::current() == crate::i18n::Language::Turkish {
+        ','
+    } else {
+        '.'
+    }
 }
 
 /// Rounded up to a tenth of a MiB, so a capture never reads as smaller than it is.
@@ -1017,6 +1144,9 @@ fn local_clock_time(unix_seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn windows_protects_pairing_credentials() {
@@ -1130,6 +1260,230 @@ mod tests {
         assert!(reconnect.contains("Settings › Sharing"), "{reconnect}");
         assert_eq!(other, "Nope.");
         assert!(!asked.get(), "only the daily limit needs the reset time");
+    }
+
+    #[test]
+    fn an_image_over_the_highest_limit_is_not_told_to_raise_it() {
+        let _lock = crate::settings::test_env::lock(&crate::i18n::TEST_LANGUAGE_LOCK);
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::English);
+        let english = too_large_message(MAX_UPLOAD_BYTES + 1);
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::Turkish);
+        let turkish = too_large_message(MAX_UPLOAD_BYTES + 1);
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::System);
+        assert!(english.contains("10.1 MB"), "{english}");
+        assert!(english.contains("at most 10 MB"), "{english}");
+        assert!(!english.contains("Cloudflare › Limits"), "{english}");
+        assert!(turkish.contains("10,1 MB"), "{turkish}");
+    }
+
+    /// A plain-HTTP server on the loopback interface that hands each connection, with the
+    /// request head already read, to `serve`.
+    struct Loopback {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Loopback {
+        fn start(serve: impl Fn(&str, TcpStream) + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("local address").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let thread = std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    let mut head = Vec::new();
+                    let mut byte = [0u8];
+                    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                        head.push(byte[0]);
+                    }
+                    serve(&String::from_utf8_lossy(&head), stream);
+                }
+            });
+            Self {
+                port,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn upload(
+            &self,
+            image: &Path,
+            progress: UploadProgress<'_>,
+            cancel: &AtomicBool,
+        ) -> Result<(u32, Vec<u8>), Failure> {
+            let endpoint = Endpoint {
+                host: "127.0.0.1",
+                port: self.port,
+                flags: WINHTTP_OPEN_REQUEST_FLAGS(0),
+            };
+            let request = Request {
+                path: "/api/upload",
+                method: "POST",
+                bearer: None,
+                content_type: Some("image/png"),
+                password: None,
+                body: RequestBody::File(image),
+                progress,
+                cancel: Some(cancel),
+            };
+            https_request(endpoint, &request)
+        }
+    }
+
+    impl Drop for Loopback {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// The body length a request head announces; none counts as an empty body.
+    fn body_length(head: &str) -> u64 {
+        head.to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Reads until `length` bytes of the body or the end of the connection have come and
+    /// returns how many bytes that were.
+    fn read_body(stream: &mut TcpStream, length: u64) -> u64 {
+        let mut buffer = [0u8; 4096];
+        let mut count = 0;
+        while count < length {
+            match stream.read(&mut buffer) {
+                Ok(read) if read > 0 => count += read as u64,
+                _ => break,
+            }
+        }
+        count
+    }
+
+    fn answer(mut stream: &TcpStream, status: u16, body: &str) {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    /// More than the socket buffers of both ends hold, so a server that stops reading
+    /// leaves the upload unfinished.
+    const LARGE_IMAGE: usize = 8 * 1024 * 1024;
+
+    fn image_file(dir: &crate::settings::test_env::TempDir, bytes: usize) -> PathBuf {
+        let path = dir.path().join("image.png");
+        std::fs::write(&path, vec![7u8; bytes]).expect("write the image");
+        path
+    }
+
+    #[test]
+    fn a_refusal_sent_before_the_image_is_out_is_reported_instead_of_the_broken_connection() {
+        const REFUSAL: &str = r#"{"error":"Upload limit reached."}"#;
+        let dir = crate::settings::test_env::TempDir::new("cloud_refused");
+        let image = image_file(&dir, LARGE_IMAGE);
+        // Answers while the image is still coming and closes the connection on the rest.
+        let server = Loopback::start(|head, mut stream| {
+            read_body(&mut stream, body_length(head).min(1024));
+            answer(&stream, 429, REFUSAL);
+        });
+        let (status, body) = server
+            .upload(&image, None, &AtomicBool::new(false))
+            .expect("the server's answer");
+        assert_eq!(status, 429);
+        assert_eq!(String::from_utf8_lossy(&body), REFUSAL);
+    }
+
+    #[test]
+    fn an_upload_that_was_only_cut_off_reports_the_broken_connection() {
+        let dir = crate::settings::test_env::TempDir::new("cloud_cut_off");
+        let image = image_file(&dir, LARGE_IMAGE);
+        // Without an image the Worker has nothing to refuse but the empty body itself.
+        let server = Loopback::start(|head, mut stream| {
+            if body_length(head) == 0 {
+                answer(&stream, 400, r#"{"error":"No screenshot was sent."}"#);
+            } else {
+                read_body(&mut stream, 1024);
+            }
+        });
+        let failure = server
+            .upload(&image, None, &AtomicBool::new(false))
+            .expect_err("no usable answer");
+        assert!(failure.cut_off, "{failure:?}");
+        assert!(!failure.delivered, "the server never had the whole image");
+    }
+
+    #[test]
+    fn cancelling_stops_the_image_on_its_way() {
+        let dir = crate::settings::test_env::TempDir::new("cloud_cancelled");
+        let image = image_file(&dir, LARGE_IMAGE);
+        let received = Arc::new(AtomicU64::new(0));
+        let connections = Arc::new(AtomicU64::new(0));
+        let server = {
+            let (received, connections) = (received.clone(), connections.clone());
+            Loopback::start(move |head, mut stream| {
+                connections.fetch_add(1, Ordering::AcqRel);
+                received.fetch_add(read_body(&mut stream, body_length(head)), Ordering::AcqRel);
+            })
+        };
+        let cancel = AtomicBool::new(false);
+        let progress = |_: u64, _: u64| cancel.store(true, Ordering::Release);
+        let failure = server
+            .upload(&image, Some(&progress), &cancel)
+            .expect_err("the upload was cancelled");
+        assert_eq!(failure.message, crate::i18n::t("Upload cancelled"));
+        assert!(!failure.delivered);
+        drop(server);
+        assert!(received.load(Ordering::Acquire) < LARGE_IMAGE as u64);
+        assert_eq!(
+            connections.load(Ordering::Acquire),
+            1,
+            "a cancelled upload is not tried again"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_upload_that_was_sent_in_full_still_returns_the_answer() {
+        const STORED: &str = r#"{"id":"1"}"#;
+        let dir = crate::settings::test_env::TempDir::new("cloud_cancelled_late");
+        let image = image_file(&dir, 100_000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server = {
+            let cancel = cancel.clone();
+            Loopback::start(move |head, mut stream| {
+                read_body(&mut stream, body_length(head));
+                cancel.store(true, Ordering::Release);
+                answer(&stream, 201, STORED);
+            })
+        };
+        let (status, body) = server
+            .upload(&image, None, &cancel)
+            .expect("the answer names the stored image");
+        assert_eq!(status, 201);
+        assert_eq!(String::from_utf8_lossy(&body), STORED);
+    }
+
+    #[test]
+    fn an_answer_lost_after_the_whole_image_was_sent_leaves_open_whether_it_was_stored() {
+        let dir = crate::settings::test_env::TempDir::new("cloud_lost_answer");
+        let image = image_file(&dir, 100_000);
+        let server = Loopback::start(|head, mut stream| {
+            read_body(&mut stream, body_length(head));
+        });
+        let failure = server
+            .upload(&image, None, &AtomicBool::new(false))
+            .expect_err("no answer came");
+        assert!(failure.delivered, "{failure:?}");
+        assert!(!failure.retryable, "an upload is never sent twice");
     }
 
     #[test]

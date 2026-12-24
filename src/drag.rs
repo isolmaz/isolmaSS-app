@@ -5,7 +5,6 @@
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::{DRAGDROP_S_DROP, SYSTEMTIME};
@@ -25,12 +24,6 @@ const DROPFILES_LEN: usize = 20;
 const NAME_TRIES: u32 = 99;
 /// How long a dragged copy stays in the temporary folder if nothing else removed it.
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long after a drop its card's copy is kept: chat apps and browsers may read the file
-/// only after `DoDragDrop` has returned.
-const GRACE: Duration = Duration::from_secs(10);
-
-/// The deletions [`discard`] has started and that have not been waited for.
-static REMOVALS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// An `HDROP` buffer for one file: the `DROPFILES` header (offset of the list, drop point,
 /// non-client flag, wide-characters flag), the UTF-16 path and the double NUL that ends
@@ -111,7 +104,8 @@ pub fn directory() -> PathBuf {
 
 /// Copies `source`, the uploaded file, into `directory` as `<stem>.<extension>`, or
 /// `<stem>-2.<extension>`, `<stem>-3.<extension>`, … when an earlier card took that name.
-/// The bytes are copied from the file on disk, never held in memory.
+/// The bytes are copied from the file on disk, never held in memory. The copy gets the
+/// current time instead of its source's, since [`sweep`] goes by that.
 pub fn stage(source: &Path, directory: &Path, stem: &str, extension: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(directory)?;
     let path = (1..=NAME_TRIES)
@@ -122,6 +116,10 @@ pub fn stage(source: &Path, directory: &Path, stem: &str, extension: &str) -> io
         .find(|path| !path.exists())
         .ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?;
     std::fs::copy(source, &path)?;
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(SystemTime::now())?;
     Ok(path)
 }
 
@@ -185,43 +183,18 @@ fn dropped(outcome: HRESULT, effect: u32) -> bool {
     outcome == DRAGDROP_S_DROP && effect != 0
 }
 
-/// What is left of the grace period when the card closes `elapsed` after its last accepted
-/// drop; none when nothing was dropped.
-pub fn grace_left(elapsed: Option<Duration>) -> Duration {
-    elapsed.map_or(Duration::ZERO, |elapsed| GRACE.saturating_sub(elapsed))
-}
-
-/// Deletes a file; one that is already gone is fine, any other failure is recorded.
-fn remove_quietly(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
+/// Deals with the dragged copy of a card that is going away. A copy that a drop target
+/// accepted stays for [`sweep`]: chat apps read it after `DoDragDrop` has returned, and a
+/// web page may read it only when its form is submitted. Any other copy is deleted; one
+/// that is already gone is fine, another failure is recorded.
+pub fn release(copy: &Path, accepted: bool) {
+    if accepted {
+        return;
+    }
+    if let Err(error) = std::fs::remove_file(copy)
         && error.kind() != io::ErrorKind::NotFound
     {
         crate::diagnostics::record("drag cleanup", &error.to_string());
-    }
-}
-
-/// Deletes the dragged copy `path` after `wait`, on a background thread: right away
-/// (`Duration::ZERO`) for a card whose image was never dropped, after what is left of the
-/// grace period for one that was.
-pub fn discard(path: PathBuf, wait: Duration) {
-    let removal = std::thread::spawn(move || {
-        std::thread::sleep(wait);
-        remove_quietly(&path);
-    });
-    let mut pending = REMOVALS.lock().unwrap_or_else(PoisonError::into_inner);
-    pending.retain(|started| !started.is_finished());
-    pending.push(removal);
-}
-
-/// Waits until every deletion started by [`discard`] has been made, at most one grace
-/// period. A process that is about to end calls this, since ending would take the
-/// background thread, and with it the deletion, along.
-pub fn finish_pending() {
-    let mut guard = REMOVALS.lock().unwrap_or_else(PoisonError::into_inner);
-    let pending = std::mem::take(&mut *guard);
-    drop(guard);
-    for removal in pending {
-        let _ = removal.join();
     }
 }
 
@@ -365,10 +338,17 @@ mod tests {
         let source = dir.path().join("upload.bin");
         let bytes: Vec<u8> = (0..=255).cycle().take(70_000).collect();
         std::fs::write(&source, &bytes).unwrap();
+        // The card of a failed upload can be days old before its image is sent and dragged.
+        age(&source, KEEP * 2);
         let folder = dir.path().join("nested").join("drag");
         let staged = stage(&source, &folder, "isolmaSS-20260307-090502", "png").unwrap();
         assert_eq!(staged, folder.join("isolmaSS-20260307-090502.png"));
         assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+        assert_eq!(
+            remove_older_than(&folder, SystemTime::now(), KEEP),
+            0,
+            "the copy's day starts with the drag"
+        );
         assert!(source.exists(), "the upload file is left to its owner");
     }
 
@@ -556,79 +536,36 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_of_a_dropped_card_is_kept_for_ten_seconds_after_the_drop() {
-        let secs = Duration::from_secs;
-        assert_eq!(grace_left(None), Duration::ZERO, "nothing was dropped");
-        assert_eq!(grace_left(Some(Duration::ZERO)), secs(10));
-        assert_eq!(grace_left(Some(secs(4))), secs(6));
+    fn a_copy_that_a_drop_target_accepted_is_left_for_the_sweep() {
+        let dir = TempDir::new("drag_accepted");
+        let copy = dir.path().join("shot.png");
+        std::fs::write(&copy, b"image").unwrap();
+        release(&copy, true);
+        assert!(copy.exists(), "a web form may read it much later");
         assert_eq!(
-            grace_left(Some(Duration::from_millis(9_999))),
-            Duration::from_millis(1)
+            remove_older_than(dir.path(), SystemTime::now() + KEEP * 2, KEEP),
+            1,
+            "the sweep takes it after a day"
         );
-        assert_eq!(grace_left(Some(secs(10))), Duration::ZERO);
-        assert_eq!(grace_left(Some(secs(3600))), Duration::ZERO);
+        assert!(!copy.exists());
     }
 
     #[test]
-    fn a_discarded_copy_is_deleted_in_the_background_without_delay() {
-        let dir = TempDir::new("drag_discard");
+    fn a_copy_that_nobody_took_is_deleted_at_once() {
+        let dir = TempDir::new("drag_released");
         let copy = dir.path().join("shot.png");
         let neighbour = dir.path().join("neighbour.png");
         std::fs::write(&copy, b"image").unwrap();
         std::fs::write(&neighbour, b"image").unwrap();
-        discard(copy.clone(), Duration::ZERO);
-        finish_pending();
+        release(&copy, false);
         assert!(!copy.exists());
         assert!(neighbour.exists(), "only the named copy goes");
-        finish_pending();
-    }
-
-    #[test]
-    fn a_copy_that_was_just_dropped_survives_until_its_grace_period_is_over() {
-        let dir = TempDir::new("drag_grace");
-        let copy = dir.path().join("shot.png");
-        std::fs::write(&copy, b"image").unwrap();
-        let wait = Duration::from_millis(400);
-        let started = std::time::Instant::now();
-        discard(copy.clone(), wait);
-        assert!(copy.exists(), "a chat app may still be reading it");
-        finish_pending();
-        assert!(!copy.exists());
-        assert!(
-            started.elapsed() >= wait,
-            "ending the process waits for the deletion"
-        );
-    }
-
-    #[test]
-    fn discarding_a_copy_that_is_gone_or_cannot_be_deleted_changes_nothing_else() {
-        let dir = TempDir::new("drag_discard_fails");
-        discard(dir.path().join("gone.png"), Duration::ZERO);
+        // Already gone: nothing to do.
+        release(&copy, false);
+        // Not deletable (a folder): the failure is recorded, the folder stays.
         let folder = dir.path().join("folder.png");
         std::fs::create_dir(&folder).unwrap();
-        discard(folder.clone(), Duration::ZERO);
-        finish_pending();
-        assert!(folder.is_dir(), "a folder is not a copy and stays");
-    }
-
-    #[test]
-    fn finished_deletions_are_not_kept_in_the_list() {
-        let dir = TempDir::new("drag_reap");
-        let first = dir.path().join("first.png");
-        let second = dir.path().join("second.png");
-        std::fs::write(&first, b"image").unwrap();
-        std::fs::write(&second, b"image").unwrap();
-        let pending = || REMOVALS.lock().unwrap_or_else(PoisonError::into_inner);
-        discard(first, Duration::ZERO);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !pending().iter().all(JoinHandle::is_finished) && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        discard(second.clone(), Duration::ZERO);
-        assert_eq!(pending().len(), 1, "only the new deletion is waited for");
-        finish_pending();
-        assert_eq!(pending().len(), 0);
-        assert!(!second.exists());
+        release(&folder, false);
+        assert!(folder.is_dir());
     }
 }
