@@ -483,7 +483,9 @@ fn a_grip_of_the_selected_object_resizes_it() {
     let mut editor = Editor::new(selecting());
     let id = editor.state.objects[0].id;
     editor.state.set_selected_id(Some(id));
-    editor.drag((250, 250), (300, 320));
+    // At 96 DPI a grip is centered 4 px outside the stroke.
+    let grip = 250 + (editor.state.active_thickness + 1) / 2 + 4;
+    editor.drag((grip, grip), (grip + 50, grip + 70));
     assert_eq!(frame(&editor.state), Rect::new(150, 150, 300, 320));
     editor.ctrl('Z');
     assert_eq!(frame(&editor.state), FRAME);
