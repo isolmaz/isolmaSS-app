@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -569,34 +569,6 @@ pub struct CaptureBuffer {
     pub monitors: Vec<Monitor>,
 }
 
-static BUFFER_POOL: LazyLock<Mutex<Option<Vec<u8>>>> = LazyLock::new(|| Mutex::new(None));
-// Do not retain a multi-monitor screenshot's allocation while the daemon is idle.
-const MAX_POOLED_BYTES: usize = 4 * 1024 * 1024;
-
-fn take_dimmed_buffer(size: usize) -> Vec<u8> {
-    let mut dimmed = BUFFER_POOL
-        .lock()
-        .ok()
-        .and_then(|mut pool| pool.take())
-        .unwrap_or_default();
-    dimmed.resize(size, 0);
-    dimmed
-}
-
-impl Drop for CaptureBuffer {
-    fn drop(&mut self) {
-        let dimmed = std::mem::take(&mut self.dimmed);
-        if dimmed.capacity() <= MAX_POOLED_BYTES
-            && let Ok(mut pool) = BUFFER_POOL.lock()
-            && pool
-                .as_ref()
-                .is_none_or(|current| current.capacity() < dimmed.capacity())
-        {
-            *pool = Some(dimmed);
-        }
-    }
-}
-
 impl CaptureBuffer {
     /// Creates a dummy in-memory capture buffer for testing without capturing the display.
     pub fn dummy(width: i32, height: i32) -> Self {
@@ -672,7 +644,7 @@ impl CaptureBuffer {
         let bit_blt = bit_blt_start.elapsed();
 
         // Dim directly from the captured DIB; no full-screen copy is required.
-        let mut dimmed = take_dimmed_buffer(section.len);
+        let mut dimmed = vec![0u8; section.len];
         let dim_start = Instant::now();
         Self::fill_dimmed_buffer(section.pixels(), &mut dimmed);
         let dim = dim_start.elapsed();
@@ -1338,24 +1310,6 @@ mod tests {
         CaptureBuffer::fill_dimmed_buffer(&original, &mut dimmed);
         // v * 115 / 255, rounded down: 255 -> 115, 100 -> 45, 20 -> 9, 2 -> 0.
         assert_eq!(dimmed, [115, 45, 9, 255, 0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn dimmed_buffers_are_pooled_unless_they_are_oversized() {
-        assert_eq!(take_dimmed_buffer(24).len(), 24);
-
-        let mut capture = CaptureBuffer::dummy(1, 1);
-        capture.dimmed = Vec::with_capacity(MAX_POOLED_BYTES);
-        let pooled = capture.dimmed.capacity();
-        drop(capture);
-        let reused = take_dimmed_buffer(16);
-        assert_eq!(reused.len(), 16);
-        assert!(reused.capacity() >= pooled);
-
-        let mut capture = CaptureBuffer::dummy(1, 1);
-        capture.dimmed = Vec::with_capacity(MAX_POOLED_BYTES + 1);
-        drop(capture);
-        assert!(take_dimmed_buffer(16).capacity() <= MAX_POOLED_BYTES);
     }
 
     #[test]

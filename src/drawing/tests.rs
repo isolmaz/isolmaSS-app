@@ -60,8 +60,8 @@ fn spare_brush() -> HGDIOBJ {
 
 /// The object of `kind` selected while `with_object` runs for `key`. Every
 /// test reaches `with_object` through this one fixed instantiation, which
-/// therefore sees a cache hit, a cached creation, a temporary object (full
-/// cache) and a failed creation.
+/// therefore sees a cache hit, a cached creation, an eviction (full cache) and
+/// a failed creation.
 fn selected(hdc: HDC, key: Key, create: fn() -> HGDIOBJ, kind: OBJ_TYPE) -> HGDIOBJ {
     with_object(hdc, key, create, || current(hdc, kind))
 }
@@ -326,21 +326,27 @@ fn a_failed_creation_selects_a_stock_object_and_is_logged_once_per_key() {
 }
 
 #[test]
-fn a_full_cache_hands_out_temporary_objects_that_are_deleted_after_use() {
+fn a_full_cache_gives_up_the_object_unused_the_longest() {
     on_thread(|| {
         let canvas = Canvas::new(4, 4, COLORREF(0));
         let hdc = canvas.hdc;
-        for color in 0..48 {
-            with_brush(hdc, COLORREF(color), || ());
-        }
-        assert_eq!(cached_objects(), 48);
-        let temporary = brush_in_use(hdc, RED);
-        assert!(!alive(temporary), "deleted once the draw is over");
-        assert_eq!(cached_objects(), 48, "the cache stays bounded");
+        let brushes: Vec<HGDIOBJ> = (0..CACHED_OBJECTS as u32)
+            .map(|color| brush_in_use(hdc, COLORREF(color)))
+            .collect();
+        assert_eq!(cached_objects(), CACHED_OBJECTS);
+        // Used again, the first brush is no longer the oldest.
+        assert_eq!(brush_in_use(hdc, COLORREF(0)), brushes[0]);
+
         let spare = selected(hdc, Key::Brush(SPARE), spare_brush, OBJ_BRUSH);
-        assert!(!alive(spare), "any kind of object is temporary when full");
-        let kept = brush_in_use(hdc, COLORREF(5));
-        assert!(alive(kept), "cached brushes are not deleted");
+        assert_eq!(cached_objects(), CACHED_OBJECTS, "the cache stays bounded");
+        assert!(alive(spare), "what a full cache creates is kept");
+        assert!(!alive(brushes[1]), "the oldest object made room for it");
+        assert!(alive(brushes[0]));
+        assert_eq!(
+            selected(hdc, Key::Brush(SPARE), spare_brush, OBJ_BRUSH),
+            spare,
+            "the next draw does not create it again"
+        );
     });
 }
 

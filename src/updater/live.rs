@@ -323,8 +323,10 @@ pub fn poll(owner: HWND, allow_install: bool) -> bool {
         }
         Step::Idle => {}
     }
-    // An upload in flight is killed by the installer's exit request; wait like for an open editor.
-    let Some(path) = take_ready(allow_install && !crate::toast::upload_in_flight()) else {
+    // The installer's exit request would cut an upload or a save short; wait like for an open
+    // editor.
+    let busy = crate::toast::upload_in_flight() || crate::pin::saving();
+    let Some(path) = take_ready(allow_install && !busy) else {
         return false;
     };
     crate::tray::show_update_notification(

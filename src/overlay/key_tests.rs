@@ -169,6 +169,98 @@ fn f10_and_the_menu_key_need_a_laid_out_toolbar() {
 }
 
 #[test]
+fn f10_and_the_menu_key_ask_for_the_command_menu_outside_a_text_box() {
+    let window = TestWindow::new();
+    let folder = TempDir::new("keys-menu");
+    let mut state = export_state(&folder);
+    state.composite_scene();
+    for vk in [F10, APPS] {
+        press(&mut state, &window, vk, 0);
+        assert!(window.take(WM_EDITOR_MENU).is_some(), "vk {vk:#x}");
+    }
+    state.set_text_edit(editing_state("abc").text_edit.clone());
+    press(&mut state, &window, F10, 0);
+    assert!(!window.has(WM_EDITOR_MENU));
+}
+
+#[test]
+fn a_ctrl_shortcut_closes_the_width_wheel_and_does_its_work() {
+    let window = TestWindow::new();
+    let mut state = wheel_state("5");
+    let width = state.active_thickness;
+    set_overlay_text_editing(true);
+    press(&mut state, &window, key('z'), CTRL);
+    assert_eq!(state.object_count(), 0, "the rectangle is undone");
+    assert_eq!(state.thickness_input, None);
+    assert_eq!(state.active_thickness, width, "the digits are not applied");
+    assert!(!crate::hotkey::is_overlay_text_editing());
+
+    let mut state = wheel_state("5");
+    press(&mut state, &window, key('t'), CTRL);
+    assert!(window.take(WM_EDITOR_PIN).is_some());
+}
+
+#[test]
+fn ctrl_shift_z_redoes_in_the_editor_and_in_a_text_box() {
+    let window = TestWindow::new();
+    let mut state = state_with_rectangle();
+    press(&mut state, &window, key('z'), CTRL);
+    assert_eq!(state.object_count(), 0);
+    press(&mut state, &window, key('z'), CTRL | SHIFT);
+    assert_eq!(state.object_count(), 1);
+
+    let mut state = editing_state("abc");
+    press(&mut state, &window, BACK, 0);
+    press(&mut state, &window, key('z'), CTRL);
+    assert_eq!(edit(&state).text, "abc");
+    press(&mut state, &window, key('z'), CTRL | SHIFT);
+    assert_eq!(edit(&state).text, "ab");
+}
+
+#[test]
+fn a_held_key_repeats_editing_but_no_command_in_the_window_itself() {
+    let window = TestWindow::new();
+    let mut state = editing_state("abc");
+    // The Enter that is still held after opening the box does not close it again.
+    assert!(state.handle_window_key(window.0, RETURN, 0, true));
+    assert!(state.text_edit().is_some());
+    for repeat in [false, true] {
+        assert!(state.handle_window_key(window.0, BACK, 0, repeat));
+    }
+    assert_eq!(edit(&state).text, "a");
+    assert!(state.handle_window_key(window.0, RETURN, 0, false));
+    assert!(state.text_edit().is_none());
+}
+
+#[test]
+fn escape_with_the_windows_key_is_left_to_windows() {
+    let window = TestWindow::new();
+    let win = windows::Win32::UI::Input::KeyboardAndMouse::MOD_WIN.0;
+    let mut state = editing_state("abc");
+    assert!(!state.handle_window_key(window.0, ESCAPE, win, false));
+    assert!(state.text_edit().is_some());
+    assert!(state.handle_window_key(window.0, ESCAPE, 0, false));
+    assert!(state.text_edit().is_none());
+}
+
+#[test]
+fn the_caret_stops_while_another_window_is_active() {
+    let window = TestWindow::new();
+    let mut state = editing_state("abc");
+    set_caret_timer(window.0, Some(15));
+    state.window_activated(window.0, false);
+    assert!(!edit(&state).caret_visible);
+    assert!(state.scene_dirty, "the caret is gone from the picture");
+    assert!(!window.wait_for_timer(CARET_TIMER, std::time::Duration::from_millis(120)));
+    state.window_activated(window.0, true);
+    assert!(edit(&state).caret_visible);
+
+    let mut state = state_with_rectangle();
+    state.window_activated(window.0, true);
+    assert!(!state.scene_dirty, "without a text box nothing blinks");
+}
+
+#[test]
 fn escape_closes_a_text_box_before_anything_else() {
     let window = TestWindow::new();
     let mut state = editing_state("abc");
@@ -529,6 +621,7 @@ fn ctrl_s_while_typing_commits_the_text_and_saves_it() {
     )));
     press(&mut state, &window, key('s'), CTRL);
     assert_eq!(state.object_count(), 2);
+    finish_saves();
     assert_eq!(folder.entries().len(), 1);
 }
 
@@ -566,9 +659,10 @@ fn ctrl_s_saves_the_selection_and_closes_the_editor() {
     state.settings.close_after_action = true;
     state.settings.notify_after_save = true;
     press(&mut state, &window, key('s'), CTRL);
-    assert_eq!(folder.entries().len(), 1);
     assert!(state.committed_result);
-    assert!(!window.exists(), "the editor closes after saving");
+    assert!(!window.exists(), "the editor does not wait for the file");
+    finish_saves();
+    assert_eq!(folder.entries().len(), 1);
 }
 
 #[test]
@@ -578,6 +672,7 @@ fn ctrl_s_can_keep_the_editor_open_after_saving() {
     let mut state = export_state(&folder);
     state.settings.notify_after_save = false;
     press(&mut state, &window, key('s'), CTRL);
+    finish_saves();
     assert_eq!(folder.entries().len(), 1);
     assert!(window.exists());
     assert!(state.scene_dirty);
@@ -593,10 +688,12 @@ fn ctrl_s_reports_a_folder_that_cannot_be_written() {
     let mut state = export_state(&folder);
     state.settings.save_directory = blocker;
     press(&mut state, &window, key('s'), CTRL);
+    finish_saves();
     let (title, _) = take_action_error().expect("the failure is reported");
     assert_eq!(title, crate::i18n::t("Save failed"));
-    assert!(!state.committed_result);
+    // The editor still has the image, so the user can choose another folder.
     assert!(window.exists());
+    assert_eq!(state.object_count(), 1);
 }
 
 #[test]

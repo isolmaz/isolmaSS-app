@@ -388,10 +388,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Güncelleme penceresi açılamadı",
     ),
     (
-        "Could not prepare the clipboard image: {}",
-        "Pano görüntüsü hazırlanamadı: {}",
-    ),
-    (
         "Could not prepare the protected keys: {}",
         "Korumalı anahtarlar hazırlanamadı: {}",
     ),
@@ -801,6 +797,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Select an image in the list first.",
         "Önce listeden bir görsel seçin.",
     ),
+    ("Select the whole monitor", "Monitörün tamamını seç"),
     ("Select and move", "Seç ve taşı"),
     ("Select/move", "Seç/taşı"),
     (
@@ -895,6 +892,22 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The Cloudflare sign-in timed out. Connect again.",
         "Cloudflare giriş süresi doldu. Yeniden bağlanın.",
+    ),
+    (
+        "The disk is full. Free some space and try again.",
+        "Disk dolu. Yer açıp yeniden deneyin.",
+    ),
+    (
+        "The displays changed. The screenshot stays as it was taken.",
+        "Ekran düzeni değişti. Ekran görüntüsü alındığı gibi kalır.",
+    ),
+    (
+        "The folder cannot be reached. Check the drive or network, or choose another folder.",
+        "Klasöre ulaşılamıyor. Sürücüyü veya ağı kontrol edin ya da başka bir klasör seçin.",
+    ),
+    (
+        "The image could not be encoded (GDI+ status {}).",
+        "Görüntü kodlanamadı (GDI+ durumu {}).",
     ),
     (
         "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online.",
@@ -1206,6 +1219,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Warn only", "Yalnızca uyar"),
     ("Warn/stop at (%)", "Uyarı/durdurma eşiği (%)"),
     ("White", "Beyaz"),
+    (
+        "Windows denied access to the folder. Check its permissions or choose another folder.",
+        "Windows klasöre erişime izin vermedi. Klasörün izinlerini kontrol edin veya başka bir klasör seçin.",
+    ),
     ("WinHTTP could not start: {}", "WinHTTP başlatılamadı: {}"),
     (
         "Windows SHA-256 failed: {}",
@@ -1301,6 +1318,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "isolmaSS will quit after the current capture or window closes.",
         "Geçerli yakalama veya pencere kapandıktan sonra isolmaSS sonlanacak.",
     ),
+    (
+        "isolmaSS will quit after the screenshot is saved.",
+        "Ekran görüntüsü kaydedildikten sonra isolmaSS sonlanacak.",
+    ),
     ("isolmaSS {} is ready", "isolmaSS {} hazır"),
     (
         "isolmaSS {} is the latest version.",
@@ -1313,6 +1334,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "isolmaSS · Downloading update…",
         "isolmaSS · Güncelleme indiriliyor…",
+    ),
+    (
+        "{}\n\nThe screenshot stays on the screen. Right-click it to save it to another folder or to copy it.",
+        "{}\n\nEkran görüntüsü ekranda duruyor. Başka bir klasöre kaydetmek veya kopyalamak için görüntüye sağ tıklayın.",
     ),
     (
         "{}\nUse {} instead for this session?",

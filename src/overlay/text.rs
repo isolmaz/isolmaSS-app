@@ -12,6 +12,10 @@ mod ime {
     use windows::Win32::Graphics::Gdi::LOGFONTW;
 
     pub const CFS_POINT: u32 = 0x0002;
+    pub const GCS_COMPSTR: u32 = 0x0008;
+    pub const IACE_DEFAULT: u32 = 0x0010;
+    pub const NI_COMPOSITIONSTR: u32 = 0x0015;
+    pub const CPS_CANCEL: u32 = 0x0004;
 
     #[repr(C)]
     pub struct CompositionForm {
@@ -26,9 +30,55 @@ mod ime {
         pub fn ImmReleaseContext(hwnd: HWND, himc: *mut c_void) -> i32;
         pub fn ImmSetCompositionWindow(himc: *mut c_void, form: *const CompositionForm) -> i32;
         pub fn ImmSetCompositionFontW(himc: *mut c_void, font: *const LOGFONTW) -> i32;
+        pub fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+        pub fn ImmGetCompositionStringW(
+            himc: *mut c_void,
+            index: u32,
+            buffer: *mut c_void,
+            bytes: u32,
+        ) -> i32;
+        pub fn ImmNotifyIME(himc: *mut c_void, action: u32, index: u32, value: u32) -> i32;
         #[cfg(test)]
         pub fn ImmGetCompositionWindow(himc: *mut c_void, form: *mut CompositionForm) -> i32;
     }
+}
+
+/// Turns the input method of `hwnd` on or off.
+pub(super) fn enable_ime(hwnd: HWND, enabled: bool) {
+    // Without a context and flags the call detaches the one the window has.
+    let flags = if enabled { ime::IACE_DEFAULT } else { 0 };
+    unsafe {
+        let _ = ime::ImmAssociateContextEx(hwnd, std::ptr::null_mut(), flags);
+    }
+}
+
+/// Ends the composition in `hwnd` and returns the text it had come to, empty without one. The
+/// input method drops its copy, so the text cannot arrive a second time.
+pub(super) fn take_composition(hwnd: HWND) -> String {
+    // A window whose input method is off has no context; every call then fails harmlessly.
+    let context = unsafe { ime::ImmGetContext(hwnd) };
+    let text = composition_text(|buffer| unsafe {
+        ime::ImmGetCompositionStringW(
+            context,
+            ime::GCS_COMPSTR,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(buffer) as u32,
+        )
+    });
+    unsafe {
+        let _ = ime::ImmNotifyIME(context, ime::NI_COMPOSITIONSTR, ime::CPS_CANCEL, 0);
+        let _ = ime::ImmReleaseContext(hwnd, context);
+    }
+    text
+}
+
+/// The text `read` gives for a composition. Like `ImmGetCompositionStringW`, `read` fills the
+/// buffer and returns the size of the text in bytes, whatever fits, or a negative error.
+fn composition_text(mut read: impl FnMut(&mut [u16]) -> i32) -> String {
+    let units = |bytes: i32| usize::try_from(bytes).unwrap_or(0) / 2;
+    let mut text = vec![0; units(read(&mut []))];
+    let length = units(read(&mut text)).min(text.len());
+    String::from_utf16_lossy(&text[..length])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1403,6 +1453,41 @@ mod tests {
         let before_caret = crate::drawing::measure_text("sec", 22).0;
         assert_eq!((x, y), (before_caret, state.line_height()));
         assert_eq!((form.current_pos.x, form.current_pos.y), (120 + x, 70 + y));
+    }
+
+    #[test]
+    fn the_ime_of_a_window_can_be_turned_off_and_on_again() {
+        use crate::overlay::test_support::TestWindow;
+        let window = TestWindow::new();
+        let context = || unsafe {
+            let context = ime::ImmGetContext(window.0);
+            ime::ImmReleaseContext(window.0, context);
+            context
+        };
+        let original = context();
+        assert!(!original.is_null(), "the window has an input context");
+        enable_ime(window.0, false);
+        assert!(context().is_null());
+        assert_eq!(take_composition(window.0), "");
+        enable_ime(window.0, true);
+        assert_eq!(context(), original);
+        assert_eq!(take_composition(window.0), "", "nothing is composed");
+    }
+
+    #[test]
+    fn a_composition_is_read_in_full_and_an_error_reads_as_no_text() {
+        let units: Vec<u16> = "日本🙂".encode_utf16().collect();
+        let bytes = units.len() as i32 * 2;
+        let text = composition_text(|buffer| {
+            let fits = buffer.len().min(units.len());
+            buffer[..fits].copy_from_slice(&units[..fits]);
+            bytes
+        });
+        assert_eq!(text, "日本🙂");
+        assert_eq!(composition_text(|_| -2), "");
+        // The text went away between asking for its size and reading it.
+        let mut sizes = [4, 0].into_iter();
+        assert_eq!(composition_text(|_| sizes.next().unwrap()), "");
     }
 
     #[test]

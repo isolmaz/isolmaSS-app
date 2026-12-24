@@ -101,9 +101,10 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 | Ctrl+Shift+C | Copy the text in the selection |
 | Ctrl+Shift+R | Redact emails and phone numbers |
 | Shift+Enter / Ctrl+B | In a text box: new line / toggle the background box |
-| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo |
 | Delete | Delete the selected drawing |
 | Arrow keys | Nudge the selection or drawing (Shift: 10 px) |
+| F10 | Menu of every command |
 | Esc or right-click | Step back or close |
 
 All shortcuts, settings and file locations: [docs/GUIDE.md](docs/GUIDE.md). The interface follows the Windows display language (English or Turkish) and can be changed in Settings.

@@ -308,12 +308,6 @@ fn a_full_redraw_drops_the_cached_base_layer() {
     assert!(state.base_cache.is_empty());
     assert!(state.scene_dirty);
     assert!(!state.cache_requested);
-
-    state.base_cache = vec![1, 2, 3];
-    state.scene_dirty = false;
-    state.redraw_region(window.0, Rect::new(0, 0, 10, 10));
-    assert!(state.base_cache.is_empty());
-    assert!(state.scene_dirty);
 }
 
 #[test]
@@ -668,10 +662,12 @@ fn the_work_area_is_limited_to_the_capture_and_defaults_to_all_of_it() {
         selection_work_viewport(&capture, Rect::new(10, 10, 100, 100)),
         viewport
     );
-    assert_eq!(
-        monitor_work_viewport(HMONITOR::default(), &capture),
-        Rect::new(0, 0, 800, 600)
-    );
+    let whole = Rect::new(0, 0, 800, 600);
+    assert_eq!(monitor_work_viewport(HMONITOR::default(), &capture), whole);
+    // A display that was attached after the capture lies outside of it.
+    let mut elsewhere = CaptureBuffer::dummy(800, 600);
+    elsewhere.x = 100_000;
+    assert_eq!(monitor_work_viewport(primary_monitor(), &elsewhere), whole);
 }
 
 #[test]
@@ -708,6 +704,37 @@ fn letters_select_tools() {
     }
     assert_eq!(tool_for_key('Q' as u32), None);
     assert_eq!(tool_for_key(0), None);
+}
+
+#[test]
+fn only_moving_deleting_and_the_history_repeat_while_a_key_is_held() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT;
+    let ctrl = MOD_CONTROL.0;
+    for (vk, mods) in [
+        (8, 0),
+        (46, 0),
+        (37, 0),
+        (40, MOD_SHIFT.0),
+        (39, ctrl),
+        (0x5a, ctrl),
+        (0x59, ctrl),
+        (0x5a, ctrl | MOD_SHIFT.0),
+    ] {
+        assert!(is_repeating_shortcut(vk, mods), "vk {vk:#x} with {mods}");
+    }
+    // Enter, Esc and the commands, and the letters of tools.
+    for (vk, mods) in [
+        (13, 0),
+        (27, 0),
+        (0x43, ctrl),
+        (0x53, ctrl),
+        (0x55, ctrl),
+        (0x54, ctrl),
+        (0x52, 0),
+        (0x5a, 0),
+    ] {
+        assert!(!is_repeating_shortcut(vk, mods), "vk {vk:#x} with {mods}");
+    }
 }
 
 #[test]

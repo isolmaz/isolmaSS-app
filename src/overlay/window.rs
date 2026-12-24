@@ -1,17 +1,17 @@
+//! The window procedure of the editor: it unpacks messages for the handlers of [`OverlayState`]
+//! and runs the dialogs, whose message loops need a desktop and a person.
+use super::mouse::message_point;
 use super::*;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    WM_ACTIVATE, WM_DISPLAYCHANGE, WM_NCDESTROY,
+};
+
+/// Bit of `lParam` in a key message: the key was already down.
+const KEY_REPEATED: isize = 1 << 30;
 
 impl OverlayState {
-    /// Opens the keyboard command menu, which runs its own modal loop, and applies the
-    /// command the user picks.
-    pub(super) fn open_command_menu(&mut self, hwnd: HWND) {
-        let Some(buttons) = self.command_menu_buttons() else {
-            return;
-        };
-        let anchor = self.command_menu_anchor(hwnd);
-        let choice = crate::toolbar::show_command_menu(hwnd, &buttons, anchor);
-        self.apply_command_menu_choice(hwnd, &buttons, choice);
-    }
-
     /// Starts the upload of the selection: the first one opens Cloudflare setup instead.
     /// The encoded image goes to the upload toast, which sends it from a background
     /// thread and shows the link, and the editor closes. After an error, such as an image
@@ -26,10 +26,25 @@ impl OverlayState {
 
     /// Pins the selection to the screen and closes the editor, as an upload does once its
     /// toast is up: the pin is its own window and outlives the editor.
-    pub(super) fn pin_selection(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
+    fn pin_selection(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
         let image = self.begin_pin()?;
         crate::pin::show(image)?;
         self.finish_upload(hwnd)
+    }
+}
+
+/// Runs `action` on the state of the editor window `hwnd`; `None` once that is closed. The
+/// state is borrowed only for as long as `action` runs, so a dialog must not open inside it:
+/// its message loop brings the next message to this window.
+fn with_state<R>(hwnd: HWND, action: impl FnOnce(&mut OverlayState) -> R) -> Option<R> {
+    let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut OverlayState;
+    unsafe { state.as_mut() }.map(action)
+}
+
+fn take_focus(hwnd: HWND) {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
     }
 }
 
@@ -39,7 +54,7 @@ struct HiddenOverlay(HWND, bool);
 impl HiddenOverlay {
     fn new(hwnd: HWND) -> Self {
         unsafe {
-            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
         Self(hwnd, true)
     }
@@ -51,9 +66,7 @@ impl HiddenOverlay {
 }
 impl Drop for HiddenOverlay {
     fn drop(&mut self) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            HWND_TOPMOST, IsWindow, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         if !self.1 || !unsafe { IsWindow(self.0).as_bool() } {
             return;
         }
@@ -75,1319 +88,394 @@ impl Drop for HiddenOverlay {
     }
 }
 
+/// Opens the command menu and runs the command the user picks.
+fn open_command_menu(hwnd: HWND) {
+    let menu = with_state(hwnd, |state| {
+        Some((
+            state.command_menu_buttons()?,
+            state.command_menu_anchor(hwnd),
+        ))
+    });
+    if let Some((buttons, anchor)) = menu.flatten() {
+        let choice = crate::toolbar::show_command_menu(hwnd, &buttons, anchor);
+        with_state(hwnd, |state| {
+            state.apply_command_menu_choice(hwnd, &buttons, choice);
+        });
+    }
+}
+
+fn pick_color(hwnd: HWND) {
+    let Some(initial) = with_state(hwnd, |state| state.active_color) else {
+        return;
+    };
+    match crate::ui::choose_color(hwnd, initial) {
+        Ok(Some(color)) => {
+            with_state(hwnd, |state| {
+                state.settings.last_custom_color = color;
+                state.change_color(color);
+                if let Some(edit) = &mut state.text_edit {
+                    edit.color = color;
+                }
+                state.redraw(hwnd);
+            });
+        }
+        Ok(None) => {}
+        Err(error) => crate::ui::error(
+            hwnd,
+            crate::i18n::t("Could not open the color picker"),
+            &error.to_string(),
+        ),
+    }
+    // The dialog took the keyboard; typing continues in the same text box.
+    if with_state(hwnd, |state| state.text_edit.is_some()) == Some(true) {
+        take_focus(hwnd);
+    }
+}
+
+fn save_as(hwnd: HWND) {
+    let format = with_state(hwnd, |state| {
+        (!state.export_blocked(hwnd)).then_some(state.settings.save_format)
+    });
+    let Some(format) = format.flatten() else {
+        return;
+    };
+    let _suspension = crate::hotkey::OverlayInputSuspension::new();
+    match crate::save::choose_output_path(hwnd, format) {
+        Ok(Some(chosen)) => {
+            with_state(hwnd, |state| state.save_selection(hwnd, Some(chosen)));
+        }
+        Ok(None) => {}
+        Err(error) => crate::ui::error(
+            hwnd,
+            crate::i18n::t("Could not open the save dialog"),
+            &error.to_string(),
+        ),
+    }
+}
+
+fn open_settings(hwnd: HWND) {
+    let Some(settings) = with_state(hwnd, |state| state.settings.clone()) else {
+        return;
+    };
+    match show_settings_dialog(&settings, Some(hwnd)) {
+        Ok(Some(settings)) => {
+            with_state(hwnd, |state| {
+                state.active_color = settings.default_color;
+                state.active_thickness = settings.default_thickness;
+                state.settings = settings;
+                state.preferences_dirty = false;
+                state.redraw(hwnd);
+            });
+        }
+        Ok(None) => {
+            // The Cloudflare window stores a new address without Settings being saved.
+            if let Some(Err(error)) =
+                with_state(hwnd, |state| state.settings.adopt_stored_elsewhere())
+            {
+                crate::diagnostics::record("settings merge", &error.to_string());
+            }
+        }
+        Err(error) => crate::ui::error(
+            hwnd,
+            crate::i18n::t("Could not open Settings"),
+            &error.to_string(),
+        ),
+    }
+}
+
+/// Connects the user's Cloudflare account and then continues the upload that asked for it.
+fn set_up_sharing(hwnd: HWND) {
+    let Some(settings) = with_state(hwnd, |state| state.settings.clone()) else {
+        return;
+    };
+    // The full-screen topmost editor would cover the browser's Cloudflare
+    // consent page, so it steps aside (keeping the capture and edits in
+    // memory) until setup finishes, then returns and continues the upload.
+    let hidden = HiddenOverlay::new(hwnd);
+    let result = crate::cloud_settings_window::show_for_upload(&settings);
+    with_state(hwnd, |state| state.setup_pending = false);
+    match result {
+        Ok(Some(settings)) => {
+            let uploaded = with_state(hwnd, |state| {
+                state.settings = settings;
+                if state.export_blocked(hwnd) {
+                    return Ok(false);
+                }
+                state.upload_selection(hwnd).map(|()| true)
+            });
+            match uploaded {
+                Some(Ok(true)) => hidden.stay_hidden(),
+                Some(Err(error)) => {
+                    drop(hidden);
+                    let title = crate::i18n::t("Upload failed");
+                    OverlayState::show_action_error(hwnd, title, &error);
+                }
+                // The editor comes back with the notice, or is closed.
+                Some(Ok(false)) | None => {}
+            }
+        }
+        Ok(None) => {
+            // A setup closed while the Worker was being created still stores its address; the next
+            // upload uses that Worker.
+            if let Some(Err(error)) =
+                with_state(hwnd, |state| state.settings.adopt_stored_elsewhere())
+            {
+                crate::diagnostics::record("settings merge", &error.to_string());
+            }
+        }
+        Err(error) => {
+            drop(hidden);
+            crate::ui::error(
+                hwnd,
+                crate::i18n::t("Could not open Cloudflare setup"),
+                &error.to_string(),
+            );
+        }
+    }
+}
+
+/// Puts the window back over the area it was captured from: Windows moves and resizes windows
+/// when a display goes away or changes its resolution.
+fn place_after_display_change(hwnd: HWND) {
+    let area = with_state(hwnd, |state| {
+        let capture = &state.capture;
+        (capture.x, capture.y, capture.width, capture.height)
+    });
+    if let Some((x, y, width, height)) = area {
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+        }
+        with_state(hwnd, |state| state.displays_changed(hwnd));
+    }
+}
+
+fn paint(hwnd: HWND, state: &mut OverlayState) {
+    if state.scene_dirty {
+        state.composite_scene();
+        state.scene_dirty = false;
+    }
+    let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let width = ps.rcPaint.right - ps.rcPaint.left;
+    let height = ps.rcPaint.bottom - ps.rcPaint.top;
+    if width > 0 && height > 0 {
+        let _ = unsafe {
+            BitBlt(
+                hdc,
+                ps.rcPaint.left,
+                ps.rcPaint.top,
+                width,
+                height,
+                state.mem_dc,
+                ps.rcPaint.left,
+                ps.rcPaint.top,
+                SRCCOPY,
+            )
+        };
+    }
+    let _ = unsafe { EndPaint(hwnd, &ps) };
+}
+
 pub(super) unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut OverlayState;
-
-    if crate::hotkey::overlay_input_suspended()
-        && matches!(
-            msg,
-            WM_OVERLAY_KEYDOWN
-                | WM_OVERLAY_CHAR
-                | WM_CHAR
-                | WM_KEYDOWN
-                | WM_LBUTTONDOWN
-                | WM_LBUTTONUP
-                | WM_MOUSEMOVE
-                | WM_MOUSEWHEEL
-                | WM_LBUTTONDBLCLK
-                | WM_RBUTTONUP
-                | WM_TIMER
-                | WM_EDITOR_SETTINGS
-                | WM_EDITOR_PICK_COLOR
-        )
-    {
-        return LRESULT(0);
-    }
-    if msg == WM_EDITOR_PICK_COLOR {
-        if !state_ptr.is_null() {
-            let initial = unsafe { (*state_ptr).active_color };
-            match crate::ui::choose_color(hwnd, initial) {
-                Ok(Some(color))
-                    if unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool()
-                    } =>
-                {
-                    let state = unsafe { &mut *state_ptr };
-                    state.settings.last_custom_color = color;
-                    state.change_color(color);
-                    if let Some(edit) = &mut state.text_edit {
-                        edit.color = color;
-                        edit.caret_visible = true;
-                    }
-                    state.redraw(hwnd);
-                }
-                Ok(_) => {}
-                Err(error) => crate::ui::error(
-                    hwnd,
-                    crate::i18n::t("Could not open the color picker"),
-                    &error.to_string(),
-                ),
-            }
-            // The dialog took the keyboard; typing continues in the same text box.
-            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() }
-                && unsafe { (*state_ptr).text_edit.is_some() }
-            {
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(hwnd);
-                }
-            }
-        }
+    let default = || unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    if crate::hotkey::overlay_input_suspended() && is_kept_from_editor(msg) {
         return LRESULT(0);
     }
     match msg {
-        WM_EDITOR_SAVE_AS => {
-            if state_ptr.is_null() || unsafe { (*state_ptr).export_blocked(hwnd) } {
-                return LRESULT(0);
-            }
-            let format = unsafe { (*state_ptr).settings.save_format };
-            let _suspension = crate::hotkey::OverlayInputSuspension::new();
-            let path = crate::save::choose_output_path(hwnd, format);
-            if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() } {
-                return LRESULT(0);
-            }
-            match path {
-                Ok(Some(path)) => {
-                    let state = unsafe { &mut *state_ptr };
-                    if let Some(selection) = state.committed_selection {
-                        state.composite_scene_with(CompositionPolicy::EXPORT);
-                        let capture = &state.capture;
-                        let pixels = unsafe {
-                            std::slice::from_raw_parts(
-                                state.bits_ptr,
-                                capture.width as usize * capture.height as usize * 4,
-                            )
-                        };
-                        let result = crate::save::save_buffer_to_image(
-                            pixels,
-                            capture.width,
-                            capture.height,
-                            &selection,
-                            &path,
-                            format,
-                            state.settings.jpeg_quality,
-                        );
-                        match result {
-                            Ok(path) => {
-                                crate::save::recent::saved(&path);
-                                state.mark_exported();
-                                if state.settings.close_after_action {
-                                    unsafe {
-                                        let _ = DestroyWindow(hwnd);
-                                    }
-                                } else {
-                                    state.redraw(hwnd);
-                                }
-                            }
-                            Err(error) => {
-                                state.redraw(hwnd);
-                                OverlayState::show_action_error(
-                                    hwnd,
-                                    crate::i18n::t("Save failed"),
-                                    &error,
-                                );
-                            }
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => crate::ui::error(
-                    hwnd,
-                    crate::i18n::t("Could not open the save dialog"),
-                    &error.to_string(),
-                ),
-            }
-            LRESULT(0)
-        }
-        WM_EDITOR_SETTINGS => {
-            if state_ptr.is_null() {
-                return LRESULT(0);
-            }
-            let settings = unsafe { (*state_ptr).settings.clone() };
-            let result = show_settings_dialog(&settings, Some(hwnd));
-            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() } {
-                match result {
-                    Ok(Some(settings)) => {
-                        let state = unsafe { &mut *state_ptr };
-                        state.active_color = settings.default_color;
-                        state.active_thickness = settings.default_thickness;
-                        state.settings = settings;
-                        state.preferences_dirty = false;
-                        state.redraw(hwnd);
-                    }
-                    Ok(None) => {
-                        // The Cloudflare window stores a new address without Settings being saved.
-                        let state = unsafe { &mut *state_ptr };
-                        if let Err(error) = state.settings.adopt_stored_elsewhere() {
-                            crate::diagnostics::record("settings merge", &error.to_string());
-                        }
-                    }
-                    Err(error) => crate::ui::error(
-                        hwnd,
-                        crate::i18n::t("Could not open Settings"),
-                        &error.to_string(),
-                    ),
-                }
-            }
-            LRESULT(0)
-        }
-        WM_EDITOR_CLOUD_SETUP => {
-            if state_ptr.is_null() {
-                return LRESULT(0);
-            }
-            let settings = unsafe { (*state_ptr).settings.clone() };
-            // The full-screen topmost editor would cover the browser's Cloudflare
-            // consent page, so it steps aside (keeping the capture and edits in
-            // memory) until setup finishes, then returns and continues the upload.
-            let hidden = HiddenOverlay::new(hwnd);
-            let result = crate::cloud_settings_window::show_for_upload(&settings);
-            if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() } {
-                return LRESULT(0);
-            }
-            let state = unsafe { &mut *state_ptr };
-            state.setup_pending = false;
-            match result {
-                Ok(Some(settings)) => {
-                    state.settings = settings;
-                    if state.export_blocked(hwnd) {
-                        return LRESULT(0);
-                    }
-                    match state.upload_selection(hwnd) {
-                        Ok(()) => hidden.stay_hidden(),
-                        Err(error) => {
-                            drop(hidden);
-                            OverlayState::show_action_error(
-                                hwnd,
-                                crate::i18n::t("Upload failed"),
-                                &error,
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {
-                    // A setup closed while the Worker was being created still stores its
-                    // address; the next upload uses that Worker.
-                    if let Err(error) = state.settings.adopt_stored_elsewhere() {
-                        crate::diagnostics::record("settings merge", &error.to_string());
-                    }
-                    drop(hidden)
-                }
-                Err(error) => {
-                    drop(hidden);
-                    crate::ui::error(
-                        hwnd,
-                        crate::i18n::t("Could not open Cloudflare setup"),
-                        &error.to_string(),
-                    )
-                }
-            }
-            LRESULT(0)
-        }
+        WM_EDITOR_MENU => open_command_menu(hwnd),
+        WM_EDITOR_PICK_COLOR => pick_color(hwnd),
+        WM_EDITOR_SAVE_AS => save_as(hwnd),
+        WM_EDITOR_SETTINGS => open_settings(hwnd),
+        WM_EDITOR_CLOUD_SETUP => set_up_sharing(hwnd),
         WM_EDITOR_PIN => {
-            if state_ptr.is_null() {
-                return LRESULT(0);
-            }
-            let state = unsafe { &mut *state_ptr };
-            if state.export_blocked(hwnd) {
-                return LRESULT(0);
-            }
-            if let Err(error) = state.pin_selection(hwnd) {
-                OverlayState::show_action_error(hwnd, crate::i18n::t("Pin failed"), &error);
-            }
-            LRESULT(0)
+            with_state(hwnd, |state| {
+                if !state.export_blocked(hwnd)
+                    && let Err(error) = state.pin_selection(hwnd)
+                {
+                    OverlayState::show_action_error(hwnd, crate::i18n::t("Pin failed"), &error);
+                }
+            });
         }
         WM_EDITOR_RECOGNIZED => {
-            if !state_ptr.is_null() {
-                unsafe { (*state_ptr).finish_recognition(hwnd, lparam.0 as u64) };
-            }
-            LRESULT(0)
+            with_state(hwnd, |state| {
+                state.finish_recognition(hwnd, lparam.0 as u64);
+            });
         }
         WM_EDITOR_ERROR => {
             let error = ACTION_ERROR.with(|pending| pending.borrow_mut().take());
             if let Some((title, message)) = error {
                 crate::ui::error(hwnd, &title, &message);
             }
-            LRESULT(0)
         }
-        windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
+
+        // Activation changes arrive in the middle of other handlers, so the state only hears
+        // of them afterwards.
+        WM_ACTIVATE => {
+            let active = wparam.0 & 0xffff != 0;
+            if active {
+                crate::hotkey::overlay_activated();
+            }
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_EDITOR_ACTIVATED,
+                    WPARAM(usize::from(active)),
+                    LPARAM(0),
+                );
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            return default();
         }
-        WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
-
-        WM_SETCURSOR => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &*state_ptr };
-
-                let mut pt_screen = windows::Win32::Foundation::POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut pt_screen);
-                }
-                let mut pt_client = pt_screen;
-                unsafe {
-                    let _ = ScreenToClient(hwnd, &mut pt_client);
-                }
-                let pt = (pt_client.x, pt_client.y);
-
-                let cur_id = if let Some(toolbar) = &state.toolbar {
-                    if toolbar.contains_point(pt) {
-                        if toolbar.hit_test(pt).is_some() {
-                            IDC_HAND
-                        } else {
-                            IDC_ARROW
-                        }
-                    } else {
-                        state.editor_cursor(pt)
-                    }
-                } else {
-                    state.editor_cursor(pt)
-                };
-
-                let cur = unsafe { LoadCursorW(HINSTANCE::default(), cur_id).unwrap_or_default() };
-                unsafe {
-                    SetCursor(cur);
-                }
-                return LRESULT(1);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        WM_EDITOR_ACTIVATED => {
+            with_state(hwnd, |state| state.window_activated(hwnd, wparam.0 != 0));
         }
-
+        WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        WM_DISPLAYCHANGE => post_request(hwnd, WM_EDITOR_DISPLAYS),
+        WM_EDITOR_DISPLAYS => place_after_display_change(hwnd),
         WM_DPICHANGED => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
+            with_state(hwnd, |state| {
                 state.dpi = (wparam.0 & 0xffff) as u32;
                 state.redraw(hwnd);
-            }
-            LRESULT(0)
+            });
         }
 
-        WM_TIMER => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                match wparam.0 {
-                    CARET_TIMER => {
-                        if let Some(edit) = &mut state.text_edit {
-                            edit.caret_visible = !edit.caret_visible;
-                            state.redraw_chrome(hwnd);
-                        }
-                    }
-                    FADE_TIMER => state.advance_fade(hwnd),
-                    NOTICE_TIMER => state.clear_notice(hwnd),
-                    _ => {}
-                }
+        WM_SETCURSOR => {
+            let mut point = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut point);
+                let _ = ScreenToClient(hwnd, &mut point);
             }
-            LRESULT(0)
-        }
-
-        WM_LBUTTONDBLCLK => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                let client_x = (lparam.0 as i32) as i16 as i32;
-                let client_y = ((lparam.0 >> 16) as i32) as i16 as i32;
-                let pt = (client_x, client_y);
-
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(hwnd);
-                }
-
-                let over_toolbar = state
-                    .toolbar
-                    .as_ref()
-                    .is_some_and(|toolbar| toolbar.contains_point(pt));
-                // Double-clicking a committed text object reopens it, caret after the last
-                // character. A text box already open takes the click as a caret placement.
-                if state.mode == OverlayMode::SelectionActive
-                    && state.active_tool == ToolKind::Select
-                    && state.text_edit.is_none()
-                    && !over_toolbar
-                    && state.begin_text_reedit(hwnd, pt, false)
-                {
-                    return LRESULT(0);
-                }
-                // A fast second press is an ordinary press, unless the first one belonged
-                // to another mode (double-clicking a hovered window to snap it).
-                if state.last_down_mode == Some(state.mode) {
-                    return unsafe { overlay_wnd_proc(hwnd, WM_LBUTTONDOWN, wparam, lparam) };
-                }
+            let Some(cursor) = with_state(hwnd, |state| state.cursor_at((point.x, point.y))) else {
+                return default();
+            };
+            unsafe {
+                SetCursor(LoadCursorW(HINSTANCE::default(), cursor).unwrap_or_default());
             }
-            LRESULT(0)
+            return LRESULT(1);
         }
-
         WM_PAINT => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                if state.scene_dirty {
-                    state.composite_scene();
-                    state.scene_dirty = false;
-                }
-                let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
-                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-
-                let dirty_w = ps.rcPaint.right - ps.rcPaint.left;
-                let dirty_h = ps.rcPaint.bottom - ps.rcPaint.top;
-
-                if dirty_w > 0 && dirty_h > 0 {
-                    let _ = unsafe {
-                        BitBlt(
-                            hdc,
-                            ps.rcPaint.left,
-                            ps.rcPaint.top,
-                            dirty_w,
-                            dirty_h,
-                            state.mem_dc,
-                            ps.rcPaint.left,
-                            ps.rcPaint.top,
-                            SRCCOPY,
-                        )
-                    };
-                }
-
-                let _ = unsafe { EndPaint(hwnd, &ps) };
-                return LRESULT(0);
+            if with_state(hwnd, |state| paint(hwnd, state)).is_none() {
+                return default();
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-
-        WM_ERASEBKGND => LRESULT(1),
-
-        WM_MOUSEWHEEL => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                if state.mode == OverlayMode::SelectionActive {
-                    let mut point = windows::Win32::Foundation::POINT {
-                        x: lparam.0 as i32 as i16 as i32,
-                        y: (lparam.0 >> 16) as i16 as i32,
-                    };
-                    if unsafe { ScreenToClient(hwnd, &mut point) }.as_bool()
-                        && matches!(
-                            state
-                                .toolbar
-                                .as_ref()
-                                .and_then(|tb| tb.hit_test((point.x, point.y))),
-                            Some(ToolbarItem::Thickness | ToolbarItem::ThicknessOption(_))
-                        )
-                    {
-                        state.thickness_wheel_remainder += (wparam.0 >> 16) as i16 as i32;
-                        let steps = state.thickness_wheel_remainder / 120;
-                        state.thickness_wheel_remainder %= 120;
-                        if steps != 0 {
-                            if let Some(digits) = &mut state.thickness_input {
-                                digits.clear();
-                            }
-                            // Like a list: scrolling down brings the thicker rows up.
-                            let value = (state.active_thickness - steps).clamp(1, 64);
-                            if value != state.active_thickness {
-                                state.change_thickness(value, true);
-                                state.redraw(hwnd);
-                            }
-                        }
-                        return LRESULT(0);
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_TIMER => {
+            with_state(hwnd, |state| match wparam.0 {
+                CARET_TIMER => {
+                    if let Some(edit) = &mut state.text_edit {
+                        edit.caret_visible = !edit.caret_visible;
+                        state.redraw_chrome(hwnd);
                     }
-                    state.thickness_wheel_remainder = 0;
                 }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-
-        // Another window took the mouse in the middle of a press: a dialog, Alt+Tab, the lock
-        // screen. The editor's own releases clear the flag before they cause this message.
-        WM_CAPTURECHANGED => {
-            if !state_ptr.is_null() && lparam.0 != hwnd.0 as isize && MOUSE_HELD.take() {
-                unsafe { (*state_ptr).lose_mouse(hwnd) };
-            }
-            LRESULT(0)
+                FADE_TIMER => state.advance_fade(hwnd),
+                NOTICE_TIMER => state.clear_notice(hwnd),
+                _ => {}
+            });
         }
 
         WM_MOUSEMOVE => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                let client_x = (lparam.0 as i32) as i16 as i32;
-                let client_y = ((lparam.0 >> 16) as i32) as i16 as i32;
-                let pt = (client_x, client_y);
-                let previous_pointer = state.pointer;
-                state.pointer = pt;
-                if let Some(hud) = state.hud_rect
-                    && state.mode == OverlayMode::SelectionActive
-                    && hud.contains(previous_pointer.0, previous_pointer.1)
-                        != hud.contains(pt.0, pt.1)
-                {
-                    state.redraw_chrome(hwnd);
-                }
-
-                // A press outside the selection only becomes a new region once it drags.
-                if let Some(origin) = state.pending_reselect {
-                    if !exceeds_drag_threshold(origin, pt, drag_threshold(state.dpi)) {
-                        return LRESULT(0);
-                    }
-                    state.pending_reselect = None;
-                    state.begin_reselect(origin);
-                }
-
-                let shift_down = (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
-
-                match state.mode {
-                    OverlayMode::Hovering => {
-                        if state.settings.enable_window_snap {
-                            let screen_x = client_x + state.capture.x;
-                            let screen_y = client_y + state.capture.y;
-
-                            let new_snap = if let Some(win) =
-                                find_window_in_list(&state.visible_windows, (screen_x, screen_y))
-                            {
-                                Some(
-                                    Rect::new(
-                                        win.bounds.left - state.capture.x,
-                                        win.bounds.top - state.capture.y,
-                                        win.bounds.right - state.capture.x,
-                                        win.bounds.bottom - state.capture.y,
-                                    )
-                                    .clamp(state.capture.width, state.capture.height),
-                                )
-                            } else {
-                                None
-                            };
-
-                            if state.hover_snap_rect != new_snap {
-                                let old_snap = state.hover_snap_rect;
-                                state.hover_snap_rect = new_snap;
-                                let dirty = match (old_snap, new_snap) {
-                                    (Some(old), Some(new)) => old.union(&new),
-                                    (Some(old), None) => old,
-                                    (None, Some(new)) => new,
-                                    (None, None) => Rect::default(),
-                                };
-                                state.redraw_region(hwnd, dirty.inflate(4, 4));
-                            }
-                        } else if let Some(old_snap) = state.hover_snap_rect.take() {
-                            state.redraw_region(hwnd, old_snap.inflate(4, 4));
-                        }
-                    }
-                    OverlayMode::DraggingSelection => {
-                        // Jitter within the click threshold keeps the window highlight.
-                        if let Some(start) = state.drag_start
-                            && (state.committed_selection.is_some()
-                                || exceeds_drag_threshold(start, pt, drag_threshold(state.dpi)))
-                        {
-                            let new_sel = dragged_region(&state.capture, start, pt, shift_down);
-                            let dirty = state
-                                .committed_selection
-                                .map_or(new_sel, |old| old.union(&new_sel))
-                                .inflate(4, 4);
-                            state.committed_selection = Some(new_sel);
-                            state.redraw_region(hwnd, dirty);
-                        }
-                    }
-                    OverlayMode::SelectionActive => {
-                        if let Some(drag) = &mut state.thickness_drag {
-                            let rise = drag.start_y - pt.1;
-                            let row = state
-                                .toolbar
-                                .as_ref()
-                                .map_or(1, |toolbar| toolbar.wheel_row_height());
-                            drag.moved |= rise.abs() > row / 4;
-                            // Dragging the wheel up brings the thicker rows to the middle.
-                            let value = (drag.start_value + rise / row).clamp(1, 64);
-                            if drag.moved && value != state.active_thickness {
-                                if let Some(digits) = &mut state.thickness_input {
-                                    digits.clear();
-                                }
-                                state.change_thickness(value, false);
-                                state.redraw(hwnd);
-                            }
-                            return LRESULT(0);
-                        }
-                        // 1. Dragging selection (Move or Resize)
-                        if let Some(drag) = state.dragging_selection {
-                            let dx = client_x - drag.last_pos.0;
-                            let dy = client_y - drag.last_pos.1;
-                            let max_w = state.capture.width;
-                            let max_h = state.capture.height;
-                            let old_selection = state.committed_selection;
-
-                            if let Some(mut sel) = state.committed_selection {
-                                match drag.action {
-                                    DragSelectionAction::Move => {
-                                        state.move_region(sel, dx, dy);
-                                    }
-                                    DragSelectionAction::Resize(zone) => {
-                                        let (edge_x, edge_y) =
-                                            grabbed_edge(&state.capture, pt, drag.grab);
-                                        match zone {
-                                            SelectionHitZone::TopLeftCorner => {
-                                                sel.left = edge_x.clamp(0, (sel.right - 8).max(0));
-                                                sel.top = edge_y.clamp(0, (sel.bottom - 8).max(0));
-                                            }
-                                            SelectionHitZone::TopRightCorner => {
-                                                sel.right =
-                                                    edge_x.clamp((sel.left + 8).min(max_w), max_w);
-                                                sel.top = edge_y.clamp(0, (sel.bottom - 8).max(0));
-                                            }
-                                            SelectionHitZone::BottomLeftCorner => {
-                                                sel.left = edge_x.clamp(0, (sel.right - 8).max(0));
-                                                sel.bottom =
-                                                    edge_y.clamp((sel.top + 8).min(max_h), max_h);
-                                            }
-                                            SelectionHitZone::BottomRightCorner => {
-                                                sel.right =
-                                                    edge_x.clamp((sel.left + 8).min(max_w), max_w);
-                                                sel.bottom =
-                                                    edge_y.clamp((sel.top + 8).min(max_h), max_h);
-                                            }
-                                            SelectionHitZone::TopEdge => {
-                                                sel.top = edge_y.clamp(0, (sel.bottom - 8).max(0));
-                                            }
-                                            SelectionHitZone::RightEdge => {
-                                                sel.right =
-                                                    edge_x.clamp((sel.left + 8).min(max_w), max_w);
-                                            }
-                                            SelectionHitZone::BottomEdge => {
-                                                sel.bottom =
-                                                    edge_y.clamp((sel.top + 8).min(max_h), max_h);
-                                            }
-                                            SelectionHitZone::LeftEdge => {
-                                                sel.left = edge_x.clamp(0, (sel.right - 8).max(0));
-                                            }
-                                            _ => {}
-                                        }
-                                        state.committed_selection = Some(sel);
-                                    }
-                                }
-                            }
-
-                            state.dragging_selection = Some(DragSelectionState {
-                                last_pos: pt,
-                                ..drag
-                            });
-                            let dirty = match (old_selection, state.committed_selection) {
-                                (Some(old), Some(new)) => old.union(&new).inflate(8, 8),
-                                (Some(old), None) => old.inflate(8, 8),
-                                (None, Some(new)) => new.inflate(8, 8),
-                                (None, None) => Rect::default(),
-                            };
-                            state.redraw_region(hwnd, dirty);
-                            return LRESULT(0);
-                        }
-
-                        // 2. Moving or resizing the selected object
-                        if state.dragging_object.is_some() {
-                            if let Some(dirty) = state.drag_object(pt) {
-                                state.redraw_region(hwnd, dirty);
-                            }
-                            return LRESULT(0);
-                        }
-
-                        // 3. Drawing in-progress shape, kept inside the exported region
-                        let region = state.committed_selection.unwrap_or_default();
-                        if let Some(shape) = &mut state.drawing_shape {
-                            match shape {
-                                InProgressDrawing::Rectangle { start, current }
-                                | InProgressDrawing::Ellipse { start, current }
-                                | InProgressDrawing::Blur { start, current, .. } => {
-                                    let pt = drag_reach(&state.capture, *start, pt);
-                                    *current = frame_drag_end(*start, pt, shift_down, region);
-                                }
-                                InProgressDrawing::Arrow { start, current }
-                                | InProgressDrawing::Line { start, current } => {
-                                    *current = segment_drag_end(*start, pt, shift_down, region);
-                                }
-                                InProgressDrawing::Pen { points } => {
-                                    let pt = clamp_point(pt, pixel_bounds(region));
-                                    if points.len() < 32_768
-                                        && points.last().is_none_or(|last| {
-                                            (last.0 - pt.0).abs() + (last.1 - pt.1).abs() >= 2
-                                        })
-                                    {
-                                        points.push(pt);
-                                    }
-                                }
-                            }
-                            state.redraw_chrome(hwnd);
-                            return LRESULT(0);
-                        }
-
-                        // 4. Selecting text with the pointer
-                        if state.text_dragging {
-                            if let Some(edit) = &mut state.text_edit {
-                                let at = edit.caret_at(pt);
-                                if at != edit.caret {
-                                    edit.move_to(at, true);
-                                    start_caret_timer(hwnd);
-                                    state.redraw_chrome(hwnd);
-                                }
-                            }
-                            return LRESULT(0);
-                        }
-
-                        // 5. Toolbar hover update
-                        if state.toolbar.as_mut().is_some_and(|tb| tb.update_hover(pt)) {
-                            state.redraw_chrome(hwnd);
-                        }
-                    }
-                }
-                return LRESULT(0);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            let shift = wparam.0 & MK_SHIFT != 0;
+            with_state(hwnd, |state| {
+                state.mouse_move(hwnd, message_point(lparam), shift);
+            });
         }
-
         WM_LBUTTONDOWN => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                let client_x = (lparam.0 as i32) as i16 as i32;
-                let client_y = ((lparam.0 >> 16) as i32) as i16 as i32;
-                let pt = (client_x, client_y);
-
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(hwnd);
-                }
-                hold_mouse(hwnd);
-                state.last_down_mode = Some(state.mode);
-                state.pending_reselect = None;
-
-                match state.mode {
-                    OverlayMode::Hovering => {
-                        state.drag_start = Some(pt);
-                        state.mode = OverlayMode::DraggingSelection;
-                    }
-                    OverlayMode::DraggingSelection => {}
-                    OverlayMode::SelectionActive => {
-                        // A press that never got its release must not fire on the next one.
-                        if let Some(toolbar) = &mut state.toolbar {
-                            toolbar.pressed_item = None;
-                        }
-
-                        // 1. Toolbar button: pressed now, executed when released over it.
-                        if let Some(item) = state.toolbar.as_ref().and_then(|tb| tb.hit_test(pt)) {
-                            if matches!(item, ToolbarItem::ThicknessOption(_)) {
-                                state.activate_toolbar_item(hwnd, item, pt);
-                            } else {
-                                if let Some(toolbar) = &mut state.toolbar {
-                                    toolbar.pressed_item = Some(item);
-                                }
-                                state.redraw_chrome(hwnd);
-                            }
-                            return LRESULT(0);
-                        }
-
-                        // Panel padding, gaps and disabled buttons swallow the click.
-                        if state
-                            .toolbar
-                            .as_ref()
-                            .is_some_and(|toolbar| toolbar.contains_point(pt))
-                        {
-                            return LRESULT(0);
-                        }
-
-                        if state.thickness_input.take().is_some() {
-                            set_overlay_text_editing(false);
-                        }
-                        // The picker takes the whole capture, not only the selection, and
-                        // leaves the selection and annotations alone.
-                        if state.active_tool == ToolKind::ColorPicker {
-                            state.pick_color(hwnd, pt);
-                            return LRESULT(0);
-                        }
-                        // A press inside the text box places the caret, Shift extends the
-                        // selection, and dragging selects; the text stays open.
-                        if state
-                            .text_edit
-                            .as_ref()
-                            .is_some_and(|edit| edit.contains(pt, state.dpi))
-                        {
-                            if let Some(edit) = &mut state.text_edit {
-                                let at = edit.caret_at(pt);
-                                edit.move_to(at, wparam.0 & MK_SHIFT != 0);
-                            }
-                            state.text_dragging = true;
-                            start_caret_timer(hwnd);
-                            state.redraw_chrome(hwnd);
-                            return LRESULT(0);
-                        }
-                        // If text edit active, commit it when clicked elsewhere
-                        if state.text_edit.is_some() {
-                            state.commit_text(hwnd);
-                        }
-
-                        let Some(sel) = state.committed_selection else {
-                            return LRESULT(0);
-                        };
-
-                        let selection_zone = hit_selection(&sel, pt, state.dpi);
-                        if matches!(
-                            selection_zone,
-                            SelectionHitZone::TopLeftCorner
-                                | SelectionHitZone::TopRightCorner
-                                | SelectionHitZone::BottomLeftCorner
-                                | SelectionHitZone::BottomRightCorner
-                                | SelectionHitZone::TopEdge
-                                | SelectionHitZone::RightEdge
-                                | SelectionHitZone::BottomEdge
-                                | SelectionHitZone::LeftEdge
-                        ) {
-                            state.dragging_selection = Some(DragSelectionState::new(
-                                sel,
-                                DragSelectionAction::Resize(selection_zone),
-                                pt,
-                            ));
-                            state.selected_id = None;
-                            state.redraw(hwnd);
-                            return LRESULT(0);
-                        }
-
-                        if state.hud_rect.is_some_and(|hud| hud.contains(pt.0, pt.1)) {
-                            state.dragging_selection =
-                                Some(DragSelectionState::new(sel, DragSelectionAction::Move, pt));
-                            state.selected_id = None;
-                            state.redraw(hwnd);
-                            return LRESULT(0);
-                        }
-
-                        if state.active_tool == ToolKind::Select {
-                            if let Some(object) = state
-                                .selected_id
-                                .and_then(|id| state.objects.iter().find(|object| object.id == id))
-                                && let Some(handle) = object.hit_resize_handle(
-                                    pt,
-                                    object_grip_radius(state.dpi),
-                                    state.dpi,
-                                )
-                            {
-                                state.dragging_object = Some(DragObjectState {
-                                    id: object.id,
-                                    action: DragObjectAction::Resize(
-                                        handle,
-                                        object.resize_grab(handle, pt),
-                                    ),
-                                    last_pos: pt,
-                                    moved: false,
-                                    original_kind: object.kind.clone(),
-                                });
-                                return LRESULT(0);
-                            }
-
-                            match selection_zone {
-                                SelectionHitZone::TopLeftCorner
-                                | SelectionHitZone::TopRightCorner
-                                | SelectionHitZone::BottomLeftCorner
-                                | SelectionHitZone::BottomRightCorner
-                                | SelectionHitZone::TopEdge
-                                | SelectionHitZone::RightEdge
-                                | SelectionHitZone::BottomEdge
-                                | SelectionHitZone::LeftEdge => unreachable!(),
-                                SelectionHitZone::BorderEdge => {
-                                    state.dragging_selection = Some(DragSelectionState::new(
-                                        sel,
-                                        DragSelectionAction::Move,
-                                        pt,
-                                    ));
-                                    state.selected_id = None;
-                                    state.redraw(hwnd);
-                                    return LRESULT(0);
-                                }
-                                SelectionHitZone::Interior => {
-                                    // A selected object's whole bounding interior is draggable;
-                                    // unselected line work still requires a precise first hit.
-                                    let hit_object = state
-                                        .selected_id
-                                        .and_then(|id| state.objects.iter().find(|o| o.id == id))
-                                        .filter(|object| {
-                                            object
-                                                .geometry_bounds()
-                                                .inflate(4, 4)
-                                                .contains(pt.0, pt.1)
-                                        })
-                                        .or_else(|| state.topmost_object_at(pt));
-                                    if let Some(object) = hit_object {
-                                        let id = object.id;
-                                        let original_kind = object.kind.clone();
-                                        state.selected_id = Some(id);
-                                        state.dragging_object = Some(DragObjectState {
-                                            id,
-                                            action: DragObjectAction::Move,
-                                            last_pos: pt,
-                                            moved: false,
-                                            original_kind,
-                                        });
-                                        state.redraw(hwnd);
-                                        return LRESULT(0);
-                                    }
-                                    state.selected_id = None;
-                                    state.redraw(hwnd);
-                                }
-                                SelectionHitZone::None => {
-                                    if state.selected_id.is_some() {
-                                        state.selected_id = None;
-                                        state.redraw(hwnd);
-                                    } else {
-                                        // The session is only replaced once the pointer drags.
-                                        state.pending_reselect = Some(pt);
-                                    }
-                                }
-                            }
-                        } else if sel.contains(pt.0, pt.1) {
-                            state.selected_id = None;
-                            match state.active_tool {
-                                ToolKind::Rectangle => {
-                                    state.drawing_shape = Some(InProgressDrawing::Rectangle {
-                                        start: pt,
-                                        current: pt,
-                                    });
-                                }
-                                ToolKind::Ellipse => {
-                                    state.drawing_shape = Some(InProgressDrawing::Ellipse {
-                                        start: pt,
-                                        current: pt,
-                                    });
-                                }
-                                ToolKind::Arrow => {
-                                    state.drawing_shape = Some(InProgressDrawing::Arrow {
-                                        start: pt,
-                                        current: pt,
-                                    });
-                                }
-                                ToolKind::Line => {
-                                    state.drawing_shape = Some(InProgressDrawing::Line {
-                                        start: pt,
-                                        current: pt,
-                                    });
-                                }
-                                ToolKind::Pen | ToolKind::Highlight => {
-                                    state.drawing_shape =
-                                        Some(InProgressDrawing::Pen { points: vec![pt] });
-                                }
-                                ToolKind::Step => {
-                                    let number = state
-                                        .objects
-                                        .iter()
-                                        .filter_map(|object| {
-                                            if let AnnotationKind::Step { number, .. } = object.kind
-                                            {
-                                                Some(number)
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .max()
-                                        .unwrap_or(0)
-                                        .saturating_add(1);
-                                    let radius = (14 * state.dpi as i32 / 96).max(14);
-                                    let center = (
-                                        if sel.width() > 2 * radius {
-                                            pt.0.clamp(sel.left + radius, sel.right - radius - 1)
-                                        } else {
-                                            (sel.left + sel.right) / 2
-                                        },
-                                        if sel.height() > 2 * radius {
-                                            pt.1.clamp(sel.top + radius, sel.bottom - radius - 1)
-                                        } else {
-                                            (sel.top + sel.bottom) / 2
-                                        },
-                                    );
-                                    let object = AnnotationObject::new(
-                                        state.next_id,
-                                        AnnotationKind::Step {
-                                            pos: center,
-                                            number,
-                                            color: state.active_color,
-                                            radius,
-                                        },
-                                    );
-                                    state.next_id += 1;
-                                    state.history.record(EditCommand::Add(object.clone()));
-                                    state.objects.push(object);
-                                    state.redraw(hwnd);
-                                }
-                                ToolKind::Text => {
-                                    // Clicking existing text edits it instead of stacking a box.
-                                    if state.begin_text_reedit(hwnd, pt, true) {
-                                        state.text_dragging = true;
-                                        return LRESULT(0);
-                                    }
-                                    state.text_edit = Some(
-                                        TextEditState::new(
-                                            pt,
-                                            String::new(),
-                                            state.active_color,
-                                            DEFAULT_FONT_SIZE * state.dpi as i32 / 96,
-                                            None,
-                                        )
-                                        .with_background(state.settings.text_background),
-                                    );
-                                    start_caret_timer(hwnd);
-                                    set_overlay_text_editing(true);
-                                    state.redraw(hwnd);
-                                }
-                                ToolKind::Blur | ToolKind::Redact => {
-                                    state.drawing_shape = Some(InProgressDrawing::Blur {
-                                        redact: state.active_tool == ToolKind::Redact,
-                                        start: pt,
-                                        current: pt,
-                                    });
-                                }
-                                ToolKind::Select | ToolKind::ColorPicker => unreachable!(),
-                            }
-                        }
-                    }
-                }
-                return LRESULT(0);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            take_focus(hwnd);
+            let shift = wparam.0 & MK_SHIFT != 0;
+            with_state(hwnd, |state| {
+                state.mouse_down(hwnd, message_point(lparam), shift);
+            });
         }
-
+        WM_LBUTTONDBLCLK => {
+            take_focus(hwnd);
+            let shift = wparam.0 & MK_SHIFT != 0;
+            with_state(hwnd, |state| {
+                state.double_click(hwnd, message_point(lparam), shift);
+            });
+        }
         WM_LBUTTONUP => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                let client_x = (lparam.0 as i32) as i16 as i32;
-                let client_y = ((lparam.0 >> 16) as i32) as i16 as i32;
-                let pt = (client_x, client_y);
-
-                release_mouse();
-                let shift_down = (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
-                state.pending_reselect = None;
-                state.text_dragging = false;
-                // A toolbar button acts only when the button is released over it.
-                if let Some(item) = state
-                    .toolbar
-                    .as_mut()
-                    .and_then(|toolbar| toolbar.pressed_item.take())
-                {
-                    let released_over = state.toolbar.as_ref().and_then(|tb| tb.hit_test(pt));
-                    if released_over == Some(item) {
-                        state.activate_toolbar_item(hwnd, item, pt);
-                    } else {
-                        state.redraw_chrome(hwnd);
-                    }
-                    return LRESULT(0);
-                }
-                if let Some(drag) = state.thickness_drag.take() {
-                    if !drag.moved {
-                        state.change_thickness(drag.picked, false);
-                        if state.thickness_input.take().is_some() {
-                            set_overlay_text_editing(false);
-                        }
-                    }
-                    if let Some((id, before)) = state.thickness_drag_original.take()
-                        && let Some(object) = state.objects.iter().find(|object| object.id == id)
-                        && before != object.kind
-                    {
-                        state.history.record(EditCommand::Modify {
-                            id,
-                            old_kind: before,
-                            new_kind: object.kind.clone(),
-                        });
-                    }
-                    state.persist_editor_preferences();
-                    state.redraw(hwnd);
-                    return LRESULT(0);
-                }
-
-                match state.mode {
-                    OverlayMode::DraggingSelection => {
-                        state.finish_reselect();
-                        if let Some(start) = state.drag_start.take() {
-                            if !exceeds_drag_threshold(start, pt, drag_threshold(state.dpi)) {
-                                if state.settings.enable_window_snap {
-                                    let screen_x = client_x + state.capture.x;
-                                    let screen_y = client_y + state.capture.y;
-
-                                    if let Some(win) = find_window_in_list(
-                                        &state.visible_windows,
-                                        (screen_x, screen_y),
-                                    ) {
-                                        let snap_rect = Rect::new(
-                                            win.bounds.left - state.capture.x,
-                                            win.bounds.top - state.capture.y,
-                                            win.bounds.right - state.capture.x,
-                                            win.bounds.bottom - state.capture.y,
-                                        )
-                                        .clamp(state.capture.width, state.capture.height);
-
-                                        state.commit_selection(hwnd, snap_rect);
-                                    } else {
-                                        state.mode = OverlayMode::Hovering;
-                                        state.committed_selection = None;
-                                        state.redraw(hwnd);
-                                    }
-                                } else {
-                                    state.mode = OverlayMode::Hovering;
-                                    state.committed_selection = None;
-                                    state.redraw(hwnd);
-                                }
-                            } else {
-                                let drag_rect =
-                                    dragged_region(&state.capture, start, pt, shift_down);
-
-                                if drag_rect.width() >= 8 && drag_rect.height() >= 8 {
-                                    state.commit_selection(hwnd, drag_rect);
-                                } else {
-                                    state.mode = OverlayMode::Hovering;
-                                    state.committed_selection = None;
-                                    state.redraw(hwnd);
-                                }
-                            }
-                        }
-                    }
-                    OverlayMode::SelectionActive => {
-                        if let Some(drag) = state.dragging_selection.take() {
-                            if let Some(after) = state
-                                .committed_selection
-                                .filter(|after| *after != drag.original_selection)
-                            {
-                                let before = drag.original_selection;
-                                let shift = if drag.action == DragSelectionAction::Move {
-                                    (after.left - before.left, after.top - before.top)
-                                } else {
-                                    (0, 0)
-                                };
-                                state.history.record(EditCommand::Selection {
-                                    before,
-                                    after,
-                                    shift,
-                                });
-                            }
-                            state.redraw(hwnd);
-                            return LRESULT(0);
-                        }
-
-                        if let Some(drag) = state.dragging_object.take() {
-                            if let Some(object) =
-                                state.objects.iter().find(|object| object.id == drag.id)
-                            {
-                                let new_kind = object.kind.clone();
-                                if new_kind != drag.original_kind {
-                                    state.history.record(EditCommand::Modify {
-                                        id: drag.id,
-                                        old_kind: drag.original_kind,
-                                        new_kind,
-                                    });
-                                }
-                            }
-                            state.selected_id = Some(drag.id);
-                            state.redraw(hwnd);
-                            return LRESULT(0);
-                        }
-
-                        if let Some(shape) = state.drawing_shape.take() {
-                            // Annotations never leave the region that will be exported.
-                            let region = state.committed_selection.unwrap_or_default();
-                            let (color, thickness) = (state.active_color, state.active_thickness);
-                            let make = |kind| AnnotationObject::new(state.next_id, kind);
-                            let new_obj = match shape {
-                                InProgressDrawing::Rectangle { start, current } => {
-                                    dragged_frame(start, current, shift_down, region).map(|rect| {
-                                        make(AnnotationKind::Rectangle {
-                                            rect,
-                                            color,
-                                            thickness,
-                                        })
-                                    })
-                                }
-                                InProgressDrawing::Ellipse { start, current } => {
-                                    dragged_frame(start, current, shift_down, region).map(|rect| {
-                                        make(AnnotationKind::Ellipse {
-                                            rect,
-                                            color,
-                                            thickness,
-                                        })
-                                    })
-                                }
-                                InProgressDrawing::Arrow { start, current } => dragged_segment(
-                                    start, current, shift_down, region,
-                                )
-                                .map(|(start, end)| {
-                                    make(AnnotationKind::Arrow {
-                                        start,
-                                        end,
-                                        color,
-                                        thickness,
-                                    })
-                                }),
-                                InProgressDrawing::Line { start, current } => dragged_segment(
-                                    start, current, shift_down, region,
-                                )
-                                .map(|(start, end)| {
-                                    make(AnnotationKind::Line {
-                                        start,
-                                        end,
-                                        color,
-                                        thickness,
-                                    })
-                                }),
-                                InProgressDrawing::Pen { points } => {
-                                    let min_x = points.iter().map(|p| p.0).min().unwrap_or(0);
-                                    let max_x = points.iter().map(|p| p.0).max().unwrap_or(0);
-                                    let min_y = points.iter().map(|p| p.1).min().unwrap_or(0);
-                                    let max_y = points.iter().map(|p| p.1).max().unwrap_or(0);
-                                    if points.len() >= 2
-                                        && ((max_x - min_x) >= 3 || (max_y - min_y) >= 3)
-                                    {
-                                        Some(AnnotationObject::new(
-                                            state.next_id,
-                                            if state.active_tool == ToolKind::Highlight {
-                                                AnnotationKind::Highlight {
-                                                    points,
-                                                    color: state.active_color,
-                                                    thickness: state.active_thickness,
-                                                }
-                                            } else {
-                                                AnnotationKind::Pen {
-                                                    points,
-                                                    color: state.active_color,
-                                                    thickness: state.active_thickness,
-                                                }
-                                            },
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                InProgressDrawing::Blur {
-                                    start,
-                                    current,
-                                    redact,
-                                } => {
-                                    dragged_frame(start, current, shift_down, region).map(|rect| {
-                                        make(if redact {
-                                            AnnotationKind::Redact { rect }
-                                        } else {
-                                            AnnotationKind::Blur {
-                                                rect,
-                                                block_size: DEFAULT_BLUR_BLOCK,
-                                            }
-                                        })
-                                    })
-                                }
-                            };
-
-                            if let Some(obj) = new_obj {
-                                state.next_id += 1;
-                                state.history.record(EditCommand::Add(obj.clone()));
-                                state.selected_id = None;
-                                state.objects.push(obj);
-                            }
-
-                            state.redraw(hwnd);
-                        }
-                    }
-                    _ => {}
-                }
-                return LRESULT(0);
+            let shift = wparam.0 & MK_SHIFT != 0;
+            with_state(hwnd, |state| {
+                state.mouse_up(hwnd, message_point(lparam), shift);
+            });
+        }
+        WM_MOUSEWHEEL => {
+            let (x, y) = message_point(lparam);
+            let mut point = POINT { x, y };
+            let inside = unsafe { ScreenToClient(hwnd, &mut point) }.as_bool();
+            let delta = i32::from((wparam.0 >> 16) as i16);
+            let turn = |state: &mut OverlayState| {
+                inside && state.mouse_wheel(hwnd, (point.x, point.y), delta)
+            };
+            if with_state(hwnd, turn) != Some(true) {
+                return default();
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_RBUTTONDOWN => take_focus(hwnd),
+        WM_RBUTTONUP => {
+            with_state(hwnd, |state| state.step_back(hwnd));
+        }
+        // Another window took the mouse in the middle of a press: a dialog, Alt+Tab, the lock
+        // screen. The editor's own releases clear the flag before they cause this message.
+        WM_CAPTURECHANGED => {
+            if lparam.0 != hwnd.0 as isize && MOUSE_HELD.take() {
+                with_state(hwnd, |state| state.lose_mouse(hwnd));
+            }
         }
 
-        WM_OVERLAY_CHAR | WM_CHAR => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                return state.handle_char(hwnd, wparam.0 as u32);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        WM_OVERLAY_KEYDOWN => {
+            with_state(hwnd, |state| {
+                state.handle_key_down(hwnd, wparam.0, lparam.0);
+            });
         }
-
-        WM_OVERLAY_KEYDOWN | WM_KEYDOWN => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                let modifiers = if msg == WM_OVERLAY_KEYDOWN {
-                    lparam.0
-                } else {
-                    let modifiers = crate::hotkey::get_current_modifiers();
-                    // The keyboard hook leaves this Esc to Windows (Win+Esc closes Magnifier).
-                    if wparam.0 == VK_ESCAPE.0 as usize
-                        && !crate::hotkey::is_plain_escape(modifiers)
-                    {
-                        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-                    }
-                    modifiers as isize
-                };
-                return state.handle_key_down(hwnd, wparam.0, modifiers);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-
         // F10 and Shift+F10 arrive as system keys. Handling them here opens the command
         // menu and keeps Windows from entering its own menu mode.
-        WM_SYSKEYDOWN if wparam.0 == 0x79 => {
-            let repeat = lparam.0 & (1 << 30) != 0;
-            if !state_ptr.is_null() && !repeat && !crate::hotkey::overlay_input_suspended() {
-                let state = unsafe { &mut *state_ptr };
-                return state.handle_key_down(
-                    hwnd,
-                    0x79,
-                    crate::hotkey::get_current_modifiers() as isize,
-                );
+        WM_KEYDOWN | WM_SYSKEYDOWN if msg == WM_KEYDOWN || wparam.0 == 0x79 => {
+            let modifiers = crate::hotkey::message_modifiers();
+            let repeated = lparam.0 & KEY_REPEATED != 0;
+            let handled = with_state(hwnd, |state| {
+                state.handle_window_key(hwnd, wparam.0, modifiers, repeated)
+            });
+            if handled != Some(true) {
+                return default();
             }
-            LRESULT(0)
         }
-
+        WM_OVERLAY_CHAR | WM_CHAR => {
+            with_state(hwnd, |state| state.handle_char(hwnd, wparam.0 as u32));
+        }
         // While an IME composes, the keyboard hook must leave every key to the IME.
         WM_IME_STARTCOMPOSITION => {
-            if !state_ptr.is_null()
-                && let Some(edit) = unsafe { &(*state_ptr).text_edit }
-            {
-                set_overlay_ime_composing(true);
-                edit.place_ime_window(hwnd);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            with_state(hwnd, |state| {
+                if let Some(edit) = &state.text_edit {
+                    set_overlay_ime_composing(true);
+                    edit.place_ime_window(hwnd);
+                }
+            });
+            return default();
         }
-
         WM_IME_ENDCOMPOSITION => {
             set_overlay_ime_composing(false);
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            return default();
         }
 
-        WM_RBUTTONDOWN => {
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(hwnd);
-            }
-            LRESULT(0)
-        }
-
-        WM_RBUTTONUP => {
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                match state.handle_escape_action() {
-                    EscapeAction::CancelledTextEdit => {
-                        stop_text_input(hwnd);
-                        state.redraw(hwnd);
-                        return LRESULT(0);
-                    }
-                    EscapeAction::CancelledGesture
-                    | EscapeAction::CancelledThicknessEdit
-                    | EscapeAction::DeselectedObject(_)
-                    | EscapeAction::CancelledSelection => {
-                        state.redraw(hwnd);
-                        return LRESULT(0);
-                    }
-                    EscapeAction::CloseOverlay => {
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                        return LRESULT(0);
-                    }
-                }
-            }
-            let _ = unsafe { DestroyWindow(hwnd) };
-            LRESULT(0)
-        }
-
-        WM_CLOSE => {
-            let _ = unsafe { DestroyWindow(hwnd) };
-            LRESULT(0)
-        }
-
+        WM_CLOSE => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
         WM_DESTROY => {
             unregister_overlay();
             set_overlay_ime_composing(false);
-            LRESULT(0)
         }
-
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        WM_NCDESTROY => {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            return default();
+        }
+        _ => return default(),
     }
+    LRESULT(0)
 }

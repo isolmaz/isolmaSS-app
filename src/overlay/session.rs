@@ -3,6 +3,7 @@ use super::*;
 use std::time::Instant;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::UpdateWindow;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 struct ScreenDcGuard(HDC);
 
@@ -182,7 +183,8 @@ fn run_session(
         drag_start: None,
         committed_selection: None,
         hover_snap_rect: None,
-        visible_windows: Vec::new(),
+        // Before the editor takes the focus, which closes the menus on the screenshot.
+        visible_windows: get_visible_windows(),
         dpi: 96,
 
         settings,
@@ -221,6 +223,7 @@ fn run_session(
         bits_ptr: bits_ptr as *mut u8,
 
         committed_result: false,
+        closing: false,
         setup_pending: false,
         scene_dirty: false,
         base_cache: Vec::new(),
@@ -269,8 +272,13 @@ fn run_session(
             GWLP_USERDATA,
             state.as_mut() as *mut OverlayState as isize,
         );
+        text::enable_ime(hwnd, false);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        // Windows can refuse the first request when the shortcut was pressed in another program.
         let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            crate::ui::bring_to_front(hwnd);
+        }
         let _ = SetFocus(hwnd);
         let _ = UpdateWindow(hwnd);
         let _ = DwmFlush();
@@ -310,7 +318,6 @@ fn run_session(
         (state.capture.timings.total + overlay_time).as_micros()
     );
     register_overlay(hwnd)?;
-    state.visible_windows = get_visible_windows(Some(hwnd));
 
     let loop_result = crate::ui::window_loop(hwnd, crate::ui::WindowKind::Overlay);
     unregister_overlay();

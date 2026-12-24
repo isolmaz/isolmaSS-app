@@ -3,12 +3,17 @@
 //! where a pin sits and how big it is at a zoom level, how the wheel zooms around the
 //! pointer, which keys and menu rows a pin answers to. `window.rs` creates and drives the
 //! windows.
+//!
+//! A pin also carries the saves of the editor: it stays hidden while the file is written in the
+//! background and appears when that fails, so the image is never lost.
 use crate::capture::Rect;
+use crate::save::Destination;
 use crate::settings::SaveFormat;
+use std::path::PathBuf;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 mod window;
-pub use window::{close_all, show, wait_until_closed};
+pub use window::{close_all, save, saving, show, take_failed_save, wait_until_closed};
 
 /// Zoom limits and the levels the wheel steps through, in percent.
 const ZOOM_STEPS: [u32; 12] = [25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400];
@@ -16,6 +21,8 @@ const ZOOM_STEPS: [u32; 12] = [25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300,
 const WHEEL_NOTCH: i32 = 120;
 /// Letter key `C`.
 const VK_C: u32 = 0x43;
+/// Pixels of a pin that must be on a screen, across and down, for the pointer to reach it.
+const REACHABLE: i32 = 32;
 
 /// The pixels of a pin and where they were on screen.
 pub struct PinImage {
@@ -25,9 +32,58 @@ pub struct PinImage {
     pub height: i32,
     /// Screen position of the image's top-left corner.
     pub origin: (i32, i32),
-    /// What Save as encodes to.
+    /// The format Save as offers first.
     pub format: SaveFormat,
     pub jpeg_quality: u8,
+}
+
+impl PinImage {
+    /// Encodes the image as `format` and writes it to `destination`.
+    pub fn save(&self, destination: &Destination, format: SaveFormat) -> Result<PathBuf, String> {
+        let encoded = crate::save::encode(
+            &self.pixels,
+            self.width,
+            self.height,
+            format,
+            self.jpeg_quality,
+        )?;
+        crate::save::store(&encoded, destination, format)
+    }
+}
+
+/// Where the user learns that a save failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureReport {
+    /// In the editor that asked for the save. It is still open and has the image.
+    Editor,
+    /// Over the pin the user saved from.
+    Pin,
+    /// Over the hidden pin, which appears because no other window has the image.
+    RevealedPin,
+}
+
+impl FailureReport {
+    fn of(editor_open: bool, pin_visible: bool) -> Self {
+        if editor_open {
+            Self::Editor
+        } else if pin_visible {
+            Self::Pin
+        } else {
+            Self::RevealedPin
+        }
+    }
+
+    /// The message for a save that failed with `error`.
+    fn message(self, error: &str) -> String {
+        if self == Self::RevealedPin {
+            crate::i18n::tf(
+                "{}\n\nThe screenshot stays on the screen. Right-click it to save it to another folder or to copy it.",
+                &[&error],
+            )
+        } else {
+            error.to_string()
+        }
+    }
 }
 
 /// Width of the amber border: one pixel at 96 DPI, scaled with the display.
@@ -103,6 +159,31 @@ impl PinView {
     /// The pin moved to a display of another `dpi`: only the border changes.
     pub fn set_dpi(&mut self, dpi: u32) {
         self.border = border_width(dpi);
+    }
+
+    /// The window is now at `corner`, the screen position of its top-left corner.
+    pub fn moved_to(&mut self, corner: (i32, i32)) {
+        self.origin = (corner.0 + self.border, corner.1 + self.border);
+    }
+
+    /// Brings a pin that the pointer cannot reach back into `work`, the work area of the
+    /// nearest display. False when enough of it is there already.
+    pub fn bring_into(&mut self, work: Rect) -> bool {
+        let frame = self.window_rect();
+        let reachable = |start: i32, end: i32, low: i32, high: i32| {
+            end.min(high) - start.max(low) >= REACHABLE.min(end - start)
+        };
+        if reachable(frame.left, frame.right, work.left, work.right)
+            && reachable(frame.top, frame.bottom, work.top, work.bottom)
+        {
+            return false;
+        }
+        // Of a pin larger than the display the top-left corner is shown.
+        self.moved_to((
+            frame.left.min(work.right - frame.width()).max(work.left),
+            frame.top.min(work.bottom - frame.height()).max(work.top),
+        ));
+        true
     }
 
     /// Size of the zoomed image in pixels.
@@ -208,7 +289,7 @@ pub fn command_for_id(id: i32) -> Option<PinCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::test_env::Sandbox;
+    use crate::settings::test_env::{Sandbox, TempDir};
 
     fn view() -> PinView {
         PinView::over(Rect::new(100, 50, 300, 250), 96)
@@ -375,6 +456,45 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_follows_a_window_that_windows_moved() {
+        let mut pin = view();
+        pin.set_dpi(192);
+        pin.moved_to((-300, 40));
+        assert_eq!(pin.window_rect(), Rect::new(-300, 40, -96, 244));
+        assert_eq!(pin.image_size(), (200, 200));
+        // The next drag starts from there.
+        let offset = pin.grab_offset((-200, 100));
+        pin.move_with((-190, 100), offset);
+        assert_eq!(pin.window_rect(), Rect::new(-290, 40, -86, 244));
+    }
+
+    #[test]
+    fn a_pin_on_a_display_that_is_gone_comes_back() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        let back = |left: i32, top: i32| {
+            let mut pin = view();
+            pin.moved_to((left, top));
+            let moved = pin.bring_into(work);
+            let frame = pin.window_rect();
+            (moved, (frame.left, frame.top))
+        };
+        // The pin with its border is 202 x 202.
+        assert_eq!(back(2500, 300), (true, (1718, 300)));
+        assert_eq!(back(-900, -900), (true, (0, 0)));
+        assert_eq!(back(500, 1035), (true, (500, 838)), "behind the taskbar");
+        // Partly off the edge, but the pointer reaches it.
+        assert_eq!(back(1888, 300), (false, (1888, 300)));
+        assert_eq!(back(1889, 300), (true, (1718, 300)));
+        assert_eq!(back(-170, -170), (false, (-170, -170)));
+
+        let mut large = PinView::over(Rect::new(3000, 0, 6000, 2000), 96);
+        assert!(large.bring_into(work));
+        assert_eq!(large.window_rect(), Rect::new(0, 0, 3002, 2002));
+        let mut sliver = PinView::over(Rect::new(10, 10, 14, 14), 96);
+        assert!(!sliver.bring_into(work), "smaller than the reachable part");
+    }
+
+    #[test]
     fn a_zoomed_pin_is_moved_by_the_same_distance() {
         let mut pin = view();
         assert!(pin.zoom_by(3, (150, 150)));
@@ -404,6 +524,46 @@ mod tests {
         assert_eq!(wheel_steps(&mut remainder, -50), 0);
         assert_eq!(wheel_steps(&mut remainder, -100), -1);
         assert_eq!(remainder, -30, "the rest carries over");
+    }
+
+    #[test]
+    fn an_image_is_saved_in_the_format_asked_for() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_save");
+        let mut image = PinImage {
+            pixels: vec![200; 4 * 2 * 4],
+            width: 4,
+            height: 2,
+            origin: (0, 0),
+            format: SaveFormat::Png,
+            jpeg_quality: 90,
+        };
+        let jpeg = Destination::Chosen(dir.path().join("shot.jpg"));
+        let path = image.save(&jpeg, SaveFormat::Jpeg).expect("a saved image");
+        assert_eq!(std::fs::read(path).unwrap()[..2], [0xFF, 0xD8]);
+
+        image.pixels.clear();
+        let png = Destination::Chosen(dir.path().join("shot.png"));
+        assert!(image.save(&png, SaveFormat::Png).is_err());
+        assert!(!dir.path().join("shot.png").exists());
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_where_the_image_still_is() {
+        let _sandbox = Sandbox::new("pin_failure");
+        let editor = FailureReport::of(true, false);
+        assert_eq!(editor, FailureReport::Editor);
+        assert_eq!(editor.message("The disk is full."), "The disk is full.");
+        let pin = FailureReport::of(false, true);
+        assert_eq!(pin, FailureReport::Pin);
+        assert_eq!(pin.message("The disk is full."), "The disk is full.");
+
+        // The editor has closed: the pin that carried the save shows the image.
+        let revealed = FailureReport::of(false, false);
+        assert_eq!(revealed, FailureReport::RevealedPin);
+        let message = revealed.message("The disk is full.");
+        assert!(message.starts_with("The disk is full.\n\n"), "{message}");
+        assert!(message.contains("stays on the screen"), "{message}");
     }
 
     #[test]

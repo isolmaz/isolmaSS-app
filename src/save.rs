@@ -1,121 +1,58 @@
 mod dialog;
+mod job;
 pub mod recent;
 
 pub use dialog::choose_output_path;
+pub use job::SaveJob;
 
 use crate::capture::Rect;
 use crate::settings::SaveFormat;
-use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_DISK_FULL,
+    ERROR_DISK_QUOTA_EXCEEDED, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_DRIVE, ERROR_NETNAME_DELETED,
+    ERROR_NETWORK_UNREACHABLE, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_WRITE_PROTECT,
+    SYSTEMTIME, WIN32_ERROR,
+};
+use windows::Win32::Graphics::GdiPlus::{
+    self, EncoderParameter, EncoderParameterValueTypeLong, EncoderParameters,
+    GdipCreateBitmapFromScan0, GdipDisposeImage, GdipSaveImageToStream, GpBitmap, Status,
+};
 use windows::Win32::Storage::FileSystem::{
     MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
+use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{GUID, PCWSTR};
 
-#[repr(C)]
-struct GdiplusStartupInput {
-    gdiplus_version: u32,
-    debug_event_callback: usize,
-    suppress_background_thread: i32,
-    suppress_external_codecs: i32,
-}
-
-#[repr(C)]
-struct EncoderParameter {
-    guid: GUID,
-    number_of_values: u32,
-    value_type: u32,
-    value: *mut c_void,
-}
-
-#[repr(C)]
-struct EncoderParameters {
-    count: u32,
-    parameter: [EncoderParameter; 1],
-}
-
-#[link(name = "gdiplus")]
-unsafe extern "system" {
-    fn GdiplusStartup(
-        token: *mut usize,
-        input: *const GdiplusStartupInput,
-        output: *mut c_void,
-    ) -> i32;
-    fn GdiplusShutdown(token: usize);
-    fn GdipCreateBitmapFromScan0(
-        width: i32,
-        height: i32,
-        stride: i32,
-        format: i32,
-        scan0: *mut u8,
-        bitmap: *mut *mut c_void,
-    ) -> i32;
-    fn GdipSaveImageToFile(
-        image: *mut c_void,
-        filename: PCWSTR,
-        clsid_encoder: *const GUID,
-        encoder_params: *const c_void,
-    ) -> i32;
-    fn GdipDisposeImage(image: *mut c_void) -> i32;
-}
-
-pub const CLSID_PNG: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+const CLSID_PNG: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
 const CLSID_JPEG: GUID = GUID::from_u128(0x557cf401_1a04_11d3_9a73_0000f81ef32e);
 const ENCODER_QUALITY: GUID = GUID::from_u128(0x1d5be4b5_fa4a_452d_9cdd_5db35105e7eb);
-const ENCODER_PARAMETER_VALUE_TYPE_LONG: u32 = 4;
 const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026200A;
 
-pub(crate) struct GdiPlusToken(usize);
-
-impl GdiPlusToken {
-    pub(crate) fn start() -> Result<Self, String> {
-        let mut token = 0usize;
-        let input = GdiplusStartupInput {
-            gdiplus_version: 1,
-            debug_event_callback: 0,
-            suppress_background_thread: 0,
-            suppress_external_codecs: 0,
-        };
-        let status = unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
-        Self::from_startup(status, token)
-    }
-
-    /// The token of a startup that returned `status` (0 is success).
-    fn from_startup(status: i32, token: usize) -> Result<Self, String> {
-        if status == 0 {
-            Ok(Self(token))
-        } else {
-            Err(format!("GDI+ startup failed with status {status}"))
-        }
-    }
-}
-
-impl Drop for GdiPlusToken {
-    fn drop(&mut self) {
-        unsafe { GdiplusShutdown(self.0) };
-    }
-}
-
-pub(crate) struct GdiPlusBitmap(pub(crate) *mut c_void);
+/// A GDI+ bitmap, freed on drop.
+pub(crate) struct GdiPlusBitmap(pub(crate) *mut GpBitmap);
 
 impl Drop for GdiPlusBitmap {
     fn drop(&mut self) {
         // GDI+ answers a null image with an error status, which is ignored here.
         unsafe {
-            let _ = GdipDisposeImage(self.0);
+            let _ = GdipDisposeImage(self.0.cast());
         }
     }
 }
 
-/// Turns a GDI+ status (0 is success) into an error naming the failed `action`.
-fn check_status(status: i32, action: &str) -> Result<(), String> {
-    if status == 0 {
+/// Turns the status of a GDI+ call into the error shown to the user.
+fn check_status(status: Status) -> Result<(), String> {
+    if status == GdiPlus::Ok {
         Ok(())
     } else {
-        Err(format!("GDI+ could not {action} (status {status})."))
+        Err(crate::i18n::tf(
+            "The image could not be encoded (GDI+ status {}).",
+            &[&status.0],
+        ))
     }
 }
 
@@ -216,11 +153,7 @@ pub(crate) fn extract_selection(
 }
 
 /// Renames `source` to `destination` with the given `MoveFileExW` flags.
-fn move_file(
-    source: &Path,
-    destination: &Path,
-    flags: MOVE_FILE_FLAGS,
-) -> windows::core::Result<()> {
+fn move_file(source: &Path, destination: &Path, flags: MOVE_FILE_FLAGS) -> std::io::Result<()> {
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let destination: Vec<u16> = destination
         .as_os_str()
@@ -228,6 +161,15 @@ fn move_file(
         .chain(Some(0))
         .collect();
     unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(destination.as_ptr()), flags) }
+        .map_err(io_error)
+}
+
+/// The I/O error behind a failed call of the `windows` crate, which packs the Win32 code into
+/// an `HRESULT`.
+fn io_error(error: windows::core::Error) -> std::io::Error {
+    let code = error.code().0;
+    let packed = code as u32 >> 16 == 0x8007;
+    std::io::Error::from_raw_os_error(if packed { code & 0xffff } else { code })
 }
 
 /// Deletes a temporary file that is no longer needed. A file that is already gone is
@@ -240,46 +182,30 @@ fn remove_temporary(path: &Path) {
     }
 }
 
-/// Encodes the selection into a new temporary file in `directory` and flushes it to
-/// disk. The temporary carries this process id and the time in nanoseconds and is
-/// removed again whenever a step fails; only a hard process kill can orphan it.
-/// There is deliberately no age-based sweeper: it could delete another process's
-/// in-flight temporary or a user's own dotfile in a shared folder.
-fn write_temporary(
-    temporary: &Path,
-    buffer: &[u8],
-    full_width: i32,
-    full_height: i32,
-    selection: &Rect,
-    format: SaveFormat,
-    jpeg_quality: u8,
-) -> Result<(), String> {
+/// Writes `encoded` to the new file `temporary` and flushes it to disk. The temporary carries
+/// this process id and the time in nanoseconds and is removed again whenever a step fails;
+/// only a hard process kill can orphan it. There is deliberately no age-based sweeper: it
+/// could delete another process's in-flight temporary or a user's own dotfile in a shared
+/// folder.
+fn write_temporary(temporary: &Path, encoded: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     // A name that is already taken belongs to someone else and is never removed.
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(temporary)
         .map_err(describe)?;
-    let result = encode_image(
-        buffer,
-        full_width,
-        full_height,
-        selection,
-        temporary,
-        format,
-        jpeg_quality,
-    )
-    .and_then(|_| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(temporary)
-            .and_then(|file| file.sync_all())
-            .map_err(describe)
-    });
-    if result.is_err() {
+    let written = file.write_all(encoded).and_then(|()| file.sync_all());
+    drop(file);
+    keep_if_complete(temporary, written)
+}
+
+/// Removes the file `temporary` when writing it failed.
+fn keep_if_complete(temporary: &Path, written: std::io::Result<()>) -> Result<(), String> {
+    written.map_err(|error| {
         remove_temporary(temporary);
-    }
-    result
+        describe(error)
+    })
 }
 
 /// The name of a new temporary file in `directory`, unique to this process and instant.
@@ -293,9 +219,29 @@ fn temporary_path(directory: &Path) -> PathBuf {
     ))
 }
 
-/// An I/O error as the message shown to the user.
+/// An I/O error as the message shown to the user: what to do about it where that is known,
+/// else the words of the system.
 pub(crate) fn describe(error: std::io::Error) -> String {
-    error.to_string()
+    match WIN32_ERROR(error.raw_os_error().unwrap_or_default() as u32) {
+        ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL | ERROR_DISK_QUOTA_EXCEEDED => {
+            crate::i18n::t("The disk is full. Free some space and try again.").to_string()
+        }
+        ERROR_ACCESS_DENIED | ERROR_WRITE_PROTECT => crate::i18n::t(
+            "Windows denied access to the folder. Check its permissions or choose another folder.",
+        )
+        .to_string(),
+        ERROR_PATH_NOT_FOUND
+        | ERROR_INVALID_DRIVE
+        | ERROR_NOT_READY
+        | ERROR_BAD_NETPATH
+        | ERROR_BAD_NET_NAME
+        | ERROR_NETNAME_DELETED
+        | ERROR_NETWORK_UNREACHABLE => crate::i18n::t(
+            "The folder cannot be reached. Check the drive or network, or choose another folder.",
+        )
+        .to_string(),
+        _ => error.to_string(),
+    }
 }
 
 /// The folder that holds `path`; the current folder for a bare file name.
@@ -306,7 +252,85 @@ fn parent_directory(path: &Path) -> &Path {
     }
 }
 
-/// Save As replaces the destination only after encoding and flushing a complete image.
+/// Everything written to `stream`, which is `None` when Windows could not create it.
+fn stream_bytes(stream: Option<IStream>) -> windows::core::Result<Vec<u8>> {
+    let stream = stream.ok_or_else(windows::core::Error::from_win32)?;
+    let mut stat = STATSTG::default();
+    unsafe {
+        stream.Stat(&mut stat, STATFLAG_NONAME)?;
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+    }
+    let mut bytes = vec![0u8; stat.cbSize as usize];
+    let mut read = 0u32;
+    unsafe {
+        stream.Read(
+            bytes.as_mut_ptr().cast(),
+            stat.cbSize as u32,
+            Some(&mut read),
+        )
+    }
+    .ok()?;
+    bytes.truncate(read as usize);
+    Ok(bytes)
+}
+
+/// Encodes 32-bit BGRA `pixels`, `width` x `height` without gaps between the rows, into the
+/// contents of an image file. `jpeg_quality` only matters for JPEG.
+pub(crate) fn encode(
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    format: SaveFormat,
+    jpeg_quality: u8,
+) -> Result<Vec<u8>, String> {
+    // GDI+ reads this many bytes, whatever the slice holds.
+    let required = pixel_bytes(width.max(0) as usize, height.max(0) as usize)?;
+    if required == 0 || pixels.len() < required {
+        return Err(
+            crate::i18n::t("The screenshot buffer is smaller than its dimensions.").to_string(),
+        );
+    }
+    // Without GDI+ the first call below fails and says so.
+    crate::drawing::gdiplus_ready();
+
+    let mut raw_bitmap = std::ptr::null_mut();
+    let created = unsafe {
+        GdipCreateBitmapFromScan0(
+            width,
+            height,
+            width * 4,
+            PIXEL_FORMAT_32BPP_ARGB,
+            Some(pixels.as_ptr()),
+            &mut raw_bitmap,
+        )
+    };
+    let bitmap = GdiPlusBitmap(raw_bitmap);
+    check_status(created)?;
+
+    let mut quality = u32::from(jpeg_quality.clamp(1, 100));
+    let quality_parameter = EncoderParameters {
+        Count: 1,
+        Parameter: [EncoderParameter {
+            Guid: ENCODER_QUALITY,
+            NumberOfValues: 1,
+            Type: EncoderParameterValueTypeLong.0 as u32,
+            Value: std::ptr::from_mut(&mut quality).cast(),
+        }],
+    };
+    let (encoder, parameters) = match format {
+        SaveFormat::Png => (&CLSID_PNG, std::ptr::null()),
+        SaveFormat::Jpeg => (&CLSID_JPEG, std::ptr::from_ref(&quality_parameter)),
+    };
+    // GDI+ refuses the null stream of a failed creation.
+    let stream = unsafe { SHCreateMemStream(None) };
+    let saved =
+        unsafe { GdipSaveImageToStream(bitmap.0.cast(), stream.as_ref(), encoder, parameters) };
+    check_status(saved)?;
+    stream_bytes(stream).map_err(io_error).map_err(describe)
+}
+
+/// Encodes the selection and writes it to `output_path`, replacing a file there only once the
+/// new image is complete.
 #[allow(clippy::too_many_arguments)]
 pub fn save_buffer_to_image(
     buffer: &[u8],
@@ -317,84 +341,22 @@ pub fn save_buffer_to_image(
     format: SaveFormat,
     jpeg_quality: u8,
 ) -> Result<PathBuf, String> {
-    let temporary = temporary_path(parent_directory(output_path));
-    write_temporary(
-        &temporary,
-        buffer,
-        full_width,
-        full_height,
-        selection,
-        format,
-        jpeg_quality,
-    )?;
-    match move_file(
-        &temporary,
-        output_path,
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-    ) {
-        Ok(()) => Ok(output_path.to_owned()),
-        Err(error) => {
-            remove_temporary(&temporary);
-            Err(error.to_string())
-        }
-    }
+    let (pixels, width, height) = extract_selection(buffer, full_width, full_height, selection)?;
+    let encoded = encode(&pixels, width, height, format, jpeg_quality)?;
+    replace_file(&encoded, output_path)?;
+    Ok(output_path.to_owned())
 }
 
-fn encode_image(
-    buffer: &[u8],
-    full_width: i32,
-    full_height: i32,
-    selection: &Rect,
-    output_path: &Path,
-    format: SaveFormat,
-    jpeg_quality: u8,
-) -> Result<PathBuf, String> {
-    let (mut pixels, width, height) =
-        extract_selection(buffer, full_width, full_height, selection)?;
-    let _token = GdiPlusToken::start()?;
-
-    let mut raw_bitmap = std::ptr::null_mut();
-    let status = unsafe {
-        GdipCreateBitmapFromScan0(
-            width,
-            height,
-            width * 4,
-            PIXEL_FORMAT_32BPP_ARGB,
-            pixels.as_mut_ptr(),
-            &mut raw_bitmap,
-        )
-    };
-    let bitmap = GdiPlusBitmap(raw_bitmap);
-    check_status(status, "create the image")?;
-
-    let wide_path: Vec<u16> = output_path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
-    let mut quality = u32::from(jpeg_quality.clamp(1, 100));
-    let encoder_parameters = EncoderParameters {
-        count: 1,
-        parameter: [EncoderParameter {
-            guid: ENCODER_QUALITY,
-            number_of_values: 1,
-            value_type: ENCODER_PARAMETER_VALUE_TYPE_LONG,
-            value: (&mut quality as *mut u32).cast(),
-        }],
-    };
-    let (encoder, parameters) = match format {
-        SaveFormat::Png => (&CLSID_PNG, std::ptr::null()),
-        SaveFormat::Jpeg => (
-            &CLSID_JPEG,
-            (&encoder_parameters as *const EncoderParameters).cast::<c_void>(),
-        ),
-    };
-
-    let save_status =
-        unsafe { GdipSaveImageToFile(bitmap.0, PCWSTR(wide_path.as_ptr()), encoder, parameters) };
-    check_status(save_status, "save the image")?;
-    Ok(output_path.to_path_buf())
+/// Writes `encoded` to `path`. A file that exists is only replaced by a complete one.
+fn replace_file(encoded: &[u8], path: &Path) -> Result<(), String> {
+    let temporary = temporary_path(parent_directory(path));
+    write_temporary(&temporary, encoded)?;
+    let moved = move_file(
+        &temporary,
+        path,
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+    );
+    keep_if_complete(&temporary, moved)
 }
 
 pub fn save_buffer_to_png(
@@ -413,6 +375,74 @@ pub fn save_buffer_to_png(
         SaveFormat::Png,
         100,
     )
+}
+
+/// The format the extension of `path` stands for; `None` for any other extension.
+fn format_of(path: &Path) -> Option<SaveFormat> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some(SaveFormat::Png),
+        "jpg" | "jpeg" => Some(SaveFormat::Jpeg),
+        _ => None,
+    }
+}
+
+/// Where a save goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    /// A new file called `name` in `directory`; a name that is taken gets a number.
+    New { directory: PathBuf, name: String },
+    /// The file chosen in Save as. One that exists is replaced, which the dialog confirmed.
+    Chosen(PathBuf),
+}
+
+impl Destination {
+    /// A new screenshot in `directory`, named after the current time.
+    pub fn screenshot(directory: &Path, format: SaveFormat) -> Self {
+        Self::New {
+            directory: directory.to_owned(),
+            name: generate_screenshot_filename_for(format),
+        }
+    }
+
+    /// The file to write for the `path` picked in Save as with the file type `selected`, and
+    /// its format. A PNG or JPEG extension decides the format. Any other name gets the
+    /// extension of the selected type; the dialog did not ask about replacing a file of that
+    /// name, so none is replaced.
+    fn resolve(path: PathBuf, selected: SaveFormat) -> (Self, SaveFormat) {
+        if let Some(format) = format_of(&path) {
+            return (Self::Chosen(path), format);
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let destination = Self::New {
+            directory: parent_directory(&path).to_owned(),
+            name: format!("{name}.{}", selected.extension()),
+        };
+        (destination, selected)
+    }
+}
+
+/// Writes the finished image file `encoded` to `destination` and lists it as the latest
+/// capture.
+pub fn store(
+    encoded: &[u8],
+    destination: &Destination,
+    format: SaveFormat,
+) -> Result<PathBuf, String> {
+    let path = match destination {
+        Destination::New { directory, name } => {
+            ensure_directory(directory)?;
+            let temporary = temporary_path(directory);
+            write_temporary(&temporary, encoded)?;
+            let path = unique_path(directory, name, format, NAME_SUFFIXES);
+            place_unique(&temporary, path, directory, format, PLACE_ATTEMPTS)?
+        }
+        Destination::Chosen(path) => {
+            replace_file(encoded, path)?;
+            path.clone()
+        }
+    };
+    recent::saved(&path);
+    Ok(path)
 }
 
 /// How many `_NNNN` suffixes are tried before the process id names the file.
@@ -468,51 +498,20 @@ fn place_unique(
     for _ in 0..attempts {
         match move_file(temporary, &destination, MOVEFILE_WRITE_THROUGH) {
             Ok(()) => return Ok(destination),
-            // ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS.
-            Err(error) if matches!(error.code().0 as u32, 0x80070050 | 0x800700b7) => {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 destination = unique_output_path(directory, format)
             }
             Err(error) => {
                 remove_temporary(temporary);
                 return Err(crate::i18n::tf(
                     "Could not finalize the screenshot: {}",
-                    &[&error],
+                    &[&describe(error)],
                 ));
             }
         }
     }
     remove_temporary(temporary);
     Err(crate::i18n::t("Could not reserve a unique screenshot filename.").to_string())
-}
-
-pub fn save_screenshot(
-    buffer: &[u8],
-    full_width: i32,
-    full_height: i32,
-    selection: &Rect,
-    custom_dir: Option<&Path>,
-    format: SaveFormat,
-    jpeg_quality: u8,
-) -> Result<PathBuf, String> {
-    let directory = custom_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_save_directory);
-    ensure_directory(&directory)?;
-
-    let output_path = unique_output_path(&directory, format);
-    let temporary = temporary_path(&directory);
-    write_temporary(
-        &temporary,
-        buffer,
-        full_width,
-        full_height,
-        selection,
-        format,
-        jpeg_quality,
-    )?;
-    let destination = place_unique(&temporary, output_path, &directory, format, PLACE_ATTEMPTS)?;
-    recent::saved(&destination);
-    Ok(destination)
 }
 
 /// Creates the screenshot folder unless it exists.
@@ -526,34 +525,23 @@ fn ensure_directory(directory: &Path) -> Result<(), String> {
     std::fs::create_dir_all(directory).map_err(|error| {
         crate::i18n::tf(
             "Could not create the screenshot folder '{}': {}",
-            &[&directory.display(), &error],
+            &[&directory.display(), &describe(error)],
         )
     })
 }
 
-/// Copies the already encoded image `source` into `directory`, with the name and the
-/// protection against overwriting of [`save_screenshot`].
+/// Copies the already encoded image `source` into `directory` as a new screenshot.
 pub fn save_encoded(
     source: &Path,
     directory: &Path,
     format: SaveFormat,
 ) -> Result<PathBuf, String> {
-    ensure_directory(directory)?;
-    let temporary = temporary_path(directory);
-    let copied = std::fs::copy(source, &temporary).and_then(|_| {
-        let file = std::fs::OpenOptions::new().write(true).open(&temporary)?;
-        // A copy keeps the time of its source; recent captures are listed by time.
-        file.set_modified(std::time::SystemTime::now())?;
-        file.sync_all()
-    });
-    if let Err(error) = copied {
-        remove_temporary(&temporary);
-        return Err(describe(error));
-    }
-    let output_path = unique_output_path(directory, format);
-    let destination = place_unique(&temporary, output_path, directory, format, PLACE_ATTEMPTS)?;
-    recent::saved(&destination);
-    Ok(destination)
+    let encoded = std::fs::read(source).map_err(describe)?;
+    store(
+        &encoded,
+        &Destination::screenshot(directory, format),
+        format,
+    )
 }
 
 pub fn recent_screenshots(directory: &Path, limit: usize) -> std::io::Result<Vec<PathBuf>> {
@@ -606,11 +594,7 @@ fn screenshot_candidate(
 ) -> std::io::Result<Option<(std::time::SystemTime, PathBuf)>> {
     let entry = entry?;
     let path = entry.path();
-    if !path
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
-    {
+    if format_of(&path).is_none() {
         return Ok(None);
     }
     let metadata = entry.metadata()?;
@@ -626,14 +610,9 @@ mod tests {
     use crate::settings::test_env::TempDir;
     use std::io::ErrorKind;
     use std::time::{Duration, UNIX_EPOCH};
-
-    #[link(name = "gdiplus")]
-    unsafe extern "system" {
-        fn GdipLoadImageFromFile(filename: PCWSTR, image: *mut *mut c_void) -> i32;
-        fn GdipBitmapGetPixel(image: *mut c_void, x: i32, y: i32, color: *mut u32) -> i32;
-        fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> i32;
-        fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> i32;
-    }
+    use windows::Win32::Graphics::GdiPlus::{
+        GdipBitmapGetPixel, GdipCreateBitmapFromFile, GdipGetImageHeight, GdipGetImageWidth,
+    };
 
     /// A decoded image: size and the ARGB value of every pixel, row by row.
     struct Decoded {
@@ -643,23 +622,32 @@ mod tests {
     }
 
     fn decode(path: &Path) -> Decoded {
-        let _token = GdiPlusToken::start().expect("GDI+ starts");
+        assert!(crate::drawing::gdiplus_ready(), "GDI+ starts");
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut raw = std::ptr::null_mut();
         assert_eq!(
-            unsafe { GdipLoadImageFromFile(PCWSTR(wide.as_ptr()), &mut raw) },
-            0,
+            unsafe { GdipCreateBitmapFromFile(PCWSTR(wide.as_ptr()), &mut raw) },
+            GdiPlus::Ok,
             "GDI+ opens {path:?}"
         );
         let image = GdiPlusBitmap(raw);
         let (mut width, mut height) = (0u32, 0u32);
-        assert_eq!(unsafe { GdipGetImageWidth(image.0, &mut width) }, 0);
-        assert_eq!(unsafe { GdipGetImageHeight(image.0, &mut height) }, 0);
+        assert_eq!(
+            unsafe { GdipGetImageWidth(raw.cast(), &mut width) },
+            GdiPlus::Ok
+        );
+        assert_eq!(
+            unsafe { GdipGetImageHeight(raw.cast(), &mut height) },
+            GdiPlus::Ok
+        );
         let mut argb = Vec::new();
         for y in 0..height as i32 {
             for x in 0..width as i32 {
                 let mut color = 0u32;
-                assert_eq!(unsafe { GdipBitmapGetPixel(image.0, x, y, &mut color) }, 0);
+                assert_eq!(
+                    unsafe { GdipBitmapGetPixel(image.0, x, y, &mut color) },
+                    GdiPlus::Ok
+                );
                 argb.push(color);
             }
         }
@@ -868,7 +856,12 @@ mod tests {
         );
 
         let missing = dir.path().join("missing").join("shot.png");
-        export(&pixels, everything(8, 6), &missing).expect_err("missing folder");
+        assert_eq!(
+            export(&pixels, everything(8, 6), &missing).expect_err("missing folder"),
+            crate::i18n::t(
+                "The folder cannot be reached. Check the drive or network, or choose another folder."
+            )
+        );
         assert!(
             !dir.path().join("missing").exists(),
             "no folder is invented"
@@ -885,40 +878,91 @@ mod tests {
     }
 
     #[test]
-    fn encoder_failures_name_the_gdi_plus_status() {
-        let dir = TempDir::new("save_encoder");
-        let error = encode_image(
-            &capture(4, 4),
-            4,
-            4,
-            &everything(4, 4),
-            &dir.path().join("missing").join("shot.png"),
-            SaveFormat::Png,
-            100,
-        )
-        .expect_err("GDI+ cannot create a file in a missing folder");
-        assert!(
-            error.starts_with("GDI+ could not save the image (status "),
-            "{error}"
-        );
-        assert_eq!(check_status(0, "do it"), Ok(()));
+    fn images_that_cannot_be_encoded_are_reported() {
+        let short = crate::i18n::t("The screenshot buffer is smaller than its dimensions.");
+        for (width, height) in [(4, 5), (0, 4), (4, -4)] {
+            assert_eq!(
+                encode(&capture(4, 4), width, height, SaveFormat::Png, 100).unwrap_err(),
+                short,
+                "{width}x{height}"
+            );
+        }
+        assert_eq!(check_status(GdiPlus::Ok), Ok(()));
         assert_eq!(
-            check_status(2, "create the image"),
-            Err("GDI+ could not create the image (status 2).".to_string())
+            check_status(GdiPlus::InvalidParameter),
+            Err(crate::i18n::tf(
+                "The image could not be encoded (GDI+ status {}).",
+                &[&2]
+            ))
+        );
+        assert!(stream_bytes(None).is_err(), "no memory for the stream");
+    }
+
+    #[test]
+    fn save_errors_say_what_to_do() {
+        let message = |code: i32| describe(std::io::Error::from_raw_os_error(code));
+        let full = crate::i18n::t("The disk is full. Free some space and try again.");
+        for code in [39, 112, 1295] {
+            assert_eq!(message(code), full, "error {code}");
+        }
+        let denied = crate::i18n::t(
+            "Windows denied access to the folder. Check its permissions or choose another folder.",
+        );
+        for code in [5, 19] {
+            assert_eq!(message(code), denied, "error {code}");
+        }
+        let unreachable = crate::i18n::t(
+            "The folder cannot be reached. Check the drive or network, or choose another folder.",
+        );
+        for code in [3, 15, 21, 53, 64, 67, 1231] {
+            assert_eq!(message(code), unreachable, "error {code}");
+        }
+        // Anything else keeps the words of the system.
+        let missing = std::io::Error::from_raw_os_error(2);
+        assert_eq!(message(2), missing.to_string());
+        assert_eq!(describe(std::io::Error::other("odd")), "odd");
+
+        // A failed call of the `windows` crate leads to the same messages.
+        let failed = |code| windows::core::Error::from_hresult(windows::core::HRESULT(code));
+        assert_eq!(describe(io_error(failed(0x8007_0070_u32 as i32))), full);
+        assert_eq!(
+            io_error(failed(0x8000_4005_u32 as i32)).raw_os_error(),
+            Some(0x8000_4005_u32 as i32)
         );
     }
 
     #[test]
-    fn a_failed_gdi_plus_startup_reports_its_status() {
-        // A failed startup has no token to shut down, so it is never wrapped in one.
-        let startup = GdiPlusToken::from_startup(18, 0);
-        assert!(startup.is_err(), "status 18 is a failure");
-        let error = startup.err().unwrap_or_default();
-        assert!(
-            error.starts_with("GDI+ startup failed with status "),
-            "{error}"
+    fn a_disk_that_fills_up_leaves_no_partial_file() {
+        let dir = TempDir::new("save_disk_full");
+        let temporary = dir.path().join("a.tmp");
+        std::fs::write(&temporary, b"half an ima").unwrap();
+        assert_eq!(
+            keep_if_complete(&temporary, Err(std::io::Error::from_raw_os_error(112))),
+            Err(crate::i18n::t("The disk is full. Free some space and try again.").to_string())
         );
-        assert!(GdiPlusToken::start().is_ok());
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn the_extension_picked_in_save_as_decides_the_format() {
+        let resolve = |name: &str, selected| {
+            Destination::resolve(Path::new(r"C:\shots").join(name), selected)
+        };
+        let chosen = |name: &str| Destination::Chosen(Path::new(r"C:\shots").join(name));
+        let new = |name: &str| Destination::New {
+            directory: r"C:\shots".into(),
+            name: name.to_string(),
+        };
+        let (png, jpeg) = (SaveFormat::Png, SaveFormat::Jpeg);
+        assert_eq!(resolve("a.png", png), (chosen("a.png"), png));
+        assert_eq!(resolve("a.JPEG", jpeg), (chosen("a.JPEG"), jpeg));
+        // Typed against the selected file type.
+        assert_eq!(resolve("a.jpg", png), (chosen("a.jpg"), jpeg));
+        assert_eq!(resolve("a.PNG", jpeg), (chosen("a.PNG"), png));
+        // Not an image extension, so the name goes on.
+        assert_eq!(resolve("a", jpeg), (new("a.jpg"), jpeg));
+        assert_eq!(resolve("v1.2", png), (new("v1.2.png"), png));
+        assert_eq!(resolve("a.bmp", png), (new("a.bmp.png"), png));
     }
 
     #[test]
@@ -1142,16 +1186,7 @@ mod tests {
         );
         std::fs::write(&temporary, b"someone else's").unwrap();
 
-        let error = write_temporary(
-            &temporary,
-            &capture(4, 4),
-            4,
-            4,
-            &everything(4, 4),
-            SaveFormat::Png,
-            90,
-        )
-        .unwrap_err();
+        let error = write_temporary(&temporary, b"an image").unwrap_err();
         let reason = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1201,29 +1236,19 @@ mod tests {
     }
 
     #[test]
-    fn save_screenshot_creates_the_folder_and_names_the_file_by_time() {
+    fn a_new_screenshot_creates_its_folder_and_is_named_by_time() {
         let _state = recent::isolated();
         let dir = TempDir::new("save_screenshot");
         let target = dir.path().join("a").join("b");
-        let path = save_screenshot(
-            &capture(8, 6),
-            8,
-            6,
-            &Rect::new(1, 1, 5, 4),
-            Some(&target),
-            SaveFormat::Png,
-            90,
-        )
-        .expect("save");
+        let destination = Destination::screenshot(&target, SaveFormat::Png);
+        let path = store(b"image", &destination, SaveFormat::Png).expect("save");
         assert_eq!(path.parent(), Some(target.as_path()));
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(
             name.starts_with("Screenshot_") && name.ends_with(".png"),
             "{name}"
         );
-        let image = decode(&path);
-        assert_eq!((image.width, image.height), (4, 3));
-        assert_eq!(image.argb[0], expected_argb(1, 1));
+        assert_eq!(std::fs::read(&path).unwrap(), b"image");
         assert_eq!(names(&target), [name], "no temporary file is left");
         assert_eq!(
             recent::last_folder(),
@@ -1233,32 +1258,38 @@ mod tests {
     }
 
     #[test]
-    fn save_screenshot_never_overwrites_an_earlier_capture() {
+    fn a_new_screenshot_never_overwrites_an_earlier_one() {
         let _state = recent::isolated();
         let dir = TempDir::new("save_screenshot_twice");
-        let pixels = capture(4, 4);
-        let save = |format| {
-            save_screenshot(
-                &pixels,
-                4,
-                4,
-                &everything(4, 4),
-                Some(dir.path()),
-                format,
-                80,
-            )
-            .expect("save")
+        // Named when they were asked for; two in the same millisecond share a name.
+        let destination = Destination::New {
+            directory: dir.path().to_owned(),
+            name: "Screenshot_fixed.jpg".to_string(),
         };
-        let first = save(SaveFormat::Jpeg);
-        let second = save(SaveFormat::Jpeg);
-        assert_ne!(first, second);
-        assert!(
-            first
-                .extension()
-                .is_some_and(|extension| extension == "jpg")
+        let first = store(b"first", &destination, SaveFormat::Jpeg).expect("save");
+        let second = store(b"second", &destination, SaveFormat::Jpeg).expect("save");
+        assert_eq!(
+            names(dir.path()),
+            ["Screenshot_fixed.jpg", "Screenshot_fixed_0001.jpg"]
         );
-        assert_eq!(&std::fs::read(&first).unwrap()[..2], [0xFF, 0xD8]);
-        assert_eq!(names(dir.path()).len(), 2);
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(second).unwrap(), b"second");
+    }
+
+    #[test]
+    fn a_file_chosen_in_save_as_is_replaced_and_listed() {
+        let _state = recent::isolated();
+        let dir = TempDir::new("save_chosen");
+        let output = dir.path().join("shot.png");
+        std::fs::write(&output, b"previous image").unwrap();
+        let chosen = Destination::Chosen(output.clone());
+        assert_eq!(
+            store(b"image", &chosen, SaveFormat::Png),
+            Ok(output.clone())
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"image");
+        assert_eq!(names(dir.path()), ["shot.png"]);
+        assert_eq!(recent::last_folder().as_deref(), Some(dir.path()));
     }
 
     #[test]
@@ -1301,7 +1332,7 @@ mod tests {
         let target = dir.path().join("shots");
         let missing = dir.path().join("gone.bin");
         assert!(save_encoded(&missing, &target, SaveFormat::Png).is_err());
-        assert!(names(&target).is_empty(), "no temporary file is left");
+        assert!(!target.exists(), "no folder without an image");
         let file = dir.path().join("taken");
         std::fs::write(&file, b"x").unwrap();
         assert_eq!(
@@ -1315,18 +1346,18 @@ mod tests {
     }
 
     #[test]
-    fn save_screenshot_refuses_bad_destinations_and_failed_encodes() {
+    fn a_new_screenshot_refuses_destinations_that_are_no_folder() {
         let _state = recent::isolated();
         let dir = TempDir::new("save_screenshot_bad");
-        let pixels = capture(4, 4);
         let file = dir.path().join("taken");
         std::fs::write(&file, b"x").unwrap();
-        let save = |folder: &Path, selection: Rect| {
-            save_screenshot(&pixels, 4, 4, &selection, Some(folder), SaveFormat::Png, 90)
+        let save = |folder: &Path| {
+            let destination = Destination::screenshot(folder, SaveFormat::Png);
+            store(b"image", &destination, SaveFormat::Png)
         };
 
         assert_eq!(
-            save(&file, everything(4, 4)).unwrap_err(),
+            save(&file).unwrap_err(),
             crate::i18n::tf(
                 "The screenshot destination '{}' is not a directory.",
                 &[&file.display()]
@@ -1337,21 +1368,11 @@ mod tests {
         let below_file = file.join("sub");
         let reason = std::fs::create_dir_all(&below_file).unwrap_err();
         assert_eq!(
-            save(&below_file, everything(4, 4)).unwrap_err(),
+            save(&below_file).unwrap_err(),
             crate::i18n::tf(
                 "Could not create the screenshot folder '{}': {}",
-                &[&below_file.display(), &reason]
+                &[&below_file.display(), &describe(reason)]
             )
-        );
-
-        let folder = dir.path().join("shots");
-        assert_eq!(
-            save(&folder, Rect::new(1, 1, 1, 1)).unwrap_err(),
-            crate::i18n::t("The screenshot selection is empty or invalid.")
-        );
-        assert!(
-            names(&folder).is_empty(),
-            "a failed save leaves no temporary file"
         );
         assert_eq!(
             recent::last_folder(),

@@ -5,7 +5,7 @@
 use super::{
     HOOK_STATE, HOTKEY_ID, HookState, HotkeyConfig, ListenerError, OVERLAY_ACTIVE, OVERLAY_HWND,
     OVERLAY_IME_COMPOSING, OVERLAY_LOCAL_HOOK, OVERLAY_TEXT_EDITING, SNAPSHOT_HANDLED, TARGET_MODS,
-    TARGET_VK, low_level_keyboard_proc, trigger_capture, trigger_instant,
+    TARGET_VK, low_level_keyboard_proc, overlay_opened, trigger_capture, trigger_instant,
 };
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel, sync_channel};
@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HHOOK, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_QUIT,
+    GetForegroundWindow, HHOOK, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_QUIT,
 };
 
 /// Disables the Windows Snipping Tool from intercepting the PrintScreen key
@@ -44,8 +44,7 @@ pub fn disable_windows_snipping_tool_hotkey() -> bool {
 /// If no global low-level hook is currently running, installs a temporary hook
 /// for the duration of the overlay session.
 pub fn register_overlay(hwnd: HWND) -> windows::core::Result<()> {
-    OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+    overlay_opened(hwnd, unsafe { GetForegroundWindow() });
 
     let has_hook = HOOK_STATE
         .lock()

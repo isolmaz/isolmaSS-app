@@ -1,14 +1,16 @@
 use crate::capture::Rect;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
-use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GHND, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{Error, Result, w};
+
+mod dib;
+use dib::Dib;
 
 pub const CF_DIB_FORMAT: u32 = 8; // Standard Windows CF_DIB format
 
@@ -106,80 +108,22 @@ impl Drop for ClipboardGuard {
     }
 }
 
-/// Flattens a sub-rectangle from a full-screen 32-bit BGRA buffer into a
-/// standalone DIB byte vector (BITMAPINFOHEADER + bottom-up BGRA pixels).
-pub fn flatten_selection_to_dib(
-    buffer: &[u8],
-    full_width: i32,
-    full_height: i32,
+/// Puts the part of a top-down 32-bit BGRA image inside `selection` on the clipboard.
+pub fn copy_image(
+    owner: Option<HWND>,
+    pixels: &[u8],
+    width: i32,
+    height: i32,
     selection: &Rect,
-) -> Result<Vec<u8>> {
-    let clamped = selection.clamp(full_width, full_height);
-    if clamped.is_empty() || full_width <= 0 || full_height <= 0 {
-        return Err(Error::from_win32());
-    }
-
-    let w = clamped.width();
-    let h = clamped.height();
-    let pixel_bytes = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(Error::from_win32)?;
-
-    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let total_size = header_size + pixel_bytes;
-
-    let mut dib_bytes = Vec::with_capacity(total_size);
-
-    // 1. Create standard BITMAPINFOHEADER (positive height = bottom-up DIB)
-    let header = BITMAPINFOHEADER {
-        biSize: header_size as u32,
-        biWidth: w,
-        biHeight: h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: pixel_bytes as u32,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
-    };
-
-    let header_slice = unsafe {
-        std::slice::from_raw_parts(&header as *const BITMAPINFOHEADER as *const u8, header_size)
-    };
-    dib_bytes.extend_from_slice(header_slice);
-
-    // 2. Copy scanlines in bottom-up order (row 0 in DIB = bottom row of image)
-    let src_stride = full_width as usize * 4;
-    let row_bytes = w as usize * 4;
-    let col_offset = clamped.left as usize * 4;
-
-    for y in 0..h {
-        let src_y = clamped.bottom - 1 - y;
-        let src_offset = (src_y as usize * src_stride) + col_offset;
-        let end = src_offset + row_bytes;
-
-        if end <= buffer.len() {
-            dib_bytes.extend_from_slice(&buffer[src_offset..end]);
-        } else {
-            return Err(Error::from_win32());
-        }
-    }
-
-    for pixel in dib_bytes[header_size..].as_chunks_mut::<4>().0 {
-        pixel[3] = 255;
-    }
-    Ok(dib_bytes)
+) -> std::result::Result<(), String> {
+    let dib = Dib::new(pixels, width, height, selection).ok_or_else(|| {
+        crate::i18n::t("The screenshot selection is empty or invalid.").to_string()
+    })?;
+    copy_dib_to_clipboard(owner, &dib)
+        .map_err(|error| crate::i18n::tf("Windows rejected the clipboard image: {}", &[&error]))
 }
 
-/// Copies pre-formatted DIB data (BITMAPINFOHEADER + pixels) to the Windows Clipboard.
-pub fn copy_dib_to_clipboard(hwnd: Option<HWND>, dib_data: &[u8]) -> Result<()> {
-    if dib_data.is_empty() {
-        return Err(Error::from_win32());
-    }
-
+fn copy_dib_to_clipboard(hwnd: Option<HWND>, dib: &Dib<'_>) -> Result<()> {
     // A NULL owner cannot become the clipboard owner after EmptyClipboard.
     let temporary_owner = if hwnd.is_none_or(|owner| owner.is_invalid()) {
         Some(ClipboardOwner(unsafe {
@@ -208,24 +152,23 @@ pub fn copy_dib_to_clipboard(hwnd: Option<HWND>, dib_data: &[u8]) -> Result<()> 
         .unwrap_or_default();
 
     // Keep ownership on every failure path until SetClipboardData succeeds.
-    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, dib_data.len())? };
+    let hmem = unsafe { GlobalAlloc(GHND, dib.byte_len())? };
     let mut allocation = GlobalMemory(hmem);
     if hmem.is_invalid() {
         return Err(Error::from_win32());
     }
 
-    // 2. Lock memory and copy DIB data
+    // The image is written into the memory that Windows takes over.
     let ptr = unsafe { GlobalLock(hmem) };
     if ptr.is_null() {
         return Err(Error::from_win32());
     }
 
+    dib.write_to(unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), dib.byte_len()) });
     unsafe {
-        std::ptr::copy_nonoverlapping(dib_data.as_ptr(), ptr as *mut u8, dib_data.len());
         let _ = GlobalUnlock(hmem);
     }
 
-    // 3. Set clipboard data
     let _clip_guard = open(owner)?;
 
     unsafe {

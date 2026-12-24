@@ -13,6 +13,8 @@ pub enum ToolbarAction {
     Undo,
     Redo,
     Save,
+    /// Listed in the command menu and bound to Ctrl+Shift+S only.
+    SaveAs,
     Copy,
     Upload,
     /// Listed in the command menu and bound to Ctrl+T only; the toolbar has no button for it.
@@ -22,6 +24,8 @@ pub enum ToolbarAction {
     CopyText,
     /// Covers the e-mail addresses and phone numbers of the selection.
     RedactSensitive,
+    /// Selects the whole monitor; listed in the command menu and bound to Ctrl+A only.
+    SelectMonitor,
     Settings,
     Cancel,
 }
@@ -752,11 +756,13 @@ impl Toolbar {
                         ToolbarAction::Undo => 0xe7a7,
                         ToolbarAction::Redo => 0xe7a6,
                         ToolbarAction::Save => 0xe74e,
+                        ToolbarAction::SaveAs => 0xe792,
                         ToolbarAction::Copy => 0xe8c8,
                         ToolbarAction::Upload => 0xe753,
                         ToolbarAction::Pin => 0xe718,
                         ToolbarAction::CopyText => 0xe8d2,
                         ToolbarAction::RedactSensitive => 0xe73b,
+                        ToolbarAction::SelectMonitor => 0xe7f4,
                         ToolbarAction::Settings => 0xe713,
                         ToolbarAction::Cancel => 0xe711,
                     };
@@ -785,12 +791,16 @@ impl Toolbar {
                 ToolbarItem::Action(ToolbarAction::Undo) => crate::i18n::t("Undo"),
                 ToolbarItem::Action(ToolbarAction::Redo) => crate::i18n::t("Redo"),
                 ToolbarItem::Action(ToolbarAction::Save) => crate::i18n::t("Save"),
+                ToolbarItem::Action(ToolbarAction::SaveAs) => crate::i18n::t("Save as…"),
                 ToolbarItem::Action(ToolbarAction::Copy) => crate::i18n::t("Copy"),
                 ToolbarItem::Action(ToolbarAction::Upload) => crate::i18n::t("Upload"),
                 ToolbarItem::Action(ToolbarAction::Pin) => crate::i18n::t("Pin to screen"),
                 ToolbarItem::Action(ToolbarAction::CopyText) => crate::i18n::t("Copy text"),
                 ToolbarItem::Action(ToolbarAction::RedactSensitive) => {
                     crate::i18n::t("Redact emails and phone numbers")
+                }
+                ToolbarItem::Action(ToolbarAction::SelectMonitor) => {
+                    crate::i18n::t("Select the whole monitor")
                 }
                 ToolbarItem::Action(ToolbarAction::Settings) => crate::i18n::t("Settings"),
                 ToolbarItem::Action(ToolbarAction::Cancel) => crate::i18n::t("Cancel"),
@@ -905,11 +915,13 @@ fn shortcut(item: ToolbarItem) -> Option<&'static str> {
         ToolbarItem::Action(ToolbarAction::Undo) => "Ctrl+Z",
         ToolbarItem::Action(ToolbarAction::Redo) => "Ctrl+Y",
         ToolbarItem::Action(ToolbarAction::Save) => "Ctrl+S",
+        ToolbarItem::Action(ToolbarAction::SaveAs) => "Ctrl+Shift+S",
         ToolbarItem::Action(ToolbarAction::Copy) => "Ctrl+C",
         ToolbarItem::Action(ToolbarAction::Upload) => "Ctrl+U",
         ToolbarItem::Action(ToolbarAction::Pin) => "Ctrl+T",
         ToolbarItem::Action(ToolbarAction::CopyText) => "Ctrl+Shift+C",
         ToolbarItem::Action(ToolbarAction::RedactSensitive) => "Ctrl+Shift+R",
+        ToolbarItem::Action(ToolbarAction::SelectMonitor) => "Ctrl+A",
         ToolbarItem::Action(ToolbarAction::Settings) => "Ctrl+,",
         ToolbarItem::Action(ToolbarAction::Cancel) => "Esc",
         ToolbarItem::TextBackground => "Ctrl+B",
@@ -1060,6 +1072,7 @@ fn build_command_menu(buttons: &[ToolbarButton]) -> windows::core::Result<Option
             ToolbarItem::Action(ToolbarAction::Save) => {
                 crate::i18n::t("Save screenshot").to_owned()
             }
+            ToolbarItem::Action(ToolbarAction::SaveAs) => crate::i18n::t("Save as…").to_owned(),
             ToolbarItem::Action(ToolbarAction::Copy) => {
                 crate::i18n::t("Copy to clipboard").to_owned()
             }
@@ -1070,6 +1083,9 @@ fn build_command_menu(buttons: &[ToolbarButton]) -> windows::core::Result<Option
             ToolbarItem::Action(ToolbarAction::CopyText) => crate::i18n::t("Copy text").to_owned(),
             ToolbarItem::Action(ToolbarAction::RedactSensitive) => {
                 crate::i18n::t("Redact emails and phone numbers").to_owned()
+            }
+            ToolbarItem::Action(ToolbarAction::SelectMonitor) => {
+                crate::i18n::t("Select the whole monitor").to_owned()
             }
             ToolbarItem::Action(ToolbarAction::Settings) => crate::i18n::t("Settings").to_owned(),
             ToolbarItem::Action(ToolbarAction::Cancel) => crate::i18n::t("Cancel").to_owned(),

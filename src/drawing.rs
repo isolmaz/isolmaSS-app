@@ -12,6 +12,9 @@ enum Key {
     Pen(i32, i32, u32),
     Brush(u32),
 }
+/// How many objects a thread keeps.
+const CACHED_OBJECTS: usize = 48;
+/// The objects of a thread, the one used last at the end.
 struct Cache(Vec<(Key, HGDIOBJ)>);
 impl Drop for Cache {
     fn drop(&mut self) {
@@ -77,7 +80,7 @@ fn note_create_failure(key: Key) {
 }
 
 /// Stock stand-ins for failed creations: visibly degraded (black strokes, white
-/// fills, system font) instead of a silent no-op, and never deleted by owners.
+/// fills, system font) instead of a silent no-op, and never cached or deleted.
 fn stock_fallback(key: Key) -> HGDIOBJ {
     unsafe {
         match key {
@@ -94,56 +97,51 @@ fn with_object<T>(
     create: impl FnOnce() -> HGDIOBJ,
     action: impl FnOnce() -> T,
 ) -> T {
-    let (object, owned) = CACHE.with(|cache| {
+    let object = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((_, object)) = cache.0.iter().find(|(existing, _)| *existing == key) {
-            return (*object, false);
+        if let Some(index) = cache.0.iter().rposition(|(existing, _)| *existing == key) {
+            let entry = cache.0.remove(index);
+            cache.0.push(entry);
+            return entry.1;
         }
         let object = create();
-        if cache.0.len() < 48 && !object.is_invalid() {
+        if !object.is_invalid() {
+            if cache.0.len() == CACHED_OBJECTS {
+                // Unused the longest, so no enclosing call still has it selected.
+                let (_, oldest) = cache.0.remove(0);
+                unsafe {
+                    let _ = DeleteObject(oldest);
+                }
+            }
             cache.0.push((key, object));
-            (object, false)
-        } else {
-            (object, true)
         }
+        object
     });
     // A failed creation must never be selected: substitute a stock object for
-    // this draw only (the next call retries the real creation) and log it. The
-    // stock object is not owned, so Drop only restores the previous selection.
-    let (object, owned) = if object.is_invalid() {
+    // this draw only (the next call retries the real creation) and log it.
+    let object = if object.is_invalid() {
         note_create_failure(key);
-        (stock_fallback(key), false)
+        stock_fallback(key)
     } else {
-        (object, owned)
+        object
     };
     struct Selection {
         hdc: HDC,
         previous: HGDIOBJ,
-        object: HGDIOBJ,
-        owned: bool,
     }
     impl Drop for Selection {
         fn drop(&mut self) {
-            unsafe {
-                // A failed SelectObject leaves the DC unchanged and returns an
-                // invalid sentinel; restoring that sentinel would corrupt the DC.
-                if !self.previous.is_invalid() {
+            // A failed SelectObject leaves the DC unchanged and returns an
+            // invalid sentinel; restoring that sentinel would corrupt the DC.
+            if !self.previous.is_invalid() {
+                unsafe {
                     SelectObject(self.hdc, self.previous);
-                }
-                // Stock fallbacks are never owned, so they are never deleted.
-                if self.owned && !self.object.is_invalid() {
-                    let _ = DeleteObject(self.object);
                 }
             }
         }
     }
     let previous = select_if_valid(hdc, object);
-    let _selection = Selection {
-        hdc,
-        previous,
-        object,
-        owned,
-    };
+    let _selection = Selection { hdc, previous };
     action()
 }
 

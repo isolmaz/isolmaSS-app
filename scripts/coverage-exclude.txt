@@ -12,7 +12,7 @@
 src/main.rs
 src/smoke.rs
 
-# Editor: window procedure, session window, command menu and upload hand-off
+# Editor: message unpacking and dialogs of the window, session window, upload and pin hand-off
 src/overlay/session.rs
 src/overlay/window.rs
 
@@ -46,11 +46,11 @@ src/ui.rs
 src/tray.rs
 src/tray/menu.rs
 
-# OS integration: single instance, startup entry, clipboard, window snapping
+# OS integration: single instance, startup entry, clipboard, list of the open windows
 src/instance.rs
 src/startup.rs
 src/clipboard.rs
-src/window_snap.rs
+src/window_snap/list.rs
 
 # Cloudflare setup: browser OAuth and account API calls
 src/cloudflare_oauth.rs

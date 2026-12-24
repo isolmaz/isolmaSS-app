@@ -72,6 +72,13 @@ pub(super) fn icon_retry_delay(failures: u32) -> u32 {
     (500u32 << failures.clamp(1, 7)).min(LONGEST)
 }
 
+/// Milliseconds the notification of a capture in `delay_ms` stays on screen. Windows fades it
+/// out for a while after it is removed.
+pub(super) fn countdown_notice_ms(delay_ms: u32) -> u32 {
+    const FADE_OUT: u32 = 700;
+    delay_ms.saturating_sub(FADE_OUT).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +149,16 @@ mod tests {
             !waits_for_user(true, true, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
             "a pin"
         );
+    }
+
+    #[test]
+    fn the_countdown_notification_is_gone_before_the_capture() {
+        for delay in [1_000, 3_000, 10_000] {
+            let left = delay - countdown_notice_ms(delay);
+            assert!((500..delay).contains(&left), "{delay} ms: {left} ms left");
+        }
+        // A timer of 0 ms is raised to a default length by Windows.
+        assert_eq!(countdown_notice_ms(100), 1);
     }
 
     #[test]

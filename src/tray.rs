@@ -29,6 +29,8 @@ const TRAY_ICON_ID: u32 = 1001;
 const RESOURCE_ICON_ID: usize = 101;
 /// Timer of the tray window that tries again to show a missing icon.
 const ICON_TIMER: usize = 43;
+/// Timer of the tray window that removes the notification of a delayed capture.
+const COUNTDOWN_TIMER: usize = 44;
 // The windows crate does not expose the SDK's `NIN_KEYSELECT` macro.
 const NIN_KEYSELECT_EVENT: u32 = NIN_SELECT + 1;
 
@@ -157,6 +159,10 @@ fn push_pending(command: TrayCommand) -> bool {
 /// a command produced during a nested modal session is delivered right after
 /// that session returns instead of being dropped.
 pub fn queue_command(command: TrayCommand) {
+    if command == TrayCommand::Exit {
+        // Only a save that fails from here on keeps the app open; see `pin::take_failed_save`.
+        crate::pin::take_failed_save();
+    }
     push_pending(command);
     notify_tray_wakeup();
 }
@@ -436,6 +442,10 @@ unsafe extern "system" fn tray_wnd_proc(
             ensure_tray_icon(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == COUNTDOWN_TIMER => {
+            end_countdown();
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
             crate::theme::invalidate_theme_cache();
             if crate::theme::is_color_setting_change(lparam) {
@@ -459,6 +469,11 @@ unsafe extern "system" fn tray_wnd_proc(
                 show_notification(
                     crate::i18n::t("Quit requested"),
                     crate::i18n::t("isolmaSS will quit after the upload finishes."),
+                );
+            } else if crate::pin::saving() {
+                show_notification(
+                    crate::i18n::t("Quit requested"),
+                    crate::i18n::t("isolmaSS will quit after the screenshot is saved."),
                 );
             }
             LRESULT(0)
@@ -676,6 +691,34 @@ pub fn show_saved_notification(path: &Path) {
         false,
         Some(NoticeAction::ShowFile(path.to_owned())),
     );
+}
+
+/// Announces a capture that starts in `delay_ms`. The notification leaves the screen shortly
+/// before, so that the screenshot does not show it.
+pub fn announce_countdown(delay_ms: u32) {
+    show_notification(
+        crate::i18n::t("Capture timer"),
+        &crate::i18n::tf(
+            "Capturing in {} s. Press Esc to cancel.",
+            &[&(f64::from(delay_ms) / 1000.0)],
+        ),
+    );
+    let visible_ms = rules::countdown_notice_ms(delay_ms);
+    if unsafe { SetTimer(window_handle(), COUNTDOWN_TIMER, visible_ms, None) } == 0 {
+        clear_notification();
+    }
+}
+
+/// Takes the notification of [`announce_countdown`] off the screen, if it is still there.
+pub fn end_countdown() {
+    if unsafe { KillTimer(window_handle(), COUNTDOWN_TIMER) }.is_ok() {
+        clear_notification();
+    }
+}
+
+/// Removes the notification on screen: the shell does that for an empty text.
+fn clear_notification() {
+    notify("", "", false, None);
 }
 
 /// Announces the `update` an automatic check found; a click opens the prompt. False when there
