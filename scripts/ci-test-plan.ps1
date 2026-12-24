@@ -19,7 +19,7 @@ $modules = @(Get-ChildItem -Path (Join-Path $root 'src') -Filter '*.rs' -File |
 
 # A change to one of these can affect every module.
 $globalPatterns = @(
-    '^Cargo\.toml$', '^Cargo\.lock$', '^build\.rs$', '^rust-toolchain\.toml$',
+    '^Cargo\.toml$', '^Cargo\.lock$', '^\.cargo/', '^build\.rs$', '^rust-toolchain\.toml$',
     '^resources/', '^src/main\.rs$', '^src/theme\.rs$', '^src/drawing\.rs$',
     '^\.github/workflows/', '^scripts/ci-test-plan\.ps1$'
 )

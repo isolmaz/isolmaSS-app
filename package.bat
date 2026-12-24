@@ -32,9 +32,11 @@ echo  isolmaSS %PRODUCT_VERSION% Distribution Packaging
 echo ============================================================
 
 echo [INFO] Building production binary...
-cargo build --release --locked --target-dir "%BUILD_DIR%"
+cargo build --release --locked --target-dir "%BUILD_DIR%" --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=%USERPROFILE%=~']"
 if errorlevel 1 exit /b 1
 
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\check-exe.ps1" -Path "%BIN_PATH%" -ProfilePath "%USERPROFILE%"
+if errorlevel 1 exit /b 1
 
 for %%I in ("%BIN_PATH%") do set BIN_SIZE=%%~zI
 if !BIN_SIZE! gtr %MAX_BINARY_BUDGET% (
