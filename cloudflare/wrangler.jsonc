@@ -7,8 +7,5 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShareStore"] }],
   "ratelimits": [{ "name": "VIEW_LIMITER", "namespace_id": "4917", "simple": { "limit": 60, "period": 60 } }],
   "secrets": { "required": ["UPLOAD_TOKEN", "ADMIN_TOKEN"] },
-  "observability": {
-    "enabled": true,
-    "traces": { "enabled": true, "head_sampling_rate": 0.01 }
-  }
+  "observability": { "enabled": false, "traces": { "enabled": false } }
 }

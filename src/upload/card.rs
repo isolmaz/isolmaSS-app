@@ -1,7 +1,8 @@
 //! The upload card without its window: what it shows and offers in each phase, what a click
 //! on its close button means, what follows from the result of a request, and how several
 //! cards share the screen. `toast.rs` draws the card and carries out what is decided here.
-use super::SendFailure;
+use super::{SendFailure, Uploaded};
+use crate::cloudflare_setup::LimitWarning;
 use std::path::PathBuf;
 use windows::Win32::Foundation::RECT;
 
@@ -105,6 +106,10 @@ pub struct Card {
     dismissed: bool,
     password: bool,
     converted: bool,
+    /// The limits that the Worker reported as near.
+    warning: LimitWarning,
+    /// The user should hear that a Worker update is available.
+    worker_update: bool,
 }
 
 impl Card {
@@ -117,6 +122,8 @@ impl Card {
             dismissed: false,
             password,
             converted,
+            warning: LimitWarning::default(),
+            worker_update: false,
         }
     }
 
@@ -137,15 +144,17 @@ impl Card {
     }
 
     /// The result of the upload. A failed card stays until the user decides about it.
-    pub fn sent(&mut self, result: Result<String, SendFailure>) -> Next {
+    pub fn sent(&mut self, result: Result<Uploaded, SendFailure>) -> Next {
         match result {
-            Ok(url) if self.dismissed => {
+            Ok(Uploaded { url, .. }) if self.dismissed => {
                 self.phase = Phase::Deleting { url: url.clone() };
                 Next::Delete(url)
             }
-            Ok(url) => {
+            Ok(uploaded) => {
+                self.warning = uploaded.warning;
+                self.worker_update = uploaded.worker_update;
                 self.phase = Phase::Uploaded {
-                    url,
+                    url: uploaded.url,
                     copied: false,
                     problem: None,
                 };
@@ -371,6 +380,12 @@ impl Card {
                     &[&(super::MAX_UPLOAD_BYTES / (1024 * 1024))],
                 ));
             }
+            notes.extend(self.warning.text());
+            if self.worker_update {
+                notes.push(
+                    crate::i18n::t("Worker update available · Settings › Sharing").to_string(),
+                );
+            }
         }
         Content {
             glyph,
@@ -453,7 +468,14 @@ mod tests {
 
     const URL: &str = "https://share.example.workers.dev/i/1";
 
-    fn failure(maybe_stored: bool) -> Result<String, SendFailure> {
+    fn stored() -> Result<Uploaded, SendFailure> {
+        Ok(Uploaded {
+            url: URL.to_string(),
+            ..Uploaded::default()
+        })
+    }
+
+    fn failure(maybe_stored: bool) -> Result<Uploaded, SendFailure> {
         Err(SendFailure {
             reason: "No connection.".to_string(),
             maybe_stored,
@@ -462,7 +484,7 @@ mod tests {
 
     fn uploaded() -> Card {
         let mut card = Card::new(false, false);
-        assert_eq!(card.sent(Ok(URL.to_string())), Next::Show);
+        assert_eq!(card.sent(stored()), Next::Show);
         card
     }
 
@@ -580,10 +602,7 @@ mod tests {
         // The image was stored before the upload could be stopped.
         let mut card = Card::new(false, false);
         card.dismiss();
-        assert_eq!(
-            card.sent(Ok(URL.to_string())),
-            Next::Delete(URL.to_string())
-        );
+        assert_eq!(card.sent(stored()), Next::Delete(URL.to_string()));
         assert_eq!(card.link(), None);
         assert_eq!(card.deleted(URL.to_string(), Ok(())), Next::Close);
     }
@@ -604,7 +623,7 @@ mod tests {
         // The Worker has the image but refuses to delete it.
         let mut card = Card::new(false, false);
         card.dismiss();
-        card.sent(Ok(URL.to_string()));
+        card.sent(stored());
         let refused = card.deleted(URL.to_string(), Err("Offline.".to_string()));
         assert_eq!(refused, Next::Show);
         assert_eq!(card.link(), Some(URL), "deleting can be tried again");
@@ -658,7 +677,7 @@ mod tests {
             "JPEG instead of PNG: the PNG was over 10 MB",
         ];
         let uploading = card.content().notes;
-        card.sent(Ok(URL.to_string()));
+        card.sent(stored());
         let done = card.content().notes;
         let spoken = card.announcement();
         card.delete();
@@ -676,6 +695,34 @@ mod tests {
             "the announcement has everything but the link"
         );
         assert!(uploaded().content().notes.is_empty());
+    }
+
+    #[test]
+    fn an_uploaded_card_names_near_limits_and_a_worker_update() {
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::English);
+        let mut card = Card::new(false, false);
+        let uploading = card.content().notes;
+        card.sent(Ok(Uploaded {
+            url: URL.to_string(),
+            warning: LimitWarning {
+                uploads: true,
+                views: false,
+                storage: true,
+            },
+            worker_update: true,
+        }));
+        let done = card.content().notes;
+        set_preference(LanguagePreference::System);
+        assert!(uploading.is_empty(), "the Worker has not answered yet");
+        assert_eq!(
+            done,
+            [
+                "Near or at a limit: uploads, storage",
+                "Worker update available · Settings › Sharing",
+            ]
+        );
+        assert_eq!(card.auto_close_ms(), Some(DONE_MS), "it stays a quiet hint");
     }
 
     #[test]

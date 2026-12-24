@@ -25,7 +25,7 @@ Ctrl+U uploads the capture to your Worker and copies the link. Anyone you send i
   <img src="docs/media/share-light.gif" alt="Uploading with Ctrl+U, then the share page in a browser">
 </picture>
 
-The Cloudflare window shows your Worker's usage, sets your limits and lists your images. Deleting an image stops its link at once.
+The Cloudflare window shows your Worker's usage, warns when a limit is near, sets your limits and lists your images. Deleting an image stops its link at once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/cloudflare-dark.gif">
@@ -112,7 +112,7 @@ All shortcuts, settings and file locations: [docs/GUIDE.md](docs/GUIDE.md). The 
 
 - Copy and Save never send anything. Upload goes only to the Worker in the Cloudflare account you chose.
 - Text recognition (Copy text, Redact emails and phone numbers) runs locally in Windows; the image never leaves your computer for it.
-- Worker keys are encrypted with Windows DPAPI; the Cloudflare sign-in token is never stored.
+- Worker keys are encrypted with Windows DPAPI; the Cloudflare sign-in token is never stored and is revoked when setup ends.
 - Updates install only with your consent and only if the publisher signature verifies. See [SECURITY.md](SECURITY.md).
 
 ## Build and contribute

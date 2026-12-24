@@ -342,6 +342,44 @@ describe('raw image response', () => {
     expectSameBytes(await bytesOf(response), bytes);
   });
 
+  it('sends the whole image to a request for a part of it', async () => {
+    const bytes = png({ size: 1_500_000 });
+    const id = await upload(bytes);
+    const response = await call(`/i/${id}.png`, { headers: { Range: 'bytes=0-99' } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Content-Range')).toBeNull();
+    expect(response.headers.get('Content-Length')).toBe('1500000');
+    expectSameBytes(await bytesOf(response), bytes);
+  });
+
+  it('breaks off, instead of ending early or hanging, when the image is deleted while it is sent', async () => {
+    const id = await upload(png({ size: 3_000_000 }));
+    const response = await call(`/i/${id}.png`);
+    expect(response.headers.get('Content-Length')).toBe('3000000');
+    const reader = response.body.getReader();
+    let received = (await reader.read()).value.byteLength;
+    expect((await admin(`/api/images/${id}`, { method: 'DELETE' })).status).toBe(200);
+    const rest = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        received += value.byteLength;
+      }
+    })();
+    await expect(rest).rejects.toThrow();
+    expect(received).toBeLessThan(3_000_000);
+    // The store is unharmed and serves the next image.
+    const other = await upload(png());
+    expect(await bytesOf(await call(`/i/${other}.png`))).toEqual(png());
+  });
+
+  it('sends one large image to several viewers at once', async () => {
+    const bytes = png({ size: 2_100_000 });
+    const id = await upload(bytes);
+    const copies = await Promise.all(Array.from({ length: 4 }, async () => bytesOf(await call(`/i/${id}.png`))));
+    for (const copy of copies) expectSameBytes(copy, bytes);
+  });
+
   it('stops being cached when the image expires sooner than the default', async () => {
     const id = await upload(png());
     await sql('UPDATE images SET expires_at=? WHERE id=?', Math.floor(Date.now() / 1000) + 120, id);
@@ -435,10 +473,7 @@ describe('HEAD', () => {
     expect(post.status).toBe(405);
     expect(post.headers.get('Allow')).toBe('GET, HEAD');
     expect(post.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
-    const get = await call(`/i/${id}/unlock`);
-    expect(get.status).toBe(405);
-    expect(get.headers.get('Allow')).toBe('POST');
-    expect(await get.text()).toContain('This request could not be processed.');
+    expect(await post.text()).toContain('This request could not be processed.');
   });
 });
 

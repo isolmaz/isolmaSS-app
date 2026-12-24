@@ -1,9 +1,11 @@
 //! Cloudflare sharing dialog in the same compact Windows 11 style as Settings:
 //! a guided two-step connection page, or — once paired — tabs for the
-//! connection, quotas and recent images, with status in the footer band.
+//! connection, quotas and recent images, with status in the footer band. What it decides
+//! without its controls is in [`model`].
 use crate::cloudflare_oauth::{self, Account, Authorization};
-use crate::cloudflare_setup;
+use crate::cloudflare_setup::{self, LimitWarning};
 use crate::settings::Settings;
+use model::{Image, ImageList, LIMITS, Task, limit_labels};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETMARGINS, MEASUREITEMSTRUCT,
+    CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETMARGINS, EM_SETSEL, MEASUREITEMSTRUCT,
     NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -28,6 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
+
+mod model;
 
 const CLASS: PCWSTR = w!("isolmaSS_CloudSettings");
 const WM_CLOUD_RESULT: u32 = WM_APP + 215;
@@ -49,6 +53,7 @@ const ID_SAVE_PASSWORD: i32 = 1033;
 const ID_OPEN_IMAGE: i32 = 1034;
 const ID_COPY_IMAGE: i32 = 1035;
 const ID_UPDATE_WORKER: i32 = 1036;
+const ID_LOAD_MORE: i32 = 1037;
 // Labels.
 const ID_INTRO: i32 = 1101;
 const ID_STEP_ACCOUNT: i32 = 1102;
@@ -63,6 +68,9 @@ const ID_ACCOUNT_GUIDE: i32 = 1112;
 const ID_LIMIT_LABEL_FIRST: i32 = 1200;
 const ID_TAB_FIRST: i32 = 1300;
 const TAB_COUNT: usize = 3;
+const IMAGES_TAB: usize = 2;
+/// Images requested at a time.
+const IMAGE_PAGE: u64 = 50;
 
 fn tab_names() -> [&'static str; TAB_COUNT] {
     [
@@ -85,30 +93,6 @@ fn account_guidance(cloud_url: Option<&str>) -> String {
         )
         .to_owned(),
     }
-}
-
-/// Worker setting and the factor between the stored value and the shown one. Storage is in
-/// decimal megabytes because the Worker's free-plan ceiling is 800,000,000 bytes.
-const LIMITS: [(&str, u64); 7] = [
-    ("max_active", 1),
-    ("daily_upload_limit", 1),
-    ("daily_view_limit", 1),
-    ("max_image_bytes", 1024 * 1024),
-    ("max_storage_bytes", 1_000_000),
-    ("retention_days", 1),
-    ("warning_percent", 1),
-];
-
-fn limit_labels() -> [&'static str; 7] {
-    [
-        crate::i18n::t("Latest images kept"),
-        crate::i18n::t("Daily uploads"),
-        crate::i18n::t("View warning (daily)"),
-        crate::i18n::t("Image size (MB)"),
-        crate::i18n::t("Total storage (MB)"),
-        crate::i18n::t("Retention (days)"),
-        crate::i18n::t("Warn/stop at (%)"),
-    ]
 }
 
 // Design grid (96-DPI pixels), shared with the Settings dialog.
@@ -205,18 +189,24 @@ struct State {
     settings: Settings,
     saved: bool,
     for_upload: bool,
-    pending: bool,
-    authorizing: bool,
+    /// What the background thread is doing.
+    task: Option<Task>,
+    /// Asks the running task to stop where it can.
+    cancel: Arc<AtomicBool>,
+    /// The user closed the window; it goes when the running task has ended.
+    closing: bool,
     /// The next authorization is for updating the existing Worker.
     updating: bool,
     /// The Worker runs older code than the app bundles.
     outdated: bool,
-    cancel: Arc<AtomicBool>,
     authorization: Option<Authorization>,
     loaded: bool,
+    /// The retention the Worker applies now.
+    retention_days: u64,
+    /// The limits that are near.
+    warning: LimitWarning,
     tab: usize,
-    /// (id, share link) of the listed images.
-    images: Vec<(String, String)>,
+    images: ImageList,
     response: Arc<Mutex<Option<Completion>>>,
     dpi: u32,
     owner: Option<HWND>,
@@ -299,11 +289,17 @@ impl Drop for State {
 }
 enum Completion {
     Authorization(std::result::Result<Authorization, String>),
-    Install(std::result::Result<cloudflare_oauth::Installed, String>),
+    /// `None`: cancelled before anything was created.
+    Install(std::result::Result<Option<cloudflare_oauth::Installed>, String>),
+    /// The statistics and the first page of images.
     Refresh(std::result::Result<(Value, Value), String>),
-    Limits(std::result::Result<Value, String>),
-    Delete(std::result::Result<String, String>),
-    WorkerUpdate(std::result::Result<cloudflare_setup::CloudCredentials, String>),
+    /// The next page of images.
+    Page(std::result::Result<Value, String>),
+    Limits(std::result::Result<(), String>),
+    /// The deleted image, and the statistics after that if they could be read.
+    Delete(std::result::Result<(String, Option<Value>), String>),
+    /// `None`: cancelled before the Worker was changed.
+    WorkerUpdate(std::result::Result<Option<cloudflare_setup::CloudCredentials>, String>),
 }
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -552,7 +548,7 @@ fn tab_of(id: i32) -> Option<usize> {
             Some(1)
         }
         ID_IMAGES_LABEL | ID_IMAGES | ID_IMAGES_EMPTY | ID_DELETE | ID_OPEN_IMAGE
-        | ID_COPY_IMAGE => Some(2),
+        | ID_COPY_IMAGE | ID_LOAD_MORE => Some(IMAGES_TAB),
         _ => None,
     }
 }
@@ -567,7 +563,8 @@ fn show_tab(hwnd: HWND, state: &State) {
                 && match id {
                     ID_UPDATE_WORKER | ID_ACCOUNT_GUIDE => state.outdated,
                     // Only once the list has loaded and turned out empty.
-                    ID_IMAGES_EMPTY => state.loaded && state.images.is_empty(),
+                    ID_IMAGES_EMPTY => state.loaded && state.images.nothing_stored(),
+                    ID_LOAD_MORE => state.images.more().is_some(),
                     _ => true,
                 };
             unsafe {
@@ -770,8 +767,14 @@ fn layout(hwnd: HWND, state: &State) -> i32 {
         );
         place(
             hwnd,
+            ID_LOAD_MORE,
+            (MARGIN + 246, image_actions, 96, ROW + 2),
+            dpi,
+        );
+        place(
+            hwnd,
             ID_DELETE,
-            (right - 150, image_actions, 150, ROW + 2),
+            (right - 90, image_actions, 90, ROW + 2),
             dpi,
         );
         let images = image_actions + ROW + 2;
@@ -865,29 +868,28 @@ fn set_status(hwnd: HWND, text: &str) {
         fit_status(hwnd, dpi, footer_top(hwnd, dpi));
     }
 }
-fn set_busy(hwnd: HWND, state: &mut State, busy: bool) {
-    state.pending = busy;
-    for id in [
-        ID_CONNECT,
-        ID_INSTALL,
-        ID_REFRESH,
-        ID_SAVE_LIMITS,
-        ID_SAVE_PASSWORD,
-        ID_FORGET,
-        ID_UPDATE_WORKER,
-    ] {
-        if let Some(child) = control(hwnd, id) {
-            unsafe {
-                let _ = EnableWindow(child, !busy);
-            }
-        }
-    }
-    sync_image_actions(hwnd, state);
+fn set_task(hwnd: HWND, state: &mut State, task: Option<Task>) {
+    state.task = task;
+    sync_actions(hwnd, state);
 }
-/// Open, Copy link and Delete work on the selected image only.
-fn sync_image_actions(hwnd: HWND, state: &State) {
-    let enabled = !state.pending && selected_image(hwnd, state).is_some();
-    for id in [ID_OPEN_IMAGE, ID_COPY_IMAGE, ID_DELETE] {
+/// The buttons wait for the running task; Open, Copy link and Delete also need a selected
+/// image.
+fn sync_actions(hwnd: HWND, state: &State) {
+    let idle = state.task.is_none();
+    let selected = idle && selected_image(hwnd, state).is_some();
+    for (id, enabled) in [
+        (ID_CONNECT, idle),
+        (ID_INSTALL, idle),
+        (ID_REFRESH, idle),
+        (ID_SAVE_LIMITS, idle),
+        (ID_SAVE_PASSWORD, idle),
+        (ID_FORGET, idle),
+        (ID_UPDATE_WORKER, idle),
+        (ID_LOAD_MORE, idle),
+        (ID_OPEN_IMAGE, selected),
+        (ID_COPY_IMAGE, selected),
+        (ID_DELETE, selected),
+    ] {
         if let Some(button) = control(hwnd, id) {
             unsafe {
                 let _ = EnableWindow(button, enabled);
@@ -910,17 +912,30 @@ fn set_default(hwnd: HWND, state: &mut State, id: i32) {
         }
     }
 }
-fn start(hwnd: HWND, state: &mut State, task: impl FnOnce() -> Completion + Send + 'static) {
-    if state.pending {
+/// Runs `work` on a background thread. It gets the flag that is set when the window is closed
+/// meanwhile.
+fn start(
+    hwnd: HWND,
+    state: &mut State,
+    task: Task,
+    work: impl FnOnce(&AtomicBool) -> Completion + Send + 'static,
+) {
+    if state.task.is_some() {
         return;
     }
-    set_busy(hwnd, state, true);
+    set_task(hwnd, state, Some(task));
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.cancel = cancel.clone();
     let output = state.response.clone();
     let window = hwnd.0 as usize;
     if let Err(error) = std::thread::Builder::new()
         .name("isolmass-cloud-settings".into())
         .spawn(move || {
-            let completion = task();
+            let completion = work(&cancel);
+            if task.closing_status().is_none() && cancel.load(Ordering::Acquire) {
+                // The window did not wait for this.
+                return;
+            }
             match output.lock() {
                 Ok(mut slot) => *slot = Some(completion),
                 Err(_) => {
@@ -943,7 +958,7 @@ fn start(hwnd: HWND, state: &mut State, task: impl FnOnce() -> Completion + Send
             }
         })
     {
-        set_busy(hwnd, state, false);
+        set_task(hwnd, state, None);
         set_status(
             hwnd,
             &crate::i18n::tf("Could not start the Cloudflare request: {}", &[&error]),
@@ -951,24 +966,20 @@ fn start(hwnd: HWND, state: &mut State, task: impl FnOnce() -> Completion + Send
     }
 }
 fn begin_authorization(hwnd: HWND, state: &mut State) {
-    state.cancel.store(false, Ordering::Relaxed);
-    state.authorizing = true;
     set_status(
         hwnd,
         crate::i18n::t(
             "Sign in to Cloudflare in the browser and grant permission. Nothing is uploaded meanwhile.",
         ),
     );
-    let cancel = state.cancel.clone();
-    start(hwnd, state, move || {
-        Completion::Authorization(cloudflare_oauth::authorize(&cancel))
+    start(hwnd, state, Task::SignIn, |cancel| {
+        Completion::Authorization(cloudflare_oauth::authorize(cancel))
     });
 }
 fn begin_install(hwnd: HWND, state: &mut State, account: Account) {
     let Some(auth) = state.authorization.take() else {
         return;
     };
-    state.authorizing = false;
     set_status(
         hwnd,
         &crate::i18n::tf(
@@ -976,27 +987,45 @@ fn begin_install(hwnd: HWND, state: &mut State, account: Account) {
             &[&account.name],
         ),
     );
-    let cancel = state.cancel.clone();
-    start(hwnd, state, move || {
+    start(hwnd, state, Task::Change, move |cancel| {
         Completion::Install(cloudflare_oauth::install(
-            &auth.access_token,
+            auth.access_token.as_str(),
             &account,
-            &cancel,
+            cancel,
         ))
     });
+}
+fn load_stats(origin: &str, cancel: &AtomicBool) -> std::result::Result<Value, String> {
+    cloudflare_setup::admin_json(origin, "/api/stats", "GET", None, cancel)
+}
+fn load_images(
+    origin: &str,
+    offset: u64,
+    cancel: &AtomicBool,
+) -> std::result::Result<Value, String> {
+    let path = format!("/api/images?limit={IMAGE_PAGE}&offset={offset}");
+    cloudflare_setup::admin_json(origin, &path, "GET", None, cancel)
 }
 fn refresh(hwnd: HWND, state: &mut State) {
     let Some(origin) = state.settings.cloud_url.clone() else {
         return;
     };
     set_status(hwnd, crate::i18n::t("Loading statistics and images…"));
-    start(hwnd, state, move || {
+    start(hwnd, state, Task::Load, move |cancel| {
         Completion::Refresh(
-            cloudflare_setup::admin_json(&origin, "/api/stats", "GET", None).and_then(|stats| {
-                cloudflare_setup::admin_json(&origin, "/api/images?limit=50&offset=0", "GET", None)
-                    .map(|images| (stats, images))
-            }),
+            load_stats(&origin, cancel)
+                .and_then(|stats| load_images(&origin, 0, cancel).map(|images| (stats, images))),
         )
+    });
+}
+fn load_more(hwnd: HWND, state: &mut State) {
+    let (Some(origin), Some(offset)) = (state.settings.cloud_url.clone(), state.images.more())
+    else {
+        return;
+    };
+    set_status(hwnd, crate::i18n::t("Loading more images…"));
+    start(hwnd, state, Task::Load, move |cancel| {
+        Completion::Page(load_images(&origin, offset, cancel))
     });
 }
 fn save_limits(hwnd: HWND, state: &mut State) {
@@ -1011,22 +1040,22 @@ fn save_limits(hwnd: HWND, state: &mut State) {
         );
         return;
     }
-    let mut values = serde_json::Map::new();
-    for (index, (field, multiplier)) in LIMITS.iter().enumerate() {
-        let parsed = get_text(hwnd, ID_LIMIT_FIRST + index as i32)
-            .ok()
-            .and_then(|text| text.parse::<u64>().ok())
-            .and_then(|number| number.checked_mul(*multiplier));
-        let Some(number) = parsed else {
-            crate::ui::error(
-                hwnd,
-                crate::i18n::t("Invalid limit"),
-                crate::i18n::t("Enter a positive whole number in every field."),
-            );
+    let texts = std::array::from_fn(|index| {
+        get_text(hwnd, ID_LIMIT_FIRST + index as i32).unwrap_or_default()
+    });
+    let mut values = match model::read_limits(&texts) {
+        Ok(values) => values,
+        Err((index, message)) => {
+            crate::ui::error(hwnd, crate::i18n::t("Invalid limit"), &message);
+            if let Some(field) = control(hwnd, ID_LIMIT_FIRST + index as i32) {
+                unsafe {
+                    let _ = SetFocus(field);
+                    SendMessageW(field, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                }
+            }
             return;
-        };
-        values.insert((*field).into(), json!(number));
-    }
+        }
+    };
     let choice = control(hwnd, ID_MODE)
         .map(|combo| unsafe { SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 })
         .unwrap_or(-1);
@@ -1043,25 +1072,43 @@ fn save_limits(hwnd: HWND, state: &mut State) {
         }
     };
     values.insert("limit_action".into(), json!(action));
+    // Cancel is the default here, so a second Enter does not confirm the first one.
+    if let Some(warning) = state
+        .images
+        .deletion_warning(&values, state.retention_days, unix_time())
+        && !crate::ui::confirm_action(
+            hwnd,
+            crate::i18n::t("Delete older images?"),
+            &warning,
+            crate::i18n::t("Save and delete"),
+            true,
+        )
+    {
+        return;
+    }
     set_status(hwnd, crate::i18n::t("Saving limits…"));
-    start(hwnd, state, move || {
-        Completion::Limits(cloudflare_setup::admin_json(
-            &origin,
-            "/api/settings",
-            "PUT",
-            Some(&Value::Object(values)),
-        ))
+    start(hwnd, state, Task::Change, move |cancel| {
+        let settings = Value::Object(values);
+        Completion::Limits(
+            cloudflare_setup::admin_json(&origin, "/api/settings", "PUT", Some(&settings), cancel)
+                .map(|_| ()),
+        )
     });
 }
-fn show_stats(hwnd: HWND, state: &mut State, stats: &Value, images: &Value) {
-    // Workers installed before versioning report nothing: treat them as 1.
-    state.outdated =
-        stats["worker_version"].as_u64().unwrap_or(1) < cloudflare_oauth::WORKER_VERSION;
-    let count = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+fn unix_time() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+fn count(value: &Value, key: &str) -> u64 {
+    value[key].as_u64().unwrap_or(0)
+}
+/// The numbers of the Connection tab, and the limits they are near.
+fn show_numbers(hwnd: HWND, state: &mut State, stats: &Value) {
     let daily = &stats["daily"];
     let monthly = &stats["monthly"];
     let stored = &stats["images"];
-    let usage = stored["stored_bytes"].as_u64().unwrap_or(0);
+    let megabytes = count(stored, "stored_bytes") as f64 / 1_000_000.0;
     set_text(
         hwnd,
         ID_STATS,
@@ -1071,19 +1118,23 @@ fn show_stats(hwnd: HWND, state: &mut State, stats: &Value, images: &Value) {
             &count(monthly, "uploads"),
             &count(monthly, "views"),
             &count(stored, "active"),
-            &format!("{:.1}", usage as f64 / 1_000_000.0),
+            &format!("{megabytes:.1}"),
         ]),
     );
-    for (index, (field, multiplier)) in LIMITS.iter().enumerate() {
-        if let Some(number) = stats["settings"][field].as_u64() {
+    state.warning = model::limit_warning(stats);
+}
+/// The stored limits in the fields of the Limits tab.
+fn show_limits(hwnd: HWND, state: &mut State, settings: &Value) {
+    for (index, limit) in LIMITS.iter().enumerate() {
+        if let Some(number) = settings[limit.field].as_u64() {
             set_text(
                 hwnd,
                 ID_LIMIT_FIRST + index as i32,
-                &(number / multiplier).to_string(),
+                &(number / limit.unit).to_string(),
             );
         }
     }
-    let mode = match stats["settings"]["limit_action"].as_str() {
+    let mode = match settings["limit_action"].as_str() {
         Some("warn") => 0,
         Some("block_upload") => 1,
         Some("block_all") => 1,
@@ -1094,76 +1145,109 @@ fn show_stats(hwnd: HWND, state: &mut State, stats: &Value, images: &Value) {
             SendMessageW(combo, CB_SETCURSEL, WPARAM(mode as usize), LPARAM(0));
         }
     }
+    state.retention_days = count(settings, "retention_days");
+}
+/// Shows everything a refresh brings.
+fn show_loaded(hwnd: HWND, state: &mut State, stats: &Value, images: &Value) {
+    // Workers installed before versioning report nothing: treat them as 1.
+    state.outdated =
+        stats["worker_version"].as_u64().unwrap_or(1) < cloudflare_oauth::WORKER_VERSION;
     state.loaded = true;
-    state.images.clear();
+    show_numbers(hwnd, state, stats);
+    show_limits(hwnd, state, &stats["settings"]);
+    state.images = ImageList::new(count(&stats["images"], "active"));
     if let Some(list) = control(hwnd, ID_IMAGES) {
         unsafe {
             SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
         }
-        let origin = state.settings.cloud_url.clone().unwrap_or_default();
-        if let Some(records) = images["images"].as_array() {
-            for record in records {
-                let (Some(id), Some(url)) = (record["id"].as_str(), record["url"].as_str()) else {
-                    continue;
-                };
-                // Only links of this installation are ever opened or copied.
-                if !crate::upload::is_share_link(&origin, url) {
-                    continue;
-                }
-                state.images.push((id.to_string(), url.to_string()));
-                {
-                    let created = record["created_at"]
-                        .as_i64()
-                        .map(format_time)
-                        .unwrap_or_default();
-                    let size = count(record, "size_bytes") as f64 / 1024.0;
-                    let views = count(record, "views");
-                    let size = format!("{size:.0}");
-                    let password = if record["password_protected"].as_i64() == Some(1)
-                        || record["password_protected"] == true
-                    {
-                        crate::i18n::t(" · password")
-                    } else {
-                        ""
-                    };
-                    let args: [&dyn std::fmt::Display; 4] = [&created, &size, &views, &password];
-                    let label = wide(&if views == 1 {
-                        crate::i18n::tf("{} · {} KB · {} view{}", &args)
-                    } else {
-                        crate::i18n::tf("{} · {} KB · {} views{}", &args)
-                    });
-                    unsafe {
-                        SendMessageW(
-                            list,
-                            LB_ADDSTRING,
-                            WPARAM(0),
-                            LPARAM(label.as_ptr() as isize),
-                        );
-                    }
-                }
-            }
-        }
-        if !state.images.is_empty() {
-            unsafe {
-                SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
-            }
+    }
+    add_images(hwnd, state, images);
+    if let Some(list) = control(hwnd, ID_IMAGES) {
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
         }
     }
-    // The summary may wrap differently now that the numbers are known.
+    show_images_changed(hwnd, state);
+    // The summary may wrap differently once the numbers are known.
     relayout(hwnd, state);
-    // The Update Worker button and the empty-list text depend on what loaded.
+    show_loaded_status(hwnd, state);
+}
+/// Adds a page of images to the end of the list.
+fn add_images(hwnd: HWND, state: &mut State, page: &Value) {
+    let origin = state.settings.cloud_url.as_deref().unwrap_or_default();
+    let added = state.images.append(page, origin);
+    let Some(list) = control(hwnd, ID_IMAGES) else {
+        return;
+    };
+    for record in added {
+        let label = wide(&image_label(record));
+        unsafe {
+            SendMessageW(
+                list,
+                LB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(label.as_ptr() as isize),
+            );
+        }
+    }
+}
+/// The text of an image's row.
+fn image_label(record: &Value) -> String {
+    let created = record["created_at"]
+        .as_i64()
+        .map(format_time)
+        .unwrap_or_default();
+    let size = format!("{:.0}", count(record, "size_bytes") as f64 / 1024.0);
+    let views = count(record, "views");
+    let protected = &record["password_protected"];
+    let password = if protected.as_i64() == Some(1) || protected.as_bool() == Some(true) {
+        crate::i18n::t(" · password")
+    } else {
+        ""
+    };
+    let args: [&dyn std::fmt::Display; 4] = [&created, &size, &views, &password];
+    if views == 1 {
+        crate::i18n::tf("{} · {} KB · {} view{}", &args)
+    } else {
+        crate::i18n::tf("{} · {} KB · {} views{}", &args)
+    }
+}
+/// Updates what depends on the loaded images: the heading of the list, the empty-list text
+/// and the buttons.
+fn show_images_changed(hwnd: HWND, state: &State) {
+    let heading = if state.images.more().is_some() {
+        crate::i18n::tf(
+            "{} of {} images · Double-click to open",
+            &[&state.images.len(), &state.images.total()],
+        )
+    } else {
+        crate::i18n::t("Recent images · Double-click to open").to_owned()
+    };
+    set_text(hwnd, ID_IMAGES_LABEL, &heading);
     show_tab(hwnd, state);
-    sync_image_actions(hwnd, state);
-    set_status(
-        hwnd,
-        if state.outdated {
-            crate::i18n::t("A Worker update is available. Press Update Worker.")
-        } else if state.images.is_empty() {
-            crate::i18n::t("Connected · No images uploaded yet.")
-        } else {
-            crate::i18n::t("Connected · Statistics are up to date.")
-        },
-    );
+    sync_actions(hwnd, state);
+}
+fn show_loaded_status(hwnd: HWND, state: &State) {
+    let nothing_stored = state.images.nothing_stored();
+    let status = model::loaded_status(state.outdated, nothing_stored, state.warning);
+    set_status(hwnd, &status);
+}
+/// Takes a deleted image out of the list and selects its neighbour. The fields of the Limits
+/// tab stay as they are: they may hold edits.
+fn remove_image(hwnd: HWND, state: &mut State, id: &str, stats: Option<&Value>) {
+    if let (Some(index), Some(list)) = (state.images.remove(id), control(hwnd, ID_IMAGES)) {
+        let next = index.min(state.images.len().saturating_sub(1));
+        unsafe {
+            SendMessageW(list, LB_DELETESTRING, WPARAM(index), LPARAM(0));
+            SendMessageW(list, LB_SETCURSEL, WPARAM(next), LPARAM(0));
+        }
+    }
+    if let Some(stats) = stats {
+        show_numbers(hwnd, state, stats);
+        state.images.set_total(count(&stats["images"], "active"));
+    }
+    show_images_changed(hwnd, state);
+    set_status(hwnd, crate::i18n::t("Image deleted."));
 }
 
 /// Local `DD.MM.YYYY HH:MM` (Turkish) or `YYYY-MM-DD HH:MM` for a Unix timestamp,
@@ -1198,19 +1282,18 @@ fn format_time(seconds: i64) -> String {
     }
 }
 
-fn selected_image(hwnd: HWND, state: &State) -> Option<(String, String)> {
+fn selected_image(hwnd: HWND, state: &State) -> Option<&Image> {
     let list = control(hwnd, ID_IMAGES)?;
     let index = unsafe { SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
     usize::try_from(index)
         .ok()
-        .and_then(|i| state.images.get(i))
-        .cloned()
+        .and_then(|index| state.images.get(index))
 }
 
 fn open_image(hwnd: HWND, state: &State) {
     match selected_image(hwnd, state) {
-        Some((_, url)) => {
-            if let Err(error) = crate::upload::open_link(&url) {
+        Some(image) => {
+            if let Err(error) = crate::upload::open_link(&image.url) {
                 crate::ui::error(hwnd, crate::i18n::t("Open image"), &error);
             }
         }
@@ -1224,7 +1307,7 @@ fn open_image(hwnd: HWND, state: &State) {
 
 fn copy_image(hwnd: HWND, state: &State) {
     match selected_image(hwnd, state) {
-        Some((_, url)) => match crate::clipboard::copy_text_to_clipboard(Some(hwnd), &url) {
+        Some(image) => match crate::clipboard::copy_text_to_clipboard(Some(hwnd), &image.url) {
             Ok(()) => set_status(hwnd, crate::i18n::t("Link copied to the clipboard.")),
             Err(error) => crate::ui::error(hwnd, crate::i18n::t("Copy link"), &error.to_string()),
         },
@@ -1239,7 +1322,7 @@ fn delete_image(hwnd: HWND, state: &mut State) {
     let Some(origin) = state.settings.cloud_url.clone() else {
         return;
     };
-    let Some((id, _)) = selected_image(hwnd, state) else {
+    let Some(id) = selected_image(hwnd, state).map(|image| image.id.clone()) else {
         crate::ui::error(
             hwnd,
             crate::i18n::t("Delete image"),
@@ -1257,10 +1340,11 @@ fn delete_image(hwnd: HWND, state: &mut State) {
         return;
     }
     set_status(hwnd, crate::i18n::t("Deleting image…"));
-    start(hwnd, state, move || {
+    start(hwnd, state, Task::Change, move |cancel| {
+        let path = format!("/api/images/{id}");
         Completion::Delete(
-            cloudflare_setup::admin_json(&origin, &format!("/api/images/{id}"), "DELETE", None)
-                .map(|_| id),
+            cloudflare_setup::admin_json(&origin, &path, "DELETE", None, cancel)
+                .map(|_| (id, load_stats(&origin, cancel).ok())),
         )
     });
 }
@@ -1340,7 +1424,7 @@ fn disconnect(hwnd: HWND, state: &mut State) {
     }
 }
 fn command(hwnd: HWND, state: &mut State, id: i32) {
-    if state.pending && id != ID_CLOSE {
+    if state.task.is_some() && id != ID_CLOSE {
         return;
     }
     match id {
@@ -1363,6 +1447,7 @@ fn command(hwnd: HWND, state: &mut State, id: i32) {
             }
         }
         ID_REFRESH => refresh(hwnd, state),
+        ID_LOAD_MORE => load_more(hwnd, state),
         ID_SAVE_LIMITS => save_limits(hwnd, state),
         ID_SAVE_PASSWORD => save_password(hwnd, state),
         ID_DELETE => delete_image(hwnd, state),
@@ -1383,24 +1468,198 @@ fn command(hwnd: HWND, state: &mut State, id: i32) {
         _ => {}
     }
 }
+/// Closes the window, once a running task that must not be left alone has ended.
 fn close(hwnd: HWND, state: &mut State) {
-    if state.pending {
-        if state.authorizing {
-            state.cancel.store(true, Ordering::Relaxed);
-            set_status(hwnd, crate::i18n::t("Cancelling the Cloudflare sign-in…"));
-        } else {
-            set_status(
-                hwnd,
-                crate::i18n::t(
-                    "The window cannot close until the Cloudflare operation ends; wait a few seconds.",
-                ),
-            );
-        }
+    state.cancel.store(true, Ordering::Release);
+    if let Some(status) = state.task.and_then(Task::closing_status) {
+        state.closing = true;
+        set_status(hwnd, status);
         return;
     }
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+}
+
+fn show_failure(hwnd: HWND, status: &str, title: &str, error: &str) {
+    set_status(hwnd, status);
+    crate::ui::error(hwnd, title, error);
+}
+
+/// Takes over the result of the background task. When the window is closing, results are kept
+/// and failed changes are reported, but nothing new starts.
+fn complete(hwnd: HWND, state: &mut State, completion: Completion) {
+    let failed = crate::i18n::t("The Cloudflare operation failed; see the message for details.");
+    match completion {
+        // Whatever came of a cancelled sign-in; dropping an authorization revokes it.
+        Completion::Authorization(_) if state.closing => {}
+        Completion::Authorization(result) => {
+            // The browser holds the foreground after the consent page.
+            crate::ui::bring_to_front(hwnd);
+            let updating = std::mem::take(&mut state.updating);
+            match result {
+                Ok(auth) if updating => begin_update(hwnd, state, auth),
+                Ok(auth) => choose_account(hwnd, state, auth),
+                Err(error) => show_failure(hwnd, failed, "Cloudflare", &error),
+            }
+        }
+        Completion::Install(Ok(Some(installed))) => finish_install(hwnd, state, installed),
+        Completion::Install(Ok(None)) => {}
+        Completion::Install(Err(error)) => {
+            show_step(hwnd, state, false);
+            show_failure(
+                hwnd,
+                crate::i18n::t("Setup did not finish. Choose Continue with Cloudflare again."),
+                "Cloudflare",
+                &error,
+            );
+        }
+        Completion::WorkerUpdate(result) => {
+            let stored = result.and_then(|updated| match updated {
+                Some(credentials) => cloudflare_setup::save_credentials(&credentials),
+                None => Ok(()),
+            });
+            match stored {
+                Ok(()) if state.closing => {}
+                Ok(()) => {
+                    state.outdated = false;
+                    relayout(hwnd, state);
+                    show_tab(hwnd, state);
+                    refresh(hwnd, state);
+                }
+                Err(error) => show_failure(
+                    hwnd,
+                    crate::i18n::t("Could not update the Worker; see the message for details."),
+                    crate::i18n::t("Worker update"),
+                    &error,
+                ),
+            }
+        }
+        Completion::Refresh(Ok((stats, images))) => show_loaded(hwnd, state, &stats, &images),
+        Completion::Page(Ok(page)) => {
+            add_images(hwnd, state, &page);
+            show_images_changed(hwnd, state);
+            show_loaded_status(hwnd, state);
+        }
+        Completion::Limits(Ok(())) if state.closing => {}
+        Completion::Limits(Ok(())) => refresh(hwnd, state),
+        Completion::Delete(Ok((id, stats))) => remove_image(hwnd, state, &id, stats.as_ref()),
+        Completion::Refresh(Err(error))
+        | Completion::Page(Err(error))
+        | Completion::Limits(Err(error))
+        | Completion::Delete(Err(error)) => show_failure(hwnd, failed, "Cloudflare", &error),
+    }
+}
+
+/// Goes on with the update of the existing Worker after the consent.
+fn begin_update(hwnd: HWND, state: &mut State, auth: Authorization) {
+    let credentials = state
+        .settings
+        .cloud_url
+        .as_deref()
+        .ok_or_else(|| crate::i18n::t("No connection found.").to_string())
+        .and_then(cloudflare_setup::load_credentials);
+    let credentials = match credentials {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            show_failure(
+                hwnd,
+                crate::i18n::t("Could not update the Worker; see the message for details."),
+                crate::i18n::t("Worker update"),
+                &error,
+            );
+            return;
+        }
+    };
+    set_status(
+        hwnd,
+        crate::i18n::t("Updating the Worker; keep this window open…"),
+    );
+    start(hwnd, state, Task::Change, move |cancel| {
+        Completion::WorkerUpdate(cloudflare_oauth::update_worker(
+            auth.access_token.as_str(),
+            &auth.accounts,
+            &credentials,
+            cancel,
+        ))
+    });
+}
+
+/// Goes on with a new installation after the consent: in the only authorized account, or in
+/// the one the user picks.
+fn choose_account(hwnd: HWND, state: &mut State, auth: Authorization) {
+    let only = match auth.accounts.as_slice() {
+        [account] => Some(account.clone()),
+        _ => None,
+    };
+    if let Some(combo) = control(hwnd, ID_ACCOUNT) {
+        unsafe {
+            SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        }
+        for account in &auth.accounts {
+            let text = wide(&format!("{} · {}", account.name, &account.id[24..]));
+            unsafe {
+                SendMessageW(
+                    combo,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(text.as_ptr() as isize),
+                );
+            }
+        }
+        unsafe {
+            SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+    }
+    state.authorization = Some(auth);
+    if let Some(account) = only {
+        begin_install(hwnd, state, account);
+    } else {
+        show_step(hwnd, state, true);
+        set_status(
+            hwnd,
+            crate::i18n::t(
+                "Choose an account; a new Worker is created only in the account you choose.",
+            ),
+        );
+    }
+}
+
+/// Stores the connection to the new Worker, whose only keys are on this computer, and lets
+/// the window close.
+fn finish_install(hwnd: HWND, state: &mut State, installed: cloudflare_oauth::Installed) {
+    let credentials = installed.credentials;
+    // Only the address is persisted: the settings held here may carry edits the owner has not
+    // saved yet.
+    let stored = cloudflare_setup::save_credentials(&credentials).and_then(|()| {
+        Settings::save_cloud_url(Some(credentials.origin.clone()))
+            .map_err(|error| error.to_string())
+    });
+    if let Err(error) = stored {
+        show_failure(
+            hwnd,
+            crate::i18n::t("The Worker was installed but the local connection could not be saved."),
+            crate::i18n::t("Could not save the setup"),
+            &error,
+        );
+        return;
+    }
+    // The editor uploads as soon as it gets the settings; closing the window called that off.
+    let uploads = state.for_upload && !state.closing;
+    state.settings.cloud_url = Some(credentials.origin);
+    state.saved = uploads || !state.for_upload;
+    state.closing = true;
+    let message = match (installed.ready, uploads) {
+        (true, true) => crate::i18n::t("Connected. The screenshot is uploading now."),
+        (true, false) => crate::i18n::t("Connected. You can now use Upload."),
+        (false, true) => crate::i18n::t(
+            "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried now, and if it fails, try again shortly.",
+        ),
+        (false, false) => crate::i18n::t(
+            "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online.",
+        ),
+    };
+    crate::ui::info(hwnd, crate::i18n::t("Cloudflare is ready"), message);
 }
 
 fn footer_top(hwnd: HWND, dpi: u32) -> i32 {
@@ -1718,7 +1977,7 @@ fn input_event(hwnd: HWND, state: &mut State, id: i32, code: u32) {
             invalidate_input_frame(hwnd, state, id);
         }
     } else if id == ID_IMAGES && code == LBN_SELCHANGE {
-        sync_image_actions(hwnd, state);
+        sync_actions(hwnd, state);
     } else if id == ID_IMAGES && code == LBN_DBLCLK {
         open_image(hwnd, state);
     }
@@ -1888,200 +2147,19 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLOUD_RESULT if !pointer.is_null() => {
             let state = unsafe { &mut *pointer };
-            set_busy(hwnd, state, false);
-            state.authorizing = false;
+            set_task(hwnd, state, None);
             let response = state.response.lock().ok().and_then(|mut slot| slot.take());
-            if matches!(response, Some(Completion::Authorization(_))) {
-                // The browser holds the foreground after the consent page.
-                crate::ui::bring_to_front(hwnd);
-            }
             match response {
-                Some(Completion::Authorization(Ok(auth)))
-                    if state.cancel.load(Ordering::Relaxed) =>
-                {
-                    drop(auth);
-                    set_status(
-                        hwnd,
-                        crate::i18n::t(
-                            "The Cloudflare connection was cancelled; the screenshot stayed local.",
-                        ),
-                    );
-                }
-                Some(Completion::Authorization(Ok(auth))) if state.updating => {
-                    state.updating = false;
-                    match state
-                        .settings
-                        .cloud_url
-                        .as_deref()
-                        .ok_or_else(|| crate::i18n::t("No connection found.").to_string())
-                        .and_then(cloudflare_setup::load_credentials)
-                    {
-                        Ok(credentials) => {
-                            set_status(
-                                hwnd,
-                                crate::i18n::t("Updating the Worker; keep this window open…"),
-                            );
-                            let cancel = state.cancel.clone();
-                            start(hwnd, state, move || {
-                                Completion::WorkerUpdate(cloudflare_oauth::update_worker(
-                                    &auth.access_token,
-                                    &auth.accounts,
-                                    &credentials,
-                                    &cancel,
-                                ))
-                            });
-                        }
-                        Err(error) => {
-                            crate::ui::error(hwnd, crate::i18n::t("Worker update"), &error)
-                        }
-                    }
-                }
-                Some(Completion::WorkerUpdate(Ok(credentials))) => {
-                    match cloudflare_setup::save_credentials(&credentials) {
-                        Ok(()) => {
-                            state.outdated = false;
-                            relayout(hwnd, state);
-                            show_tab(hwnd, state);
-                            set_status(hwnd, crate::i18n::t("The Worker was updated."));
-                            refresh(hwnd, state);
-                        }
-                        Err(error) => {
-                            crate::ui::error(hwnd, crate::i18n::t("Worker update"), &error)
-                        }
-                    }
-                }
-                Some(Completion::WorkerUpdate(Err(error))) => {
-                    set_status(
-                        hwnd,
-                        crate::i18n::t("Could not update the Worker; see the message for details."),
-                    );
-                    crate::ui::error(hwnd, crate::i18n::t("Worker update"), &error);
-                }
-                Some(Completion::Authorization(Ok(auth))) => {
-                    let only = auth.accounts.len() == 1;
-                    if let Some(combo) = control(hwnd, ID_ACCOUNT) {
-                        unsafe {
-                            SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-                        }
-                        for account in &auth.accounts {
-                            let text = wide(&format!("{} · {}", account.name, &account.id[24..]));
-                            unsafe {
-                                SendMessageW(
-                                    combo,
-                                    CB_ADDSTRING,
-                                    WPARAM(0),
-                                    LPARAM(text.as_ptr() as isize),
-                                );
-                            }
-                        }
-                        unsafe {
-                            SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                    state.authorization = Some(auth);
-                    if only {
-                        if let Some(account) = state
-                            .authorization
-                            .as_ref()
-                            .and_then(|auth| auth.accounts.first())
-                            .cloned()
-                        {
-                            begin_install(hwnd, state, account);
-                        }
-                    } else {
-                        show_step(hwnd, state, true);
-                        set_status(
-                            hwnd,
-                            crate::i18n::t(
-                                "Choose an account; a new Worker is created only in the account you choose.",
-                            ),
-                        );
-                    }
-                }
-                Some(Completion::Install(Ok(installed))) => {
-                    let credentials = installed.credentials;
-                    // Only the address is persisted: the settings held here may
-                    // carry edits the owner has not saved yet.
-                    if let Err(error) =
-                        cloudflare_setup::save_credentials(&credentials).and_then(|()| {
-                            Settings::save_cloud_url(Some(credentials.origin.clone()))
-                                .map_err(|error| error.to_string())
-                        })
-                    {
-                        set_status(
-                            hwnd,
-                            crate::i18n::t(
-                                "The Worker was installed but the local connection could not be saved.",
-                            ),
-                        );
-                        crate::ui::error(hwnd, crate::i18n::t("Could not save the setup"), &error);
-                    } else {
-                        state.settings.cloud_url = Some(credentials.origin);
-                        state.saved = true;
-                        let message = match (installed.ready, state.for_upload) {
-                            (true, true) => {
-                                crate::i18n::t("Connected. The screenshot is uploading now.")
-                            }
-                            (true, false) => crate::i18n::t("Connected. You can now use Upload."),
-                            (false, true) => crate::i18n::t(
-                                "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried now, and if it fails, try again shortly.",
-                            ),
-                            (false, false) => crate::i18n::t(
-                                "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online.",
-                            ),
-                        };
-                        crate::ui::info(hwnd, crate::i18n::t("Cloudflare is ready"), message);
-                        unsafe {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                    }
-                }
-                Some(Completion::Refresh(Ok((stats, images)))) => {
-                    show_stats(hwnd, state, &stats, &images)
-                }
-                Some(Completion::Limits(Ok(_))) => {
-                    set_status(hwnd, crate::i18n::t("Limits saved."));
-                    refresh(hwnd, state);
-                }
-                Some(Completion::Delete(Ok(_))) => {
-                    set_status(hwnd, crate::i18n::t("Image deleted."));
-                    refresh(hwnd, state);
-                }
-                Some(Completion::Install(Err(error))) => {
-                    show_step(hwnd, state, false);
-                    set_status(
-                        hwnd,
-                        crate::i18n::t(
-                            "Setup did not finish. Choose Continue with Cloudflare again.",
-                        ),
-                    );
-                    crate::ui::error(hwnd, "Cloudflare", &error);
-                }
-                Some(Completion::Authorization(Err(error))) => {
-                    state.updating = false;
-                    set_status(
-                        hwnd,
-                        crate::i18n::t(
-                            "The Cloudflare operation failed; see the message for details.",
-                        ),
-                    );
-                    crate::ui::error(hwnd, "Cloudflare", &error);
-                }
-                Some(Completion::Refresh(Err(error)))
-                | Some(Completion::Limits(Err(error)))
-                | Some(Completion::Delete(Err(error))) => {
-                    set_status(
-                        hwnd,
-                        crate::i18n::t(
-                            "The Cloudflare operation failed; see the message for details.",
-                        ),
-                    );
-                    crate::ui::error(hwnd, "Cloudflare", &error);
-                }
+                Some(completion) => complete(hwnd, state, completion),
                 None => crate::diagnostics::record(
                     "cloud settings",
                     "Completion message without response.",
                 ),
+            }
+            if state.closing {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -2291,6 +2369,7 @@ fn build_controls(hwnd: HWND, state: &State) -> Result<()> {
     )?;
     button(hwnd, ID_OPEN_IMAGE, crate::i18n::t("Open"))?;
     button(hwnd, ID_COPY_IMAGE, crate::i18n::t("Copy link"))?;
+    button(hwnd, ID_LOAD_MORE, crate::i18n::t("Load more"))?;
     button(hwnd, ID_DELETE, crate::i18n::t("Delete"))?;
     label(hwnd, ID_STATUS, crate::i18n::t("Connected"))?;
     default_button(hwnd, ID_CLOSE, crate::i18n::t("Close"))?;
@@ -2421,15 +2500,17 @@ fn show_impl(
         settings: current.clone(),
         saved: false,
         for_upload,
-        pending: false,
-        authorizing: false,
+        task: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        closing: false,
         updating: false,
         outdated: false,
-        cancel: Arc::new(AtomicBool::new(false)),
         authorization: None,
         loaded: false,
+        retention_days: 0,
+        warning: LimitWarning::default(),
         tab: 0,
-        images: Vec::new(),
+        images: ImageList::default(),
         response: Arc::new(Mutex::new(None)),
         dpi: 96,
         owner,
@@ -2491,7 +2572,7 @@ fn show_impl(
     }
     let height = layout(hwnd, &state);
     show_tab(hwnd, &state);
-    sync_image_actions(hwnd, &state);
+    sync_actions(hwnd, &state);
     let (width, height) = window_size(state.dpi, height);
     position(hwnd, owner, monitor, width, height);
     unsafe {
@@ -2598,20 +2679,6 @@ mod tests {
             assert!(parts.background.bottom <= row.bottom - scale(3, dpi));
             assert!(parts.text.left > parts.pill.right);
         }
-    }
-
-    #[test]
-    fn the_storage_field_round_trips_the_worker_default_of_800_mb() {
-        assert!(
-            include_str!("../cloudflare/worker.mjs")
-                .contains("const FREE_STORAGE_BYTES = 800_000_000;")
-        );
-        let (_, factor) = LIMITS
-            .into_iter()
-            .find(|(field, _)| *field == "max_storage_bytes")
-            .expect("a storage field");
-        assert_eq!(800_000_000 / factor, 800, "shown as 800");
-        assert_eq!(800 * factor, 800_000_000, "800 is saved as the default");
     }
 
     #[test]

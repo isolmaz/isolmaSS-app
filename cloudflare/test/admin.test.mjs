@@ -52,13 +52,43 @@ describe('setup', () => {
     expect(response.headers.get('Content-Type')).toBe(JSON_TYPE);
     expect(response.headers.get('Cache-Control')).toBe('no-store, max-age=0');
     // The app compares this number with the one it ships to offer a Worker update.
-    expect(await response.json()).toEqual({ status: 'ready', origin: ORIGIN, version: 5 });
+    expect(await response.json()).toEqual({ status: 'ready', origin: ORIGIN, version: 6 });
   });
 
   it('reports the same version as the statistics', async () => {
     const setup = await (await admin('/api/setup', { method: 'POST' })).json();
     const stats = await (await admin('/api/stats')).json();
     expect(setup.version).toBe(stats.worker_version);
+  });
+});
+
+describe('warning flags of the statistics', () => {
+  const flags = async () => (await (await admin('/api/stats')).json()).warning;
+
+  it('are off for a new installation', async () => {
+    expect(await flags()).toEqual({ uploads: false, views: false, storage: false });
+  });
+
+  it('come on one by one as each count reaches the warning level', async () => {
+    await putSettings({ daily_upload_limit: 4, daily_view_limit: 2, max_storage_bytes: 1_048_576, warning_percent: 50 });
+    const first = await upload(png());
+    expect(await flags()).toEqual({ uploads: false, views: false, storage: false });
+    await call(`/i/${first}.png`);
+    expect(await flags()).toEqual({ uploads: false, views: true, storage: false });
+    await upload(png());
+    expect(await flags()).toEqual({ uploads: true, views: true, storage: false });
+    await upload(png({ size: 524_288 }));
+    expect(await flags()).toEqual({ uploads: true, views: true, storage: true });
+  });
+
+  it('are on no later than the uploads stop, where the level is not a whole number', async () => {
+    await putSettings({ daily_upload_limit: 3, warning_percent: 90, limit_action: 'block_upload' });
+    await upload(png());
+    expect((await flags()).uploads).toBe(false);
+    await upload(png());
+    expect((await flags()).uploads).toBe(true);
+    const response = await call('/api/upload', { method: 'POST', headers: { ...uploadAuth(), 'Content-Type': 'image/png' }, body: png() });
+    expect(response.status).toBe(429);
   });
 });
 
@@ -176,6 +206,7 @@ describe('deleting images', () => {
     const other = await upload(png());
     await unlock(id, 'definitely not it');
     expect((await sql('SELECT failures FROM password_attempts WHERE id=?', id))).toHaveLength(1);
+    expect((await sql('SELECT failures FROM visitor_attempts WHERE id=?', id))).toHaveLength(1);
     const response = await admin(`/api/images/${id}`, { method: 'DELETE' });
     expect(response.status).toBe(200);
     expect(response.headers.get('Content-Type')).toBe(JSON_TYPE);
@@ -183,6 +214,7 @@ describe('deleting images', () => {
     expect(await sql('SELECT id FROM images')).toEqual([{ id: other }]);
     expect((await sql('SELECT DISTINCT image_id FROM chunks')).map(row => row.image_id)).toEqual([other]);
     expect(await sql('SELECT id FROM password_attempts')).toEqual([]);
+    expect(await sql('SELECT id FROM visitor_attempts')).toEqual([]);
     expect((await call(`/i/${id}`)).status).toBe(404);
     const [{ expires_at }] = await sql('SELECT expires_at FROM images');
     expect(await alarmAt()).toBe(expires_at * 1000);
@@ -385,34 +417,17 @@ describe('expiry alarm', () => {
     expect((await sql('SELECT visitor FROM view_marks'))).toEqual([{ visitor: 'today' }]);
     expect(await sql('SELECT id, failures FROM password_attempts')).toEqual([{ id: 'recent', failures: 4 }]);
   });
-});
-
-describe('PUBLIC_ORIGIN', () => {
-  it.each([
-    ['the origin', ORIGIN],
-    ['the origin with a path', `${ORIGIN}/ignored/path?x=1`],
-    ['the origin in another letter case', 'https://SHARE.test'],
-  ])('lets requests for %s through', async (_name, configured) => {
-    const response = await call('/api/setup', { method: 'POST', headers: adminAuth() }, { PUBLIC_ORIGIN: configured });
-    expect(response.status).toBe(200);
-    expect((await response.json()).origin).toBe(ORIGIN);
-  });
 
   it.each([
-    ['another hostname', 'https://other.test'],
-    ['another port', 'https://share.test:8443'],
-    ['another subdomain', 'https://www.share.test'],
-  ])('answers 421 for %s', async (_name, configured) => {
-    const bindings = { PUBLIC_ORIGIN: configured };
-    await expectError(await call('/api/stats', { headers: adminAuth() }, bindings), 421, 'Unknown or insecure hostname.');
-    const page = await call(`/i/${'P'.repeat(32)}`, {}, bindings);
-    expect(page.status).toBe(421);
-    expect(page.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
-    expect(await page.text()).toContain('Request not supported');
-  });
-
-  it('is not needed for the Worker to serve', async () => {
-    expect((await call('/api/stats', { headers: adminAuth() }, { PUBLIC_ORIGIN: '' })).status).toBe(200);
+    ['an expiry', () => runDurableObjectAlarm(store())],
+    ['an upload', () => upload(png())],
+    ['a statistics request', () => admin('/api/stats')],
+  ])('forgets who tried passwords on earlier days with %s', async (_name, trigger) => {
+    await upload(png());
+    const midnight = Math.floor(Date.now() / 86_400_000) * 24;
+    await sql(`INSERT INTO visitor_attempts(id, hour, visitor, failures) VALUES ('a', ?, 'yesterday', 1), ('a', ?, 'today', 1)`, midnight - 1, midnight);
+    await trigger();
+    expect(await sql('SELECT visitor FROM visitor_attempts')).toEqual([{ visitor: 'today' }]);
   });
 });
 
@@ -427,6 +442,6 @@ describe('plain HTTP', () => {
 
   it.each(['192.168.1.5', 'share.test', 'localhost.evil.test'])('is refused for %s', async host => {
     const response = await call(`http://${host}/api/stats`, { headers: adminAuth() });
-    await expectError(response, 421, 'Unknown or insecure hostname.');
+    await expectError(response, 421, 'HTTPS required.');
   });
 });

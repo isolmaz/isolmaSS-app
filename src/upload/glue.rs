@@ -1,24 +1,35 @@
 //! The upload steps that need the live system: the HTTPS requests to the user's
 //! Worker over the real internet and the browser launch through the shell. What is
 //! sent, what is accepted and which links may be opened is decided in the parent module.
-use super::{Prepared, SendFailure, browser_target, delete_with, send_with};
+use super::{Prepared, SendFailure, Uploaded, browser_target, delete_with, send_with};
+use crate::cloudflare_oauth::WORKER_VERSION;
 use crate::cloudflare_setup::{self, UploadProgress};
-use std::sync::atomic::AtomicBool;
+use crate::settings::Settings;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sends the prepared screenshot (blocking) and returns its share link.
 /// `progress` receives `(bytes sent, total bytes)` while the file is written; setting
-/// `cancel` meanwhile stops the upload.
+/// `cancel` meanwhile stops the upload. A Worker update is reported only once per version, and
+/// not with a cancelled upload, whose card shows nothing.
 pub fn send(
     prepared: &Prepared,
     progress: UploadProgress<'_>,
     cancel: &AtomicBool,
-) -> Result<String, SendFailure> {
-    send_with(
+) -> Result<Uploaded, SendFailure> {
+    let mut uploaded = send_with(
         prepared,
         progress,
         cancel,
         &mut cloudflare_setup::upload_request,
-    )
+    )?;
+    if uploaded.worker_update {
+        uploaded.worker_update = !cancel.load(Ordering::Acquire)
+            && Settings::announce_worker_version(WORKER_VERSION).unwrap_or_else(|error| {
+                crate::diagnostics::record("worker update notice", &error.to_string());
+                false
+            });
+    }
+    Ok(uploaded)
 }
 
 /// Deletes the uploaded image behind `url` (blocking).

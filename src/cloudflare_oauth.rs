@@ -1,6 +1,7 @@
 //! Browser-based Cloudflare consent and installation into the selected user's own account.
-//! OAuth access tokens stay in memory; only Worker-specific keys enter Windows DPAPI.
-use crate::cloudflare_setup::{self, CloudCredentials, RequestBody};
+//! OAuth access tokens stay in memory and are revoked after use; only Worker-specific keys
+//! enter Windows DPAPI.
+use crate::cloudflare_setup::{self, CloudCredentials, Failure, RequestBody, WORKER_PREFIX};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -20,7 +21,7 @@ const CALLBACK_PORT: u16 = 38481;
 const MAX_ACCOUNTS: usize = 200;
 const WORKER_SOURCE: &str = include_str!("../cloudflare/worker.mjs");
 /// Must equal `WORKER_VERSION` in `cloudflare/worker.mjs` (checked by a test).
-pub const WORKER_VERSION: u64 = 5;
+pub const WORKER_VERSION: u64 = 6;
 /// Per-account rate-limit namespace for share-link views (60 per IP per minute).
 const VIEW_LIMITER: &str = "4917";
 
@@ -31,8 +32,60 @@ pub struct Account {
 }
 
 pub struct Authorization {
-    pub access_token: String,
+    pub access_token: AccessToken,
     pub accounts: Vec<Account>,
+}
+
+/// An OAuth access token. Dropping it revokes it at Cloudflare, so it ends with the setup or
+/// update it was issued for, however that ends. This runs on a thread of its own, because
+/// nothing depends on the outcome: a token that cannot be revoked expires by itself.
+pub struct AccessToken(String);
+
+impl AccessToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for AccessToken {
+    fn drop(&mut self) {
+        let token = std::mem::take(&mut self.0);
+        let started = std::thread::Builder::new()
+            .name("isolmass-oauth-revoke".into())
+            .spawn(move || {
+                if let Err(problem) = revoke(&token) {
+                    crate::diagnostics::record("cloudflare token revocation", &problem);
+                }
+            });
+        if let Err(error) = started {
+            crate::diagnostics::record("cloudflare token revocation", &error.to_string());
+        }
+    }
+}
+
+fn revoke(token: &str) -> Result<(), String> {
+    let (status, _) = cloudflare_setup::control_request(
+        "dash.cloudflare.com",
+        "/oauth2/revoke",
+        "POST",
+        None,
+        Some("application/x-www-form-urlencoded"),
+        RequestBody::Bytes(revocation_form(token).as_bytes()),
+        None,
+    )?;
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(format!("HTTP {status}"))
+    }
+}
+
+/// The revocation request of a public client (RFC 7009), which names itself but has no secret.
+fn revocation_form(token: &str) -> String {
+    format!(
+        "client_id={CLIENT_ID}&token={}&token_type_hint=access_token",
+        percent_encode(token)
+    )
 }
 
 fn base64url(bytes: &[u8]) -> String {
@@ -62,6 +115,11 @@ fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
             crate::i18n::tf("Windows could not create the PKCE digest: {}", &[&error])
         })?;
     Ok(digest)
+}
+
+/// The S256 code challenge of a PKCE verifier (RFC 7636).
+fn code_challenge(verifier: &str) -> Result<String, String> {
+    Ok(base64url(&sha256(verifier.as_bytes())?))
 }
 
 fn percent_encode(text: &str) -> String {
@@ -350,6 +408,7 @@ fn cloudflare_json(
     method: &str,
     token: Option<&str>,
     body: Option<&Value>,
+    cancel: &AtomicBool,
 ) -> Result<Value, String> {
     let encoded = body
         .map(serde_json::to_vec)
@@ -362,11 +421,17 @@ fn cloudflare_json(
         token,
         body.map(|_| "application/json"),
         RequestBody::Bytes(encoded.as_deref().unwrap_or_default()),
+        Some(cancel),
     )?;
-    let response: Value = serde_json::from_slice(&bytes)
+    api_result(status, &bytes)
+}
+
+/// The `result` of a successful Cloudflare API answer.
+fn api_result(status: u32, bytes: &[u8]) -> Result<Value, String> {
+    let response: Value = serde_json::from_slice(bytes)
         .map_err(|_| crate::i18n::tf("Cloudflare API HTTP {}: invalid JSON.", &[&status]))?;
     if !(200..300).contains(&status) || response["success"] != true {
-        return Err(format!("Cloudflare API {}.", api_error(status, &bytes)));
+        return Err(format!("Cloudflare API {}.", api_error(status, bytes)));
     }
     Ok(response["result"].clone())
 }
@@ -383,7 +448,7 @@ pub fn authorize(cancel: &AtomicBool) -> Result<Authorization, String> {
         .map_err(|error| error.to_string())?;
     let verifier = cloudflare_setup::generate_token()?;
     let state = cloudflare_setup::generate_token()?;
-    let challenge = base64url(&sha256(verifier.as_bytes())?);
+    let challenge = code_challenge(&verifier)?;
     let url = format!(
         "https://dash.cloudflare.com/oauth2/auth?client_id={CLIENT_ID}&response_type=code&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
         percent_encode(REDIRECT_URI),
@@ -421,6 +486,7 @@ pub fn authorize(cancel: &AtomicBool) -> Result<Authorization, String> {
         None,
         Some("application/x-www-form-urlencoded"),
         RequestBody::Bytes(form.as_bytes()),
+        Some(cancel),
     )?;
     if status != 200 {
         return Err(crate::i18n::tf(
@@ -431,11 +497,14 @@ pub fn authorize(cancel: &AtomicBool) -> Result<Authorization, String> {
     let issued: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
         crate::i18n::t("Cloudflare returned an invalid OAuth response.").to_string()
     })?;
+    // From here on every way out revokes the token, unless the caller takes it over.
+    let access_token = AccessToken(issued.access_token);
+    let token = access_token.as_str();
     if !issued.token_type.eq_ignore_ascii_case("Bearer")
         || issued.expires_in < 60
-        || issued.access_token.len() < 20
-        || issued.access_token.len() > 4096
-        || !issued.access_token.bytes().all(|byte| {
+        || token.len() < 20
+        || token.len() > 4096
+        || !token.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
         })
@@ -454,10 +523,10 @@ pub fn authorize(cancel: &AtomicBool) -> Result<Authorization, String> {
             ));
         }
     }
-    let accounts = list_accounts(&issued.access_token, cancel)?;
-    let accounts = authorized_accounts(&issued.access_token, accounts, cancel)?;
+    let accounts = list_accounts(token, cancel)?;
+    let accounts = authorized_accounts(token, accounts, cancel)?;
     Ok(Authorization {
-        access_token: issued.access_token,
+        access_token,
         accounts,
     })
 }
@@ -488,6 +557,7 @@ fn authorized_accounts(
                         Some(token),
                         None,
                         RequestBody::Bytes(&[]),
+                        Some(cancel),
                     ) {
                         Ok((status, _)) => !matches!(status, 401 | 403),
                         Err(_) => true,
@@ -526,6 +596,7 @@ fn list_accounts(token: &str, cancel: &AtomicBool) -> Result<Vec<Account>, Strin
             "GET",
             Some(token),
             None,
+            cancel,
         )?;
         let rows = result.as_array().ok_or(crate::i18n::t(
             "Could not read the Cloudflare account list.",
@@ -590,6 +661,7 @@ fn ensure_subdomain(
         Some(token),
         None,
         RequestBody::Bytes(&[]),
+        Some(cancel),
     )?;
     if status == 200 {
         let response: Value = serde_json::from_slice(&bytes)
@@ -627,6 +699,7 @@ fn ensure_subdomain(
             "PUT",
             Some(token),
             Some(&json!({"subdomain": name})),
+            cancel,
         );
         if let Ok(response) = result {
             return subdomain(&response["subdomain"]).map(|name| (name, true));
@@ -677,7 +750,7 @@ fn random_label(length: usize) -> Result<String, String> {
 }
 
 fn random_worker_name() -> Result<String, String> {
-    Ok(format!("isolmass-share-{}", random_label(12)?))
+    Ok(format!("{WORKER_PREFIX}{}", random_label(12)?))
 }
 
 fn vacant_worker(token: &str, account: &Account, cancel: &AtomicBool) -> Result<String, String> {
@@ -694,6 +767,7 @@ fn vacant_worker(token: &str, account: &Account, cancel: &AtomicBool) -> Result<
             Some(token),
             None,
             RequestBody::Bytes(&[]),
+            Some(cancel),
         )?;
         if status == 404 {
             return Ok(name);
@@ -711,6 +785,8 @@ fn vacant_worker(token: &str, account: &Account, cancel: &AtomicBool) -> Result<
 /// Script-upload body. A new Worker declares its Durable Object migration; an
 /// update of an existing Worker must not repeat it. The view rate limiter is
 /// optional so an account that rejects the binding still gets a working Worker.
+/// Logs and traces are off: Cloudflare's invocation logs would store the request
+/// headers, and with them image passwords and the addresses of viewers.
 fn multipart(
     upload_token: &str,
     admin_token: &str,
@@ -735,6 +811,7 @@ fn multipart(
         "main_module": "worker.mjs",
         "compatibility_date": "2026-09-24",
         "bindings": bindings,
+        "observability": {"enabled": false, "traces": {"enabled": false}},
     });
     if new_worker {
         // Script-upload API shape (SingleStepMigration), not wrangler's `[[migrations]]` list.
@@ -750,53 +827,137 @@ fn multipart(
     Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
-/// Uploads the Worker script, first with the view rate limiter and, if
-/// Cloudflare refuses that request, once more without it.
+/// The status and body the Cloudflare management API answers with.
+type Reply = Result<(u32, Vec<u8>), Failure>;
+
+/// One call to the Cloudflare management API: method, path, content type and body.
+type ApiCall<'a> = dyn FnMut(&str, &str, Option<&str>, &[u8]) -> Reply + 'a;
+
+/// The real [`ApiCall`], authorized by `token`. It cannot be cancelled: what these calls
+/// change in the account has to be known.
+fn api_call(token: &str) -> impl FnMut(&str, &str, Option<&str>, &[u8]) -> Reply {
+    move |method: &str, path: &str, content_type: Option<&str>, body: &[u8]| {
+        cloudflare_setup::control_request(
+            "api.cloudflare.com",
+            path,
+            method,
+            Some(token),
+            content_type,
+            RequestBody::Bytes(body),
+            None,
+        )
+    }
+}
+
+/// Why a Worker script was not uploaded.
+#[derive(Debug)]
+struct ScriptFailure {
+    reason: String,
+    /// The script may be in the account all the same.
+    maybe_uploaded: bool,
+}
+
+/// Uploads the Worker script with the view rate limiter, and once more without it when
+/// Cloudflare finds that request invalid. After any other failure, such as a busy server, the
+/// Worker would lose its limiter for no reason.
 fn upload_script(
-    token: &str,
     account: &Account,
     worker: &str,
     credentials: &CloudCredentials,
     new_worker: bool,
-) -> Result<(), String> {
+    call: &mut ApiCall<'_>,
+) -> Result<(), ScriptFailure> {
     let path = account_path(account, &format!("scripts/{worker}"));
-    let mut last = String::new();
-    for limiter in [true, false] {
+    let mut refused: Option<String> = None;
+    loop {
+        let limiter = refused.is_none();
         let (content_type, body) = multipart(
             &credentials.upload_token,
             &credentials.admin_token,
             limiter,
             new_worker,
-        )?;
-        let (status, bytes) = cloudflare_setup::control_request(
-            "api.cloudflare.com",
-            &path,
-            "PUT",
-            Some(token),
-            Some(&content_type),
-            RequestBody::Bytes(&body),
-        )?;
+        )
+        .map_err(|reason| ScriptFailure {
+            reason,
+            maybe_uploaded: false,
+        })?;
+        let (status, bytes) =
+            call("PUT", &path, Some(&content_type), &body).map_err(|failure| ScriptFailure {
+                reason: failure.message,
+                maybe_uploaded: failure.delivered,
+            })?;
         if (200..300).contains(&status)
             && serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| value["success"] == true)
         {
-            if !limiter {
+            if let Some(reason) = refused {
                 crate::diagnostics::record(
                     "cloudflare worker",
-                    &format!("rate limiter binding refused, installed without it: {last}"),
+                    &format!("rate limiter binding refused, installed without it: {reason}"),
                 );
             }
             return Ok(());
         }
-        last = api_error(status, &bytes);
-        // Authorization problems will not improve without the binding.
-        if matches!(status, 401 | 403) {
-            break;
+        let reason = api_error(status, &bytes);
+        if status != 400 || !limiter {
+            return Err(ScriptFailure {
+                reason: crate::i18n::tf("Cloudflare rejected the Worker upload ({}).", &[&reason]),
+                maybe_uploaded: !(400..500).contains(&status),
+            });
         }
+        refused = Some(reason);
     }
-    Err(crate::i18n::tf(
-        "Cloudflare rejected the Worker upload ({}).",
-        &[&last],
-    ))
+}
+
+/// Opens the workers.dev address of a Worker.
+fn enable_address(account: &Account, worker: &str, call: &mut ApiCall<'_>) -> Result<(), String> {
+    let path = account_path(account, &format!("scripts/{worker}/subdomain"));
+    let body = br#"{"enabled":true,"previews_enabled":false}"#;
+    let result = call("POST", &path, Some("application/json"), body)
+        .map_err(String::from)
+        .and_then(|(status, bytes)| api_result(status, &bytes));
+    match result {
+        Ok(result) if result["enabled"] == true => Ok(()),
+        Ok(_) => Err(crate::i18n::t(
+            "Cloudflare did not enable the workers.dev address of the new Worker.",
+        )
+        .into()),
+        Err(error) => Err(crate::i18n::tf(
+            "The workers.dev address of the new Worker could not be enabled: {}",
+            &[&error],
+        )),
+    }
+}
+
+/// Creates the Worker named `worker` and opens its address. When that does not work out, the
+/// Worker is deleted again: this computer would forget its keys, and every new attempt would
+/// leave another one in the account.
+fn create_worker(
+    account: &Account,
+    worker: &str,
+    credentials: &CloudCredentials,
+    call: &mut ApiCall<'_>,
+) -> Result<(), String> {
+    let reason = match upload_script(account, worker, credentials, true, call) {
+        Ok(()) => match enable_address(account, worker, call) {
+            Ok(()) => return Ok(()),
+            Err(reason) => reason,
+        },
+        Err(failure) if failure.maybe_uploaded => failure.reason,
+        Err(failure) => return Err(failure.reason),
+    };
+    let path = account_path(account, &format!("scripts/{worker}"));
+    let removed =
+        call("DELETE", &path, None, &[]).is_ok_and(|(status, _)| matches!(status, 200..=299 | 404));
+    let rest = if removed {
+        crate::i18n::t("The unfinished Worker was removed again; you can try once more.")
+            .to_string()
+    } else {
+        crate::i18n::tf(
+            "The unfinished Worker {} could not be removed. It holds no images; you can delete it in the Cloudflare dashboard.",
+            &[&worker],
+        )
+    };
+    Err(format!("{reason}\n\n{rest}"))
 }
 
 /// A Worker that was created in the user's account. `ready` is false when its
@@ -806,12 +967,24 @@ pub struct Installed {
     pub ready: bool,
 }
 
-pub fn install(token: &str, account: &Account, cancel: &AtomicBool) -> Result<Installed, String> {
+/// Creates a Worker in `account` and waits until its address answers. Setting `cancel` stops
+/// before the Worker is created, which returns `None`; afterwards it only ends the wait,
+/// because the Worker then exists and this computer holds its only keys.
+pub fn install(
+    token: &str,
+    account: &Account,
+    cancel: &AtomicBool,
+) -> Result<Option<Installed>, String> {
     if account.id.len() != 32 || !account.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(crate::i18n::t("Invalid Cloudflare account ID.").into());
     }
-    let (subdomain, created) = ensure_subdomain(token, account, cancel)?;
-    let worker = vacant_worker(token, account, cancel)?;
+    let place = ensure_subdomain(token, account, cancel).and_then(|(subdomain, created)| {
+        Ok((subdomain, created, vacant_worker(token, account, cancel)?))
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let (subdomain, created, worker) = place?;
     let origin = format!("https://{worker}.{subdomain}.workers.dev");
     let credentials = CloudCredentials {
         origin: origin.clone(),
@@ -821,30 +994,7 @@ pub fn install(token: &str, account: &Account, cancel: &AtomicBool) -> Result<In
         account_id: Some(account.id.clone()),
         worker_name: Some(worker.clone()),
     };
-    if cancel.load(Ordering::Relaxed) {
-        return Err(crate::i18n::t("Cloudflare setup was cancelled.").into());
-    }
-    upload_script(token, account, &worker, &credentials, true)?;
-    let route = account_path(account, &format!("scripts/{worker}/subdomain"));
-    let enabled = cloudflare_json(
-        "api.cloudflare.com",
-        &route,
-        "POST",
-        Some(token),
-        Some(&json!({"enabled": true, "previews_enabled": false})),
-    )
-    .map_err(|error| {
-        crate::i18n::tf(
-            "Worker {} was created but workers.dev could not be enabled: {}",
-            &[&worker, &error],
-        )
-    })?;
-    if enabled["enabled"] != true {
-        return Err(crate::i18n::tf(
-            "Worker {} was created but its workers.dev address could not be opened.",
-            &[&worker],
-        ));
-    }
+    create_worker(account, &worker, &credentials, &mut api_call(token))?;
     // A new workers.dev name needs DNS/TLS propagation (minutes for a brand-new
     // account subdomain). Asking too early also plants a negative DNS cache
     // entry in Windows, so a fresh subdomain gets a head start.
@@ -853,37 +1003,10 @@ pub fn install(token: &str, account: &Account, cancel: &AtomicBool) -> Result<In
         wait(Duration::from_secs(8), cancel);
     }
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            // The Worker exists and its keys are known: keep the pairing rather
-            // than orphaning the Worker in the user's account.
-            return Ok(Installed {
-                credentials,
-                ready: false,
-            });
-        }
-        if let Ok((200, reply)) = cloudflare_setup::api_request(
-            &origin,
-            "/api/setup",
-            "POST",
-            &credentials.admin_token,
-            None,
-            None,
-            RequestBody::Bytes(&[]),
-            None,
-        ) && let Ok(value) = serde_json::from_slice::<Value>(&reply)
-            && value["status"] == "ready"
-            && value["origin"] == origin
-        {
-            return Ok(Installed {
-                credentials,
-                ready: true,
-            });
-        }
-        if Instant::now() >= deadline {
-            return Ok(Installed {
-                credentials,
-                ready: false,
-            });
+        let ready = cloudflare_setup::worker_state(&credentials, cancel)
+            .is_some_and(|state| state["status"] == "ready" && state["origin"] == origin);
+        if ready || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Ok(Some(Installed { credentials, ready }));
         }
         wait(Duration::from_secs(3), cancel);
     }
@@ -958,6 +1081,7 @@ fn find_worker_account(
             Some(token),
             None,
             RequestBody::Bytes(&[]),
+            Some(cancel),
         )?;
         let holds = status == 200
             && match expected {
@@ -993,20 +1117,22 @@ fn find_worker_account(
 
 /// Replaces the code of this computer's existing Worker with the bundled
 /// version, keeping its name, address, keys, images and settings. The account
-/// is the stored one, or the authorized account that holds a script of that name.
+/// is the stored one, or the authorized account that holds a script of that name. Setting
+/// `cancel` stops before the code is replaced, which returns `None`; afterwards it only ends
+/// the wait for the new version.
 pub fn update_worker(
     token: &str,
     accounts: &[Account],
     credentials: &CloudCredentials,
     cancel: &AtomicBool,
-) -> Result<CloudCredentials, String> {
+) -> Result<Option<CloudCredentials>, String> {
     let worker = match credentials.worker_name.clone() {
         Some(name) => name,
         None => credentials
             .origin
             .strip_prefix("https://")
             .and_then(|host| host.split('.').next())
-            .filter(|label| label.starts_with("isolmass-share-"))
+            .filter(|label| label.starts_with(WORKER_PREFIX))
             .map(str::to_owned)
             .ok_or(crate::i18n::t(
                 "Could not determine this connection's Worker name.",
@@ -1017,31 +1143,24 @@ pub fn update_worker(
         .as_deref()
         .and_then(|id| accounts.iter().find(|account| account.id == id));
     let account = match stored {
-        Some(account) => account.clone(),
-        None => find_worker_account(token, accounts, &worker, &credentials.origin, cancel)?,
+        Some(account) => Ok(account.clone()),
+        None => find_worker_account(token, accounts, &worker, &credentials.origin, cancel),
     };
     if cancel.load(Ordering::Relaxed) {
-        return Err(crate::i18n::t("The Worker update was cancelled.").into());
+        return Ok(None);
     }
+    let account = account?;
     let mut updated = credentials.clone();
     updated.account_id = Some(account.id.clone());
     updated.worker_name = Some(worker.clone());
-    upload_script(token, &account, &worker, &updated, false)?;
+    upload_script(&account, &worker, &updated, false, &mut api_call(token))
+        .map_err(|failure| failure.reason)?;
     // The new code is live within seconds; confirm the version it reports.
     for attempt in 0..10 {
-        if let Ok((200, reply)) = cloudflare_setup::api_request(
-            &updated.origin,
-            "/api/setup",
-            "POST",
-            &updated.admin_token,
-            None,
-            None,
-            RequestBody::Bytes(&[]),
-            None,
-        ) && serde_json::from_slice::<Value>(&reply)
-            .is_ok_and(|value| value["version"].as_u64() == Some(WORKER_VERSION))
-        {
-            return Ok(updated);
+        let live = cloudflare_setup::worker_state(&updated, cancel)
+            .is_some_and(|state| state["version"].as_u64() == Some(WORKER_VERSION));
+        if live || cancel.load(Ordering::Relaxed) {
+            return Ok(Some(updated));
         }
         if attempt < 9 {
             wait(Duration::from_secs(2), cancel);
@@ -1057,6 +1176,252 @@ mod tests {
     #[test]
     fn bundled_worker_reports_the_expected_version() {
         assert!(WORKER_SOURCE.contains(&format!("const WORKER_VERSION = {WORKER_VERSION};")));
+    }
+
+    #[test]
+    fn the_code_challenge_matches_the_example_of_rfc_7636() {
+        assert_eq!(
+            code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").as_deref(),
+            Ok("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        );
+    }
+
+    #[test]
+    fn a_token_is_revoked_as_an_access_token_of_this_public_client() {
+        assert_eq!(
+            revocation_form("ab+c/d=.~"),
+            format!("client_id={CLIENT_ID}&token=ab%2Bc%2Fd%3D.~&token_type_hint=access_token")
+        );
+    }
+
+    /// The metadata part of a script-upload body.
+    fn metadata(body: &[u8]) -> Value {
+        let text = std::str::from_utf8(body).expect("a text body");
+        let (head, rest) = text.split_once("\r\n\r\n").expect("a part head");
+        assert!(head.contains("name=\"metadata\""), "{head}");
+        let (json, _) = rest.split_once("\r\n--").expect("the end of the part");
+        serde_json::from_str(json).expect("JSON metadata")
+    }
+
+    /// The binding called `name`, null when there is none.
+    fn binding(metadata: &Value, name: &str) -> Value {
+        metadata["bindings"]
+            .as_array()
+            .and_then(|all| all.iter().find(|binding| binding["name"] == name))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_app_deploys_the_worker_as_the_wrangler_configuration_does() {
+        let config: Value = serde_json::from_str(include_str!("../cloudflare/wrangler.jsonc"))
+            .expect("a configuration without comments");
+        let (content_type, body) = multipart("upload-key", "admin-key", true, true).unwrap();
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("a boundary");
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
+        assert!(text.contains(WORKER_SOURCE), "the script itself");
+
+        let sent = metadata(&body);
+        assert_eq!(sent["main_module"], "worker.mjs");
+        assert_eq!(sent["compatibility_date"], config["compatibility_date"]);
+        let store = &config["durable_objects"]["bindings"][0];
+        assert_eq!(binding(&sent, "STORE")["type"], "durable_object_namespace");
+        assert_eq!(binding(&sent, "STORE")["name"], store["name"]);
+        assert_eq!(binding(&sent, "STORE")["class_name"], store["class_name"]);
+        let limiter = &config["ratelimits"][0];
+        assert_eq!(binding(&sent, "VIEW_LIMITER")["type"], "ratelimit");
+        for key in ["name", "namespace_id", "simple"] {
+            assert_eq!(binding(&sent, "VIEW_LIMITER")[key], limiter[key], "{key}");
+        }
+        let step = &config["migrations"][0];
+        assert_eq!(sent["migrations"]["new_tag"], step["tag"]);
+        assert_eq!(
+            sent["migrations"]["new_sqlite_classes"],
+            step["new_sqlite_classes"]
+        );
+        let secrets = config["secrets"]["required"].as_array().expect("secrets");
+        assert_eq!(secrets.len(), 2);
+        for (name, key) in [("UPLOAD_TOKEN", "upload-key"), ("ADMIN_TOKEN", "admin-key")] {
+            assert!(secrets.iter().any(|secret| secret == name), "{name}");
+            assert_eq!(binding(&sent, name)["type"], "secret_text");
+            assert_eq!(binding(&sent, name)["text"], key);
+        }
+        // Invocation logs would keep image passwords and viewer addresses.
+        assert_eq!(sent["observability"]["enabled"], false);
+        assert_eq!(sent["observability"]["traces"]["enabled"], false);
+        assert_eq!(sent["observability"], config["observability"]);
+    }
+
+    #[test]
+    fn only_a_new_worker_declares_its_storage_and_an_update_turns_logs_off_too() {
+        let (_, body) = multipart("upload-key", "admin-key", false, false).unwrap();
+        let update = metadata(&body);
+        assert_eq!(update.get("migrations"), None);
+        assert_eq!(binding(&update, "VIEW_LIMITER"), Value::Null);
+        assert_eq!(update["observability"]["enabled"], false);
+    }
+
+    fn reply(status: u32, body: &str) -> Reply {
+        Ok((status, body.as_bytes().to_vec()))
+    }
+
+    fn lost(delivered: bool) -> Reply {
+        Err(Failure {
+            message: "timed out".into(),
+            delivered,
+            ..Failure::default()
+        })
+    }
+
+    const DONE: &str = r#"{"success":true,"result":{"enabled":true}}"#;
+    const REFUSED: &str = r#"{"success":false,"errors":[{"code":1,"message":"No."}]}"#;
+    const WORKER: &str = "isolmass-share-abc";
+
+    /// Answers each call from `replies`, in order, and notes the calls: the method with the
+    /// end of the path, and whether an uploaded script had the rate limiter.
+    struct Cloudflare {
+        replies: std::vec::IntoIter<Reply>,
+        calls: Vec<String>,
+    }
+
+    impl Cloudflare {
+        fn new(replies: Vec<Reply>) -> Self {
+            Self {
+                replies: replies.into_iter(),
+                calls: Vec::new(),
+            }
+        }
+
+        fn answer(&mut self, method: &str, path: &str, body: &[u8]) -> Reply {
+            let (_, target) = path.split_once("/workers/scripts/").expect("a script path");
+            let limiter = method == "PUT" && binding(&metadata(body), "VIEW_LIMITER").is_object();
+            let note = if limiter { " limited" } else { "" };
+            self.calls.push(format!("{method} {target}{note}"));
+            self.replies.next().expect("no further call")
+        }
+    }
+
+    fn place() -> (Account, CloudCredentials) {
+        let account = Account {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "Example".into(),
+        };
+        let credentials = CloudCredentials {
+            origin: format!("https://{WORKER}.example.workers.dev"),
+            upload_token: "u".repeat(43),
+            admin_token: "a".repeat(43),
+            share_password: None,
+            account_id: None,
+            worker_name: None,
+        };
+        (account, credentials)
+    }
+
+    #[test]
+    fn the_rate_limiter_is_given_up_only_when_cloudflare_finds_the_request_invalid() {
+        let _sandbox = crate::settings::test_env::Sandbox::new("cloud_limiter");
+        let (account, credentials) = place();
+        let limited = format!("PUT {WORKER} limited");
+        let unlimited = format!("PUT {WORKER}");
+        let upload = |replies: Vec<Reply>| {
+            let mut cloudflare = Cloudflare::new(replies);
+            let outcome = upload_script(
+                &account,
+                WORKER,
+                &credentials,
+                false,
+                &mut |method, path, _, body| cloudflare.answer(method, path, body),
+            );
+            (outcome, cloudflare.calls)
+        };
+
+        let (outcome, calls) = upload(vec![reply(200, DONE)]);
+        assert!(outcome.is_ok());
+        assert_eq!(calls, std::slice::from_ref(&limited));
+
+        let (outcome, calls) = upload(vec![reply(400, REFUSED), reply(200, DONE)]);
+        assert!(outcome.is_ok());
+        assert_eq!(calls, [limited.clone(), unlimited.clone()]);
+
+        let (outcome, calls) = upload(vec![reply(400, REFUSED), reply(400, REFUSED)]);
+        let failure = outcome.unwrap_err();
+        assert!(failure.reason.contains("No."), "{}", failure.reason);
+        assert!(!failure.maybe_uploaded);
+        assert_eq!(calls, [limited.clone(), unlimited]);
+
+        for (answer, maybe_uploaded) in [
+            (reply(401, REFUSED), false),
+            (reply(403, REFUSED), false),
+            (reply(429, REFUSED), false),
+            (reply(500, REFUSED), true),
+            (reply(503, "<html>busy</html>"), true),
+            (reply(200, "not JSON"), true),
+            (lost(true), true),
+            (lost(false), false),
+        ] {
+            let name = format!("{answer:?}");
+            let (outcome, calls) = upload(vec![answer]);
+            assert_eq!(
+                outcome.unwrap_err().maybe_uploaded,
+                maybe_uploaded,
+                "{name}"
+            );
+            assert_eq!(
+                calls,
+                std::slice::from_ref(&limited),
+                "{name}: no second upload"
+            );
+        }
+    }
+
+    #[test]
+    fn a_worker_whose_address_cannot_be_opened_does_not_stay_in_the_account() {
+        let _sandbox = crate::settings::test_env::Sandbox::new("cloud_withdraw");
+        let (account, credentials) = place();
+        let create = |replies: Vec<Reply>| {
+            let mut cloudflare = Cloudflare::new(replies);
+            let outcome = create_worker(
+                &account,
+                WORKER,
+                &credentials,
+                &mut |method, path, _, body| cloudflare.answer(method, path, body),
+            );
+            (outcome, cloudflare.calls)
+        };
+        let uploaded = format!("PUT {WORKER} limited");
+        let opened = format!("POST {WORKER}/subdomain");
+        let removed = format!("DELETE {WORKER}");
+
+        let (outcome, calls) = create(vec![reply(200, DONE), reply(200, DONE)]);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(calls, [uploaded.clone(), opened.clone()]);
+
+        const CLOSED: &str = r#"{"success":true,"result":{"enabled":false}}"#;
+        for answer in [reply(403, REFUSED), reply(200, CLOSED), lost(true)] {
+            let (outcome, calls) = create(vec![reply(200, DONE), answer, reply(200, DONE)]);
+            let error = outcome.unwrap_err();
+            assert!(error.contains("workers.dev"), "{error}");
+            assert!(error.contains("was removed again"), "{error}");
+            assert_eq!(calls, [uploaded.clone(), opened.clone(), removed.clone()]);
+        }
+
+        // An upload without a clear answer may have created the Worker; a refused one has not.
+        let (outcome, calls) = create(vec![lost(true), reply(404, REFUSED)]);
+        assert!(outcome.unwrap_err().contains("was removed again"));
+        assert_eq!(calls, [uploaded.clone(), removed.clone()]);
+        let (outcome, calls) = create(vec![reply(403, REFUSED)]);
+        assert!(!outcome.unwrap_err().contains("removed"));
+        assert_eq!(calls, std::slice::from_ref(&uploaded));
+
+        // The user learns the name of a Worker that stays behind.
+        let (outcome, calls) = create(vec![reply(200, DONE), lost(true), lost(false)]);
+        let error = outcome.unwrap_err();
+        assert!(error.contains(WORKER), "{error}");
+        assert!(error.contains("could not be removed"), "{error}");
+        assert_eq!(calls, [uploaded, opened, removed]);
     }
 
     #[test]

@@ -333,7 +333,8 @@ struct Request<'a> {
     password: Option<&'a str>,
     body: RequestBody<'a>,
     progress: UploadProgress<'a>,
-    /// Set from another thread to stop the request before its body is out.
+    /// Set from another thread to stop the request before its body is out, and to end the
+    /// attempts to repeat it.
     cancel: Option<&'a AtomicBool>,
 }
 
@@ -346,11 +347,39 @@ impl Request<'_> {
     /// Fails once the request was cancelled. This is not asked any more when the whole
     /// body is out: an image may be stored by then, and only the answer tells its link.
     fn check_cancelled(&self) -> Result<(), Failure> {
-        if self.cancelled() {
-            Err(crate::i18n::t("Upload cancelled").to_string().into())
-        } else {
-            Ok(())
+        if !self.cancelled() {
+            return Ok(());
         }
+        Err(match self.body {
+            RequestBody::File(_) => crate::i18n::t("Upload cancelled"),
+            RequestBody::Bytes(_) => crate::i18n::t("The Cloudflare operation was cancelled."),
+        }
+        .to_string()
+        .into())
+    }
+}
+
+/// The answer to a request.
+#[derive(Debug)]
+struct Answer {
+    status: u32,
+    body: Vec<u8>,
+    /// The server said in how many seconds to try again (`Retry-After`).
+    retry_after: bool,
+}
+
+impl Answer {
+    fn into_parts(self) -> (u32, Vec<u8>) {
+        (self.status, self.body)
+    }
+
+    /// The parts of the answer to an upload. Workers before version 6 refuse one with 429 for
+    /// two reasons, and only the daily limit, which ends by itself, comes with `Retry-After`;
+    /// the other reason is full storage, which has its own status in later versions.
+    fn into_upload_parts(self) -> (u32, Vec<u8>) {
+        let storage_full =
+            self.status == 429 && !self.retry_after && worker_error(&self.body).is_some();
+        (if storage_full { 507 } else { self.status }, self.body)
     }
 }
 
@@ -377,7 +406,32 @@ pub fn api_request(
         progress,
         cancel: None,
     };
-    worker_request(origin, &request).map_err(|failure| failure.message)
+    worker_request(origin, &request)
+        .map(Answer::into_parts)
+        .map_err(|failure| failure.message)
+}
+
+/// What the Worker of `credentials` says about itself; `None` while it does not answer.
+/// Setting `cancel` ends the attempts to reach it.
+pub fn worker_state(
+    credentials: &CloudCredentials,
+    cancel: &AtomicBool,
+) -> Option<serde_json::Value> {
+    let request = Request {
+        path: "/api/setup",
+        method: "POST",
+        bearer: Some(&credentials.admin_token),
+        content_type: None,
+        password: None,
+        body: RequestBody::Bytes(&[]),
+        progress: None,
+        cancel: Some(cancel),
+    };
+    let answer = worker_request(&credentials.origin, &request).ok()?;
+    if answer.status != 200 {
+        return None;
+    }
+    serde_json::from_slice(&answer.body).ok()
 }
 
 /// Sends an image file to the Worker's upload endpoint, with the checks of
@@ -401,10 +455,10 @@ pub fn upload_request(
         progress,
         cancel: Some(cancel),
     };
-    worker_request(origin, &request)
+    worker_request(origin, &request).map(Answer::into_upload_parts)
 }
 
-fn worker_request(origin: &str, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
+fn worker_request(origin: &str, request: &Request<'_>) -> Result<Answer, Failure> {
     if !valid_cloud_origin(origin)
         || !request.path.starts_with("/api/")
         || request.path.contains("..")
@@ -421,8 +475,34 @@ fn worker_request(origin: &str, request: &Request<'_>) -> Result<(u32, Vec<u8>),
     https_request(Endpoint::https(&origin[8..]), request)
 }
 
+/// Names of the Workers the app creates start with this.
+pub const WORKER_PREFIX: &str = "isolmass-share-";
+
+/// Whether the app may call `path` at a Cloudflare host: the OAuth token endpoints, the
+/// management API and, as the only deletion, a single Worker with a name the app gives.
+fn allowed_control_target(host: &str, path: &str, method: &str) -> bool {
+    if path.contains(['#', '\\', '\r', '\n']) || path.contains("..") {
+        return false;
+    }
+    match (host, method) {
+        ("dash.cloudflare.com", "POST") => matches!(path, "/oauth2/token" | "/oauth2/revoke"),
+        ("api.cloudflare.com", "GET" | "POST" | "PUT") => path.starts_with("/client/v4/"),
+        ("api.cloudflare.com", "DELETE") => path
+            .strip_prefix("/client/v4/accounts/")
+            .and_then(|rest| rest.split_once("/workers/scripts/"))
+            .and_then(|(account, worker)| Some((account, worker.strip_prefix(WORKER_PREFIX)?)))
+            .is_some_and(|(account, name)| alphanumeric(account) && alphanumeric(name)),
+        _ => false,
+    }
+}
+
+fn alphanumeric(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 /// Fixed Cloudflare OAuth and management hosts; never send an OAuth bearer to
 /// the user-configured screenshot origin or follow a redirect to another host.
+/// Setting `cancel` stops the request before it is out and ends the attempts to repeat it.
 pub fn control_request(
     host: &str,
     path: &str,
@@ -430,12 +510,9 @@ pub fn control_request(
     bearer: Option<&str>,
     content_type: Option<&str>,
     body: RequestBody<'_>,
-) -> Result<(u32, Vec<u8>), String> {
-    if !((host == "dash.cloudflare.com" && path == "/oauth2/token")
-        || (host == "api.cloudflare.com" && path.starts_with("/client/v4/")))
-        || path.contains(['#', '\\', '\r', '\n'])
-        || path.contains("..")
-        || !matches!(method, "GET" | "POST" | "PUT")
+    cancel: Option<&AtomicBool>,
+) -> Result<(u32, Vec<u8>), Failure> {
+    if !allowed_control_target(host, path, method)
         || bearer.is_some_and(|value| {
             value.is_empty()
                 || value.len() > 4096
@@ -445,7 +522,11 @@ pub fn control_request(
                 })
         })
     {
-        return Err(crate::i18n::t("Invalid Cloudflare API target or access token.").to_string());
+        return Err(
+            crate::i18n::t("Invalid Cloudflare API target or access token.")
+                .to_string()
+                .into(),
+        );
     }
     let request = Request {
         path,
@@ -455,9 +536,9 @@ pub fn control_request(
         password: None,
         body,
         progress: None,
-        cancel: None,
+        cancel,
     };
-    https_request(Endpoint::https(host), &request).map_err(|failure| failure.message)
+    https_request(Endpoint::https(host), &request).map(Answer::into_parts)
 }
 
 /// Why a request got no answer.
@@ -480,6 +561,11 @@ impl From<String> for Failure {
             message,
             ..Self::default()
         }
+    }
+}
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        failure.message
     }
 }
 
@@ -507,7 +593,7 @@ fn transient(error: &windows::core::Error) -> bool {
     .any(|&code| error.code() == windows::core::HRESULT::from_win32(code))
 }
 
-fn https_request(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
+fn https_request(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<Answer, Failure> {
     const ATTEMPTS: u32 = 4;
     let mut attempt = 1;
     loop {
@@ -548,7 +634,7 @@ fn https_request(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<(u32, 
 /// Windows drops an answer that was not read before the connection was reset. The Worker
 /// checks the key and the daily limit before the image and never stores an empty body, so
 /// this can only repeat a refusal; `None` when there is none.
-fn refusal(endpoint: Endpoint<'_>, request: &Request<'_>) -> Option<(u32, Vec<u8>)> {
+fn refusal(endpoint: Endpoint<'_>, request: &Request<'_>) -> Option<Answer> {
     if !matches!(request.body, RequestBody::File(_)) {
         return None;
     }
@@ -559,7 +645,7 @@ fn refusal(endpoint: Endpoint<'_>, request: &Request<'_>) -> Option<(u32, Vec<u8
     };
     https_attempt(endpoint, &question)
         .ok()
-        .filter(|(status, _)| !matches!(*status, 200..=299 | 400))
+        .filter(|answer| !matches!(answer.status, 200..=299 | 400))
 }
 
 /// Removes one host from the Windows DNS client cache, including a cached
@@ -634,7 +720,7 @@ fn session() -> Result<*mut c_void, String> {
     }
 }
 
-fn https_attempt(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
+fn https_attempt(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<Answer, Failure> {
     request.check_cancelled()?;
     let mut file;
     let mut bytes;
@@ -845,8 +931,26 @@ fn write_body(
     Ok(())
 }
 
-/// Waits for the answer to a request that was sent and returns its status and body.
-fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<(u32, Vec<u8>), Failure> {
+/// A numeric value from the head of an answer: a `WINHTTP_QUERY_*` header or the status.
+fn query_number(handle: &InternetHandle, query: u32) -> windows::core::Result<u32> {
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut index = 0u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            handle.0,
+            query | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut value as *mut u32).cast()),
+            &mut size,
+            &mut index,
+        )
+    }?;
+    Ok(value)
+}
+
+/// Waits for the answer to a request that was sent.
+fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer, Failure> {
     // A request that was delivered may already have taken effect; only reads
     // are repeated after a lost response.
     unsafe { WinHttpReceiveResponse(handle.0, std::ptr::null_mut()) }.map_err(|error| Failure {
@@ -854,20 +958,10 @@ fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<(u32, V
         message: crate::i18n::tf("Cloudflare did not respond: {}", &[&error]),
         ..Failure::default()
     })?;
-    let mut status = 0u32;
-    let mut status_bytes = std::mem::size_of::<u32>() as u32;
-    let mut index = 0u32;
-    unsafe {
-        WinHttpQueryHeaders(
-            handle.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut status as *mut u32).cast()),
-            &mut status_bytes,
-            &mut index,
-        )
-    }
-    .map_err(|error| crate::i18n::tf("Could not read the Cloudflare status code: {}", &[&error]))?;
+    let status = query_number(handle, WINHTTP_QUERY_STATUS_CODE).map_err(|error| {
+        crate::i18n::tf("Could not read the Cloudflare status code: {}", &[&error])
+    })?;
+    let retry_after = query_number(handle, WINHTTP_QUERY_RETRY_AFTER).is_ok();
     let mut buffer = [0u8; 64 * 1024];
     let mut data = Vec::new();
     loop {
@@ -917,30 +1011,38 @@ fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<(u32, V
         .to_string()
         .into());
     }
-    Ok((status, data))
+    Ok(Answer {
+        status,
+        body: data,
+        retry_after,
+    })
 }
 
+/// Calls the administrator API of the Worker at `origin` and returns its JSON. Setting
+/// `cancel` stops the request before it is out and ends the attempts to repeat it.
 pub fn admin_json(
     origin: &str,
     path: &str,
     method: &str,
     value: Option<&serde_json::Value>,
+    cancel: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     let credentials = load_credentials(origin)?;
     let encoded = value
         .map(serde_json::to_vec)
         .transpose()
         .map_err(|error| error.to_string())?;
-    let (status, body) = api_request(
-        origin,
+    let request = Request {
         path,
         method,
-        &credentials.admin_token,
-        value.map(|_| "application/json"),
-        None,
-        RequestBody::Bytes(encoded.as_deref().unwrap_or_default()),
-        None,
-    )?;
+        bearer: Some(&credentials.admin_token),
+        content_type: value.map(|_| "application/json"),
+        password: None,
+        body: RequestBody::Bytes(encoded.as_deref().unwrap_or_default()),
+        progress: None,
+        cancel: Some(cancel),
+    };
+    let (status, body) = worker_request(origin, &request)?.into_parts();
     if !(200..300).contains(&status) {
         return Err(rejection(status, &body, None));
     }
@@ -1002,6 +1104,46 @@ pub enum WorkerFailure {
     Other(String),
 }
 
+/// The text of the Worker's own JSON error, `None` when the answer is something else, such as
+/// an error page of Cloudflare.
+fn worker_error(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let text: String = value
+        .get("error")?
+        .as_str()?
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(240)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The limits that have reached the warning level, as a Worker reports them with its
+/// statistics and, from version 6, with every stored image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LimitWarning {
+    pub uploads: bool,
+    pub views: bool,
+    pub storage: bool,
+}
+
+impl LimitWarning {
+    /// One line that names those limits, `None` when there are none.
+    pub fn text(self) -> Option<String> {
+        let reached: Vec<&str> = [
+            (self.uploads, crate::i18n::t("uploads")),
+            (self.views, crate::i18n::t("views")),
+            (self.storage, crate::i18n::t("storage")),
+        ]
+        .into_iter()
+        .filter_map(|(reached, name)| reached.then_some(name))
+        .collect();
+        (!reached.is_empty())
+            .then(|| crate::i18n::tf("Near or at a limit: {}", &[&reached.join(", ")]))
+    }
+}
+
 /// Sorts a non-success answer. `upload_bytes` is the size of the capture when
 /// the request was an upload; size and limit statuses only mean that there.
 pub fn classify_worker_failure(
@@ -1009,20 +1151,7 @@ pub fn classify_worker_failure(
     body: &[u8],
     upload_bytes: Option<u64>,
 ) -> WorkerFailure {
-    let text = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|text| text.as_str())
-                .map(|text| {
-                    text.chars()
-                        .filter(|character| !character.is_control())
-                        .take(240)
-                        .collect::<String>()
-                })
-        })
-        .filter(|text| !text.is_empty());
+    let text = worker_error(body);
     let size_message = |text: &str| {
         let text = text.to_ascii_lowercase();
         ["exceeds", "too large", "size limit"]
@@ -1161,6 +1290,192 @@ mod tests {
         assert_eq!(
             unprotect(&sealed).expect("Windows DPAPI decryption"),
             plain.as_bytes()
+        );
+    }
+
+    fn credentials() -> CloudCredentials {
+        CloudCredentials {
+            origin: "https://isolmass-share-abc.example.workers.dev".into(),
+            upload_token: "u".repeat(43),
+            admin_token: "a".repeat(43),
+            share_password: Some("correct horse battery".into()),
+            account_id: Some("0123456789abcdef0123456789abcdef".into()),
+            worker_name: Some("isolmass-share-abc".into()),
+        }
+    }
+
+    #[test]
+    fn stored_keys_are_returned_only_for_the_address_they_belong_to() {
+        let _sandbox = crate::settings::test_env::Sandbox::new("cloud_keys");
+        let stored = credentials();
+        assert!(load_credentials(&stored.origin).is_err(), "nothing stored");
+        save_credentials(&stored).expect("store the keys");
+        let loaded = load_credentials(&stored.origin).expect("load the keys");
+        assert_eq!(loaded.upload_token, stored.upload_token);
+        assert_eq!(loaded.admin_token, stored.admin_token);
+        assert_eq!(loaded.share_password, stored.share_password);
+        assert_eq!(loaded.account_id, stored.account_id);
+        assert_eq!(loaded.worker_name, stored.worker_name);
+        // An edited settings.json must not send the keys to another host.
+        for other in [
+            "https://isolmass-share-abd.example.workers.dev",
+            "https://isolmass-share-abc.example.workers.dev.evil.example",
+            "",
+        ] {
+            assert_eq!(
+                load_credentials(other).err().as_deref(),
+                Some(
+                    "The Cloudflare address changed. Connect this computer again before uploading."
+                ),
+                "{other:?}"
+            );
+        }
+        forget_credentials().expect("delete the keys");
+        assert!(load_credentials(&stored.origin).is_err());
+    }
+
+    #[test]
+    fn keys_of_the_wrong_form_are_never_stored() {
+        let _sandbox = crate::settings::test_env::Sandbox::new("cloud_keys_invalid");
+        type Damage = fn(&mut CloudCredentials);
+        let broken: [(&str, Damage); 14] = [
+            ("plain HTTP", |c| c.origin = "http://a.example.com".into()),
+            ("a path", |c| c.origin = "https://a.example.com/x".into()),
+            ("a short upload key", |c| c.upload_token = "u".repeat(42)),
+            ("a foreign character", |c| c.admin_token = "+".repeat(43)),
+            ("one key for both", |c| {
+                c.admin_token = c.upload_token.clone()
+            }),
+            ("a short password", |c| {
+                c.share_password = Some("x".repeat(11))
+            }),
+            ("a password over 128 bytes", |c| {
+                c.share_password = Some("ü".repeat(65))
+            }),
+            ("a control character", |c| {
+                c.share_password = Some("correct horse\nbattery".into())
+            }),
+            ("a short account", |c| c.account_id = Some("abc".into())),
+            ("an account that is not hexadecimal", |c| {
+                c.account_id = Some("g".repeat(32))
+            }),
+            ("an empty Worker name", |c| {
+                c.worker_name = Some(String::new())
+            }),
+            ("a long Worker name", |c| {
+                c.worker_name = Some("a".repeat(64))
+            }),
+            ("capitals in the Worker name", |c| {
+                c.worker_name = Some("Share".into())
+            }),
+            ("a path in the Worker name", |c| {
+                c.worker_name = Some("a/b".into())
+            }),
+        ];
+        for (name, damage) in broken {
+            let mut damaged = credentials();
+            damage(&mut damaged);
+            assert!(save_credentials(&damaged).is_err(), "{name}");
+            assert!(!credential_path().unwrap().exists(), "{name}");
+        }
+        // The shape an older version stored, and the limits themselves.
+        let mut plain = credentials();
+        plain.share_password = Some("ü".repeat(64));
+        plain.account_id = None;
+        plain.worker_name = None;
+        save_credentials(&plain).expect("valid keys");
+    }
+
+    #[test]
+    fn only_the_known_cloudflare_calls_are_allowed() {
+        const OAUTH: &str = "dash.cloudflare.com";
+        const API: &str = "api.cloudflare.com";
+        for (host, path, method) in [
+            (OAUTH, "/oauth2/token", "POST"),
+            (OAUTH, "/oauth2/revoke", "POST"),
+            (API, "/client/v4/memberships?page=1", "GET"),
+            (API, "/client/v4/accounts/0a/workers/subdomain", "PUT"),
+            (
+                API,
+                "/client/v4/accounts/0a/workers/scripts/isolmass-share-abc123def456",
+                "DELETE",
+            ),
+        ] {
+            assert!(
+                allowed_control_target(host, path, method),
+                "{method} {path}"
+            );
+        }
+        for (host, path, method) in [
+            (OAUTH, "/oauth2/auth", "POST"),
+            (OAUTH, "/oauth2/revoke", "GET"),
+            (OAUTH, "/client/v4/memberships", "GET"),
+            (API, "/oauth2/token", "POST"),
+            ("share.example.com", "/client/v4/memberships", "GET"),
+            (API, "/client/v4/../oauth2", "GET"),
+            (API, "/client/v4/a\r\nHost: b", "GET"),
+            (API, "/client/v4/memberships", "PATCH"),
+            // Nothing but a single Worker of the app can be deleted.
+            (API, "/client/v4/accounts/0a", "DELETE"),
+            (
+                API,
+                "/client/v4/accounts/0a/workers/scripts/someones-web-shop",
+                "DELETE",
+            ),
+            (
+                API,
+                "/client/v4/accounts/0a/workers/scripts/isolmass-share-",
+                "DELETE",
+            ),
+            (
+                API,
+                "/client/v4/accounts/0a/workers/scripts/isolmass-share-abc/subdomain",
+                "DELETE",
+            ),
+        ] {
+            assert!(
+                !allowed_control_target(host, path, method),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_429_without_an_end_is_the_full_storage_of_an_older_worker() {
+        const STOPPED: &str = r#"{"error":"Upload limit reached."}"#;
+        let read = |status: u32, body: &str, retry_after: bool| {
+            let answer = Answer {
+                status,
+                body: body.as_bytes().to_vec(),
+                retry_after,
+            };
+            let (status, body) = answer.into_upload_parts();
+            classify_worker_failure(status, &body, Some(7))
+        };
+        assert_eq!(read(429, STOPPED, false), WorkerFailure::StorageFull);
+        assert_eq!(read(429, STOPPED, true), WorkerFailure::DailyLimit);
+        assert_eq!(read(507, STOPPED, false), WorkerFailure::StorageFull);
+        // Cloudflare's own page about the account's used-up requests, which also end at midnight.
+        assert_eq!(
+            read(429, "<html>error code: 1027</html>", false),
+            WorkerFailure::DailyLimit
+        );
+    }
+
+    #[test]
+    fn a_reached_warning_level_is_named_in_one_line() {
+        let _lock = crate::settings::test_env::lock(&crate::i18n::TEST_LANGUAGE_LOCK);
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::English);
+        let read = |json: &str| serde_json::from_str::<LimitWarning>(json).map(LimitWarning::text);
+        let none = read(r#"{"uploads":false,"views":false,"storage":false}"#);
+        let one = read(r#"{"uploads":true}"#);
+        let all = read(r#"{"uploads":true,"views":true,"storage":true,"later":true}"#);
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::System);
+        assert_eq!(none.unwrap(), None);
+        assert_eq!(one.unwrap().as_deref(), Some("Near or at a limit: uploads"));
+        assert_eq!(
+            all.unwrap().as_deref(),
+            Some("Near or at a limit: uploads, views, storage")
         );
     }
 
@@ -1311,18 +1626,22 @@ mod tests {
             }
         }
 
+        fn send(&self, request: &Request<'_>) -> Result<Answer, Failure> {
+            let endpoint = Endpoint {
+                host: "127.0.0.1",
+                port: self.port,
+                flags: WINHTTP_OPEN_REQUEST_FLAGS(0),
+            };
+            https_request(endpoint, request)
+        }
+
         fn upload(
             &self,
             image: &Path,
             progress: UploadProgress<'_>,
             cancel: &AtomicBool,
         ) -> Result<(u32, Vec<u8>), Failure> {
-            let endpoint = Endpoint {
-                host: "127.0.0.1",
-                port: self.port,
-                flags: WINHTTP_OPEN_REQUEST_FLAGS(0),
-            };
-            let request = Request {
+            self.send(&Request {
                 path: "/api/upload",
                 method: "POST",
                 bearer: None,
@@ -1331,8 +1650,22 @@ mod tests {
                 body: RequestBody::File(image),
                 progress,
                 cancel: Some(cancel),
-            };
-            https_request(endpoint, &request)
+            })
+            .map(Answer::into_parts)
+        }
+
+        /// A request that only reads.
+        fn read(&self, cancel: &AtomicBool) -> Result<Answer, Failure> {
+            self.send(&Request {
+                path: "/api/stats",
+                method: "GET",
+                bearer: None,
+                content_type: None,
+                password: None,
+                body: RequestBody::Bytes(&[]),
+                progress: None,
+                cancel: Some(cancel),
+            })
         }
     }
 
@@ -1484,6 +1817,57 @@ mod tests {
             .expect_err("no answer came");
         assert!(failure.delivered, "{failure:?}");
         assert!(!failure.retryable, "an upload is never sent twice");
+    }
+
+    #[test]
+    fn an_answer_tells_whether_the_server_named_a_time_to_try_again() {
+        let server = Loopback::start(|head, mut stream| {
+            let retry = if head.starts_with("GET") {
+                "Retry-After: 43200\r\n"
+            } else {
+                ""
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 429 Reply\r\n{retry}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        });
+        let cancel = AtomicBool::new(false);
+        assert!(server.read(&cancel).expect("an answer").retry_after);
+        let post = Request {
+            path: "/api/upload",
+            method: "POST",
+            bearer: None,
+            content_type: None,
+            password: None,
+            body: RequestBody::Bytes(&[]),
+            progress: None,
+            cancel: None,
+        };
+        assert!(!server.send(&post).expect("an answer").retry_after);
+    }
+
+    #[test]
+    fn a_cancelled_read_is_neither_started_nor_repeated() {
+        let connections = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Closes the connection without an answer, which a read would normally try again.
+        let server = {
+            let (connections, cancel) = (connections.clone(), cancel.clone());
+            Loopback::start(move |_, _| {
+                connections.fetch_add(1, Ordering::AcqRel);
+                cancel.store(true, Ordering::Release);
+            })
+        };
+        server.read(&cancel).expect_err("no answer came");
+        assert_eq!(connections.load(Ordering::Acquire), 1);
+        let failure = server.read(&cancel).expect_err("cancelled before");
+        assert_eq!(
+            failure.message,
+            crate::i18n::t("The Cloudflare operation was cancelled.")
+        );
+        drop(server);
+        assert_eq!(connections.load(Ordering::Acquire), 1);
     }
 
     #[test]
