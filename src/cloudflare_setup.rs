@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HLOCAL, LocalFree};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
@@ -931,7 +931,7 @@ fn write_body(
     Ok(())
 }
 
-/// A numeric value from the head of an answer: a `WINHTTP_QUERY_*` header or the status.
+/// A numeric value from the head of an answer, such as its status.
 fn query_number(handle: &InternetHandle, query: u32) -> windows::core::Result<u32> {
     let mut value = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
@@ -949,6 +949,25 @@ fn query_number(handle: &InternetHandle, query: u32) -> windows::core::Result<u3
     Ok(value)
 }
 
+/// Whether an answer names a time to try again. WinHTTP refuses to read `Retry-After` as a number,
+/// and the header can also hold a date.
+fn has_retry_after(handle: &InternetHandle) -> bool {
+    let mut size = 0u32;
+    let mut index = 0u32;
+    let result = unsafe {
+        WinHttpQueryHeaders(
+            handle.0,
+            WINHTTP_QUERY_CUSTOM,
+            w!("Retry-After"),
+            None,
+            &mut size,
+            &mut index,
+        )
+    };
+    // Without a buffer, a header that is there is reported as one that does not fit.
+    result.is_err_and(|error| error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult())
+}
+
 /// Waits for the answer to a request that was sent.
 fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer, Failure> {
     // A request that was delivered may already have taken effect; only reads
@@ -961,7 +980,7 @@ fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer,
     let status = query_number(handle, WINHTTP_QUERY_STATUS_CODE).map_err(|error| {
         crate::i18n::tf("Could not read the Cloudflare status code: {}", &[&error])
     })?;
-    let retry_after = query_number(handle, WINHTTP_QUERY_RETRY_AFTER).is_ok();
+    let retry_after = has_retry_after(handle);
     let mut buffer = [0u8; 64 * 1024];
     let mut data = Vec::new();
     loop {
