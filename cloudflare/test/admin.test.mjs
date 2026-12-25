@@ -446,6 +446,7 @@ describe('PUBLIC_ORIGIN', () => {
     ['another hostname', 'https://other.test'],
     ['another port', 'https://share.test:8443'],
     ['another subdomain', 'https://www.share.test'],
+    ['an invalid origin', 'share.test'],
   ])('answers 421 for %s', async (_name, configured) => {
     const bindings = { PUBLIC_ORIGIN: configured };
     await expectError(await call('/api/stats', { headers: adminAuth() }, bindings), 421, 'Unknown or insecure hostname.');

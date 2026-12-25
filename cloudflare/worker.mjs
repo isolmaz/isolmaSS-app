@@ -128,7 +128,10 @@ async function authorized(request, secret) {
 /** Plain HTTP is only for local development; PUBLIC_ORIGIN pins a manually deployed Worker to one origin. */
 function originRejection(url, env) {
   if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) return 'HTTPS required.';
-  if (env.PUBLIC_ORIGIN && new URL(env.PUBLIC_ORIGIN).origin !== url.origin) return 'Unknown or insecure hostname.';
+  if (env.PUBLIC_ORIGIN) {
+    try { if (new URL(env.PUBLIC_ORIGIN).origin !== url.origin) return 'Unknown or insecure hostname.'; }
+    catch { return 'Unknown or insecure hostname.'; }
+  }
   return null;
 }
 async function limitedBody(request, maximum) {
