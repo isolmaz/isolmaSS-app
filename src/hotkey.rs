@@ -866,12 +866,10 @@ pub unsafe fn process_keyboard_hook(
     if is_down {
         if mods_match {
             let was_down = SNAPSHOT_HANDLED.swap(true, Ordering::SeqCst);
-            if !was_down {
-                // First keydown: dispatch capture event to listener channel
-                let event_tx = hook_state().as_ref().map(|state| state.event_tx.clone());
-                if let Some(tx) = event_tx {
-                    trigger_capture(&tx, trigger_instant(kb.time));
-                }
+            let event_tx = hook_state().as_ref().map(|state| state.event_tx.clone());
+            // First keydown: dispatch capture event to listener channel
+            if !was_down && let Some(tx) = event_tx {
+                trigger_capture(&tx, trigger_instant(kb.time));
             }
             // Return 1 to swallow keystroke: Windows Shell & Snipping Tool will NEVER receive it!
             return LRESULT(1);
@@ -1255,6 +1253,7 @@ mod tests {
         listener_started(saved.clone(), None);
         assert_eq!(note(&saved), None, "it captures again");
 
+        listener_stopped();
         poison(&LISTENER);
         listener_started(saved.clone(), None);
         assert!(is_running(&saved), "a panic elsewhere does not end this");

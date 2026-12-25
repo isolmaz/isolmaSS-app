@@ -76,38 +76,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn click_through_windows_are_skipped() {
-        let style = WS_EX_TRANSPARENT.0;
-        assert!(is_invisible_to_input(style, || unreachable!()));
-        assert!(is_invisible_to_input(style | WS_EX_LAYERED.0, || Some(255)));
-    }
-
-    #[test]
-    fn layered_windows_are_skipped_only_at_zero_alpha() {
-        let style = WS_EX_LAYERED.0;
-        assert!(is_invisible_to_input(style, || Some(0)));
-        assert!(!is_invisible_to_input(style, || Some(1)));
-        assert!(!is_invisible_to_input(style, || Some(255)));
-        // Alpha not set via LWA_ALPHA (colour key or per-pixel alpha).
-        assert!(!is_invisible_to_input(style, || None));
-    }
-
-    #[test]
-    fn ordinary_windows_never_query_alpha() {
-        for style in [0, WS_EX_TOOLWINDOW.0] {
-            assert!(!is_invisible_to_input(style, || unreachable!()));
+    fn click_through_and_fully_transparent_windows_are_skipped() {
+        let (click_through, layered) = (WS_EX_TRANSPARENT.0, WS_EX_LAYERED.0);
+        // The style, the constant alpha, whether the window is skipped and whether the alpha
+        // had to be asked for.
+        for (style, alpha, skipped, asks) in [
+            (click_through, None, true, false),
+            (click_through | layered, Some(255), true, false),
+            (layered, Some(0), true, true),
+            (layered, Some(1), false, true),
+            (layered, Some(255), false, true),
+            // Alpha not set via LWA_ALPHA (colour key or per-pixel alpha).
+            (layered, None, false, true),
+            (0, Some(0), false, false),
+            (WS_EX_TOOLWINDOW.0, Some(0), false, false),
+        ] {
+            let mut asked = false;
+            let query = || {
+                asked = true;
+                alpha
+            };
+            let case = format!("style {style:#x}, alpha {alpha:?}");
+            assert_eq!(is_invisible_to_input(style, query), skipped, "{case}");
+            assert_eq!(asked, asks, "{case}");
         }
     }
 
     #[test]
     fn open_menus_and_popups_are_snap_targets_but_untitled_helpers_are_not() {
         let tool = WS_EX_TOOLWINDOW.0;
-        for popup in ["#32768", "ComboLBox", "Chrome_WidgetWin_1"] {
-            assert!(is_snap_target(popup, tool, || false), "{popup}");
+        for (class_name, style, titled, target, asks) in [
+            ("#32768", tool, false, true, false),
+            ("ComboLBox", tool, false, true, false),
+            ("Chrome_WidgetWin_1", tool, false, true, false),
+            ("SysShadow", tool, false, false, true),
+            ("Palette", tool, true, true, true),
+            ("Notepad", 0, false, true, false),
+        ] {
+            let mut asked = false;
+            let title = || {
+                asked = true;
+                titled
+            };
+            assert_eq!(
+                is_snap_target(class_name, style, title),
+                target,
+                "{class_name}"
+            );
+            assert_eq!(asked, asks, "{class_name}");
         }
-        assert!(!is_snap_target("SysShadow", tool, || false));
-        assert!(is_snap_target("Palette", tool, || true));
-        assert!(is_snap_target("Notepad", 0, || unreachable!()));
     }
 
     #[test]

@@ -1040,12 +1040,12 @@ mod tests {
         let mut settings = Settings::default();
         assert!(settings.startup_offer_due());
         let mut outdated = settings.clone();
-        settings.offer_startup(|| false).expect("nothing to store");
-        assert!(settings.startup_offer_due(), "nobody saw it");
-        assert!(Settings::load().unwrap().startup_offer_due());
-        settings.offer_startup(|| true).expect("remember it");
-        assert!(!settings.startup_offer_due());
-        assert!(!Settings::load().unwrap().startup_offer_due());
+        // An offer that nobody saw stays due.
+        for seen in [false, true] {
+            settings.offer_startup(|| seen).expect("noted");
+            assert_eq!(settings.startup_offer_due(), !seen);
+            assert_eq!(Settings::load().unwrap().startup_offer_due(), !seen);
+        }
 
         // A window that was open meanwhile does not bring the offer back.
         outdated.save_merged().expect("save");
