@@ -814,6 +814,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Retention (days)", "Saklama (gün)"),
     ("Save", "Kaydet"),
     ("Save as…", "Farklı kaydet…"),
+    (
+        "Save copied screenshots too",
+        "Kopyalanan görüntüleri de kaydet",
+    ),
     ("Save failed", "Kaydetme başarısız"),
     ("Save limits", "Sınırları kaydet"),
     ("Save password", "Şifreyi kaydet"),

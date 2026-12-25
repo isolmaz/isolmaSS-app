@@ -181,7 +181,7 @@ fn color_names() -> [&'static str; PALETTE.len()] {
 
 /// The controls whose text is fixed apart from the language; [`fixed_text`] gives it.
 /// The tabs, swatches and the controls that show values are set elsewhere.
-const FIXED_TEXT_IDS: [i32; 21] = [
+const FIXED_TEXT_IDS: [i32; 22] = [
     ID_LABEL_HOTKEY,
     ID_LABEL_DELAY,
     ID_LABEL_FOLDER,
@@ -197,6 +197,7 @@ const FIXED_TEXT_IDS: [i32; 21] = [
     ID_CLOSE_AFTER_ACTION,
     ID_START_WITH_WINDOWS,
     ID_NOTIFY_AFTER_SAVE,
+    ID_SAVE_COPIES,
     ID_CHECK_UPDATES,
     ID_CHECK_UPDATE,
     ID_SAVE,
@@ -223,6 +224,7 @@ fn fixed_text(id: i32) -> &'static str {
         ID_CLOSE_AFTER_ACTION => crate::i18n::t("Close after an action"),
         ID_START_WITH_WINDOWS => crate::i18n::t("Start with Windows"),
         ID_NOTIFY_AFTER_SAVE => crate::i18n::t("Notify after saving"),
+        ID_SAVE_COPIES => crate::i18n::t("Save copied screenshots too"),
         ID_CHECK_UPDATES => crate::i18n::t("Check for updates automatically"),
         ID_CHECK_UPDATE => crate::i18n::t("Check now"),
         ID_SAVE => crate::i18n::t("Save"),
@@ -273,6 +275,7 @@ const ID_CLOSE_AFTER_ACTION: i32 = 401;
 const ID_START_WITH_WINDOWS: i32 = 402;
 const ID_NOTIFY_AFTER_SAVE: i32 = 403;
 const ID_CHECK_UPDATES: i32 = 404;
+const ID_SAVE_COPIES: i32 = 405;
 const ID_THEME: i32 = 406;
 const ID_LANGUAGE: i32 = 407;
 const ID_DELAY: i32 = 500;
@@ -305,6 +308,7 @@ const ALL_CONTROLS: &[i32] = &[
     ID_CLOSE_AFTER_ACTION,
     ID_START_WITH_WINDOWS,
     ID_NOTIFY_AFTER_SAVE,
+    ID_SAVE_COPIES,
     ID_CHECK_UPDATES,
     ID_THEME,
     ID_LANGUAGE,
@@ -354,7 +358,7 @@ fn tab_of(id: i32) -> Option<usize> {
         | ID_START_WITH_WINDOWS
         | ID_NOTIFY_AFTER_SAVE => 0,
         ID_LABEL_FOLDER | ID_FOLDER_LABEL | ID_BROWSE | ID_LABEL_FORMAT | ID_FORMAT
-        | ID_LABEL_QUALITY | ID_QUALITY => 1,
+        | ID_LABEL_QUALITY | ID_QUALITY | ID_SAVE_COPIES => 1,
         ID_LABEL_COLOR
         | ID_COLOR_FIRST..=ID_COLOR_LAST
         | ID_COLOR_CUSTOM
@@ -974,6 +978,12 @@ fn create_settings_controls(hwnd: HWND) -> Result<()> {
     )?;
     create_button(
         hwnd,
+        ID_SAVE_COPIES,
+        fixed_text(ID_SAVE_COPIES),
+        BS_AUTOCHECKBOX,
+    )?;
+    create_button(
+        hwnd,
         ID_CHECK_UPDATES,
         fixed_text(ID_CHECK_UPDATES),
         BS_AUTOCHECKBOX,
@@ -1278,6 +1288,7 @@ fn initialize_control_values(hwnd: HWND, settings: &Settings) {
     set_check(hwnd, ID_CLOSE_AFTER_ACTION, settings.close_after_action);
     set_check(hwnd, ID_START_WITH_WINDOWS, settings.start_with_windows);
     set_check(hwnd, ID_NOTIFY_AFTER_SAVE, settings.notify_after_save);
+    set_check(hwnd, ID_SAVE_COPIES, settings.save_copies);
     set_check(hwnd, ID_CHECK_UPDATES, settings.check_updates_automatically);
     update_folder_label(hwnd, &settings.save_directory);
     refresh_cloud(hwnd, settings);
@@ -1367,6 +1378,7 @@ fn setting_of(id: i32) -> Option<&'static str> {
         ID_CLOSE_AFTER_ACTION => "close_after_action",
         ID_START_WITH_WINDOWS => "start_with_windows",
         ID_NOTIFY_AFTER_SAVE => "notify_after_save",
+        ID_SAVE_COPIES => "save_copies",
         ID_CHECK_UPDATES => "check_updates_automatically",
         ID_THEME => "theme_preference",
         ID_DELAY => "capture_delay_ms",
@@ -1653,6 +1665,7 @@ fn apply_button_action(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
         ID_NOTIFY_AFTER_SAVE => {
             state.settings.notify_after_save = !state.settings.notify_after_save
         }
+        ID_SAVE_COPIES => state.settings.save_copies = !state.settings.save_copies,
         ID_CHECK_UPDATES => {
             state.settings.check_updates_automatically = !state.settings.check_updates_automatically
         }

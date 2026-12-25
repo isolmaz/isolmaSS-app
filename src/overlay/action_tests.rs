@@ -331,6 +331,48 @@ fn the_copy_button_puts_the_image_on_the_clipboard() {
 }
 
 #[test]
+fn a_copied_screenshot_is_saved_too_unless_that_is_switched_off() {
+    for (save_copies, files) in [(true, 1), (false, 0)] {
+        for close_after_action in [true, false] {
+            let window = TestWindow::new();
+            let folder = TempDir::new("toolbar-copy-saves");
+            let mut state = export_state(&folder);
+            state.settings.save_copies = save_copies;
+            state.settings.close_after_action = close_after_action;
+            activate(
+                &mut state,
+                &window,
+                ToolbarItem::Action(ToolbarAction::Copy),
+            );
+            assert_eq!(window.exists(), !close_after_action);
+            assert!(dib_on_clipboard());
+            finish_saves();
+            assert_eq!(folder.entries().len(), files, "setting {save_copies}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_cannot_be_saved_stays_on_the_clipboard_and_says_so() {
+    let window = TestWindow::new();
+    let folder = TempDir::new("toolbar-copy-save-fails");
+    let blocker = folder.0.join("a-file");
+    std::fs::write(&blocker, b"not a folder").unwrap();
+    let mut state = export_state(&folder);
+    state.settings.save_copies = true;
+    state.settings.save_directory = blocker;
+    activate(
+        &mut state,
+        &window,
+        ToolbarItem::Action(ToolbarAction::Copy),
+    );
+    finish_saves();
+    let (title, _) = take_action_error().expect("the failure is reported");
+    assert_eq!(title, crate::i18n::t("Save failed"));
+    assert!(dib_on_clipboard());
+}
+
+#[test]
 fn the_copy_button_closes_the_editor_when_asked_to() {
     let window = TestWindow::new();
     let folder = TempDir::new("toolbar-copy-close");
@@ -404,7 +446,10 @@ fn exports_need_a_selection() {
         state.copy_selection_to_clipboard(window.0),
         Err(expected.to_string())
     );
-    assert_eq!(state.start_save(window.0, None), Err(expected.to_string()));
+    assert_eq!(
+        state.start_save(window.0, None, false),
+        Err(expected.to_string())
+    );
     assert_eq!(state.upload_selection(window.0), Err(expected.to_string()));
     assert!(!state.committed_result);
 }
@@ -415,7 +460,7 @@ fn saving_writes_the_exported_selection_as_a_png() {
     let window = TestWindow::new();
     let folder = TempDir::new("export-save");
     let mut state = export_state(&folder);
-    assert_eq!(state.start_save(window.0, None), Ok(()));
+    assert_eq!(state.start_save(window.0, None, false), Ok(()));
     assert!(state.committed_result);
     // The editor scene is back in the buffer for the next frame.
     assert!(state.toolbar.is_some());
@@ -1164,7 +1209,7 @@ fn every_export_remembers_its_region_in_screen_coordinates() {
         Rc::get_mut(&mut state.capture).expect("unshared capture").x = 40;
         let outcome = match export {
             0 => state.copy_selection_to_clipboard(window.0),
-            1 => state.start_save(window.0, None),
+            1 => state.start_save(window.0, None, false),
             _ => state.finish_upload(window.0),
         };
         assert_eq!(outcome, Ok(()), "export {export}");

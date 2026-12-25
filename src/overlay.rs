@@ -1451,7 +1451,11 @@ impl OverlayState {
             hover_snap_rect: None,
             visible_windows: Vec::new(),
             dpi: 96,
-            settings: Settings::default(),
+            settings: Settings {
+                // Copy must not write into the user's screenshots folder.
+                save_copies: false,
+                ..Settings::default()
+            },
             active_tool: ToolKind::Rectangle,
             active_color: [49, 49, 224, 255],
             active_thickness: Settings::default().default_thickness,
@@ -2439,9 +2443,16 @@ impl OverlayState {
         }
     }
 
+    /// Copies the selection and, if the user wants that, saves it as well: the recent captures in
+    /// the tray menu are the newest files in the screenshots folder.
     fn copy_selection(&mut self, hwnd: HWND) {
         let copied = self.copy_selection_to_clipboard(hwnd);
-        self.finish_export(hwnd, crate::i18n::t("Copy failed"), copied);
+        if copied.is_err() || !self.settings.save_copies {
+            self.finish_export(hwnd, crate::i18n::t("Copy failed"), copied);
+            return;
+        }
+        let saved = self.start_save(hwnd, None, false);
+        self.finish_export(hwnd, crate::i18n::t("Save failed"), saved);
     }
 
     fn copy_selection_to_clipboard(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
@@ -2466,7 +2477,7 @@ impl OverlayState {
     /// Saves the selection to the file `chosen` in Save as or, without one, as a new file in the
     /// screenshots folder.
     fn save_selection(&mut self, hwnd: HWND, chosen: Option<(Destination, SaveFormat)>) {
-        let started = self.start_save(hwnd, chosen);
+        let started = self.start_save(hwnd, chosen, self.settings.notify_after_save);
         self.finish_export(hwnd, crate::i18n::t("Save failed"), started);
     }
 
@@ -2476,6 +2487,7 @@ impl OverlayState {
         &mut self,
         hwnd: HWND,
         chosen: Option<(Destination, SaveFormat)>,
+        notify: bool,
     ) -> std::result::Result<(), String> {
         let selection = self.selected_region()?;
         // Named now, so that the names follow the order of the saves.
@@ -2485,7 +2497,6 @@ impl OverlayState {
             (destination, format)
         });
         let started = self.export_image(selection).and_then(|image| {
-            let notify = self.settings.notify_after_save;
             crate::pin::save(image, destination, format, notify, self.link(hwnd))
         });
 
