@@ -208,6 +208,7 @@ fn double_clicking_a_text_opens_it_with_the_caret_at_the_end() {
         id: 5,
         action: DragObjectAction::Move,
         last_pos: (0, 0),
+        moved: false,
         original_kind: state.objects[0].kind.clone(),
     });
     assert!(state.begin_text_reedit(window.0, (104, 108), false));

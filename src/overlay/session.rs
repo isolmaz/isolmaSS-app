@@ -206,7 +206,7 @@ fn run_session(
         fade_started: None,
         pending_reselect: None,
         reselecting: false,
-        discarded_session: None,
+        discarded_sessions: Vec::new(),
         last_down_mode: None,
         toolbar: None,
         hud_rect: None,

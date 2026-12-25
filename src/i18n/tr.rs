@@ -665,6 +665,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Loading statistics…", "İstatistikler yükleniyor…"),
     (
+        "Looking for emails and phone numbers…",
+        "E-posta ve telefon numaraları aranıyor…",
+    ),
+    (
         "Looking for the latest signed release. You can keep using isolmaSS.",
         "En yeni imzalı sürüm aranıyor. isolmaSS'i kullanmaya devam edebilirsiniz.",
     ),
@@ -705,6 +709,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bağlantı kurulmadı · Ekran görüntüsü bu bilgisayarda kalır.",
     ),
     (
+        "Not exported: the redaction is still running. Try again when it finishes.",
+        "Dışa aktarılmadı: karartma sürüyor. Bitince yeniden deneyin.",
+    ),
+    (
         "Not installed. You can check again at any time.",
         "Kurulmadı. İstediğiniz zaman yeniden denetleyebilirsiniz.",
     ),
@@ -736,6 +744,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Press keys · Esc cancels", "Tuşlara basın · Esc iptal"),
     ("Purple", "Mor"),
     ("Quit requested", "Çıkış istendi"),
+    ("Reading the text…", "Metin okunuyor…"),
     ("Recent screenshots", "Son ekran görüntüleri"),
     ("Record shortcut", "Kısayol ata"),
     ("Red", "Kırmızı"),
@@ -818,6 +827,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Text background", "Metin arka planı"),
     ("Text copied", "Metin kopyalandı"),
     ("Text recognition failed", "Metin tanıma başarısız"),
+    (
+        "Text recognition is still running. Try again when it finishes.",
+        "Metin tanıma sürüyor. Bitince yeniden deneyin.",
+    ),
     (
         "The Cloudflare address changed. Connect this computer again before uploading.",
         "Cloudflare adresi değişti. Yüklemeden önce bu bilgisayarı yeniden bağlayın.",
@@ -1010,6 +1023,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The screenshot selection is empty or invalid.",
         "Ekran görüntüsü seçimi boş veya geçersiz.",
+    ),
+    (
+        "The selection changed meanwhile. Run the redaction again.",
+        "Bu sırada seçim değişti. Karartmayı yeniden çalıştırın.",
     ),
     (
         "The shortcut '{}' is already registered by Windows or another application.",

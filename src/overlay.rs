@@ -35,11 +35,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LWA_ALPHA, LoadCursorW,
     MA_ACTIVATE, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_SHOW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -47,7 +48,7 @@ mod recognition;
 mod render;
 mod session;
 mod window;
-use recognition::RecognitionState;
+use recognition::{RecognitionJob, RecognitionState};
 pub use session::{measure_overlay, show_overlay_session};
 
 #[cfg(test)]
@@ -56,6 +57,8 @@ mod action_tests;
 mod editor_tests;
 #[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod mouse_tests;
 #[cfg(test)]
 mod recognition_tests;
 #[cfg(test)]
@@ -85,6 +88,26 @@ const WM_EDITOR_PIN: u32 = 0x8000 + 330;
 /// Posted by the text recognition worker: `lParam` is the id of the finished job.
 const WM_EDITOR_RECOGNIZED: u32 = 0x8000 + 360;
 thread_local! { static ACTION_ERROR: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) }; }
+// Whether the editor holds the mouse for a press whose release it still waits for. It lives
+// outside `OverlayState` because letting go of the mouse sends `WM_CAPTURECHANGED` at once,
+// while that state is borrowed.
+thread_local! { static MOUSE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Keeps the mouse messages of a press coming to `hwnd`, wherever the pointer goes.
+fn hold_mouse(hwnd: HWND) {
+    unsafe { SetCapture(hwnd) };
+    MOUSE_HELD.set(true);
+}
+
+/// Lets go of the mouse. The flag goes first, so the `WM_CAPTURECHANGED` this sends is not
+/// read as a mouse taken away; a mouse something else holds by now is left to it.
+fn release_mouse() {
+    if MOUSE_HELD.take() {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
 
 pub fn tool_for_key(vk: u32) -> Option<ToolKind> {
     match vk {
@@ -330,12 +353,104 @@ fn pixel_bounds(selection: Rect) -> Rect {
     )
 }
 
-/// Where a frame or ellipse drag from `start` ends for the pointer at `pt`: Shift makes
-/// the shape square, and the point stays inside `region`.
+/// Whether the pointer can stand on the pixel (`x`, `y`) of `capture`.
+fn on_screen(capture: &CaptureBuffer, x: i32, y: i32) -> bool {
+    capture
+        .monitors
+        .iter()
+        .any(|monitor| monitor.bounds.contains(x + capture.x, y + capture.y))
+}
+
+/// Where a drag from `start` reaches with the pointer at `pt`. The right and bottom edges of
+/// a rectangle lie past its pixels, but the pointer stops on the last pixel of the screen, so
+/// there it reaches the edge behind that pixel.
+fn drag_reach(capture: &CaptureBuffer, start: (i32, i32), pt: (i32, i32)) -> (i32, i32) {
+    (
+        pt.0 + i32::from(pt.0 > start.0 && !on_screen(capture, pt.0 + 1, pt.1)),
+        pt.1 + i32::from(pt.1 > start.1 && !on_screen(capture, pt.0, pt.1 + 1)),
+    )
+}
+
+/// The region a drag from `start` to the pointer at `pt` selects; Shift makes it square.
+fn dragged_region(
+    capture: &CaptureBuffer,
+    start: (i32, i32),
+    pt: (i32, i32),
+    shift_down: bool,
+) -> Rect {
+    // Dragged to the left or up, the press is the right or bottom end.
+    let anchor = drag_reach(capture, pt, start);
+    let end = drag_reach(capture, start, pt);
+    Rect::normalized(
+        anchor,
+        if shift_down {
+            snap_square(anchor, end)
+        } else {
+            end
+        },
+    )
+    .clamp(capture.width, capture.height)
+}
+
+/// Where an edge or corner that was grabbed `grab` away goes for the pointer at `pt`: it keeps
+/// that distance, except on the border of the screen. The pointer cannot go on from there, but
+/// the edge has to reach it.
+fn grabbed_edge(capture: &CaptureBuffer, pt: (i32, i32), grab: (i32, i32)) -> (i32, i32) {
+    let axis = |at: i32, grab: i32, before: bool, after: bool| match (before, after) {
+        (false, _) => at,
+        (true, false) => at + 1,
+        (true, true) => at - grab,
+    };
+    (
+        axis(
+            pt.0,
+            grab.0,
+            on_screen(capture, pt.0 - 1, pt.1),
+            on_screen(capture, pt.0 + 1, pt.1),
+        ),
+        axis(
+            pt.1,
+            grab.1,
+            on_screen(capture, pt.0, pt.1 - 1),
+            on_screen(capture, pt.0, pt.1 + 1),
+        ),
+    )
+}
+
+/// How far an object that spans `object` on one axis moves for a requested `delta` without
+/// leaving `limit`. One that already sticks out is not pulled in, and one longer than the
+/// limit stays.
+fn move_within(delta: i32, object: (i32, i32), limit: (i32, i32)) -> i32 {
+    let (low, high) = (limit.0 - object.0, limit.1 - object.1);
+    if low > high {
+        0
+    } else {
+        delta.clamp(low.min(0), high.max(0))
+    }
+}
+
+/// The corner a frame pressed at `start` keeps while it is dragged to `end`. Dragged to the
+/// left or up from the last pixel column or row of `region`, the frame includes that pixel, so
+/// the corner is the edge behind it.
+fn frame_anchor(start: (i32, i32), end: (i32, i32), region: Rect) -> (i32, i32) {
+    let last = pixel_bounds(region);
+    (
+        start.0 + i32::from(start.0 == last.right && end.0 < start.0),
+        start.1 + i32::from(start.1 == last.bottom && end.1 < start.1),
+    )
+}
+
+/// The frame a drag from `start` to `end` spans inside `region`.
+fn frame_between(start: (i32, i32), end: (i32, i32), region: Rect) -> Rect {
+    Rect::normalized(frame_anchor(start, end, region), end)
+}
+
+/// Where the drag of a frame, ellipse, blur or redaction from `start` ends for the pointer at
+/// `pt`: Shift makes the shape square, and the point stays inside `region`.
 fn frame_drag_end(start: (i32, i32), pt: (i32, i32), shift_down: bool, region: Rect) -> (i32, i32) {
     clamp_point(
         if shift_down {
-            snap_square(start, pt)
+            snap_square(frame_anchor(start, pt, region), pt)
         } else {
             pt
         },
@@ -361,15 +476,16 @@ fn segment_drag_end(
     )
 }
 
-/// The rectangle a released frame or ellipse drag leaves; `None` when it is under 6 px on
-/// a side.
+/// The rectangle a released frame, ellipse, blur or redaction drag leaves; `None` when it is
+/// under 6 px on a side.
 fn dragged_frame(
     start: (i32, i32),
     current: (i32, i32),
     shift_down: bool,
     region: Rect,
 ) -> Option<Rect> {
-    let frame = Rect::normalized(start, frame_drag_end(start, current, shift_down, region));
+    let end = frame_drag_end(start, current, shift_down, region);
+    let frame = frame_between(start, end, region);
     (frame.width() >= 6 && frame.height() >= 6).then_some(frame)
 }
 
@@ -542,6 +658,8 @@ struct DiscardedSession {
     selection: Rect,
     objects: Vec<AnnotationObject>,
     history: HistoryManager,
+    /// The automatic redaction still running for it; the boxes are added here.
+    redaction: Option<RecognitionJob>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,6 +688,9 @@ struct DragObjectState {
     id: usize,
     action: DragObjectAction,
     last_pos: (i32, i32),
+    /// The pointer has left the click threshold around the press. Until then nothing moves
+    /// and `last_pos` is the press.
+    moved: bool,
     original_kind: AnnotationKind,
 }
 
@@ -654,7 +775,8 @@ pub struct OverlayState {
     pending_reselect: Option<(i32, i32)>,
     /// A new region was started outside the previous session; Esc puts that session back.
     reselecting: bool,
-    discarded_session: Option<DiscardedSession>,
+    /// The sessions Esc and new regions discarded, the latest last.
+    discarded_sessions: Vec<DiscardedSession>,
     last_down_mode: Option<OverlayMode>,
 
     toolbar: Option<Toolbar>,
@@ -732,7 +854,7 @@ impl OverlayState {
                 let dx = drag.original_selection.left - current.left;
                 let dy = drag.original_selection.top - current.top;
                 for object in &mut self.objects {
-                    object.translate(dx, dy);
+                    object.follow_region(dx, dy);
                 }
             }
             self.committed_selection = Some(drag.original_selection);
@@ -752,11 +874,87 @@ impl OverlayState {
         }
         cancelled |= self.leave_color_picker();
         if cancelled {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+            release_mouse();
         }
         cancelled
+    }
+
+    /// Something else took the mouse in the middle of a press, so its release never comes:
+    /// puts back what the gesture started from.
+    fn lose_mouse(&mut self, hwnd: HWND) {
+        self.text_dragging = false;
+        self.cancel_active_gesture();
+        // A first region being dragged has nothing to go back to.
+        if self.mode == OverlayMode::DraggingSelection {
+            self.discard_session();
+        }
+        self.redraw(hwnd);
+    }
+
+    /// Moves `region`, the committed selection, by `(dx, dy)` as far as the capture allows,
+    /// and the annotations that follow it. Returns how far it went.
+    fn move_region(&mut self, region: Rect, dx: i32, dy: i32) -> (i32, i32) {
+        let dx = dx.clamp(-region.left, self.capture.width - region.right);
+        let dy = dy.clamp(-region.top, self.capture.height - region.bottom);
+        self.committed_selection = Some(Rect::new(
+            region.left + dx,
+            region.top + dy,
+            region.right + dx,
+            region.bottom + dy,
+        ));
+        for object in &mut self.objects {
+            object.follow_region(dx, dy);
+        }
+        (dx, dy)
+    }
+
+    /// Moves or resizes the pressed object for the pointer at `pt`; history gets one command
+    /// on release. Returns the area to redraw, `None` while the press is still a click.
+    fn drag_object(&mut self, pt: (i32, i32)) -> Option<Rect> {
+        let drag = self.dragging_object.as_ref()?;
+        if !drag.moved && !exceeds_drag_threshold(drag.last_pos, pt, drag_threshold(self.dpi)) {
+            return None;
+        }
+        let region = self.committed_selection.unwrap_or_default();
+        let object = self
+            .objects
+            .iter_mut()
+            .find(|object| object.id == drag.id)?;
+        let before = object.bounds();
+        match drag.action {
+            DragObjectAction::Move => {
+                let bounds = object.geometry_bounds();
+                object.translate(
+                    move_within(
+                        pt.0 - drag.last_pos.0,
+                        (bounds.left, bounds.right),
+                        (region.left, region.right),
+                    ),
+                    move_within(
+                        pt.1 - drag.last_pos.1,
+                        (bounds.top, bounds.bottom),
+                        (region.top, region.bottom),
+                    ),
+                );
+            }
+            DragObjectAction::Resize(handle, grab) => {
+                // Blur and Redact reach beyond a region that moved away from them; dragging
+                // one edge must not cut off that part.
+                let limit = match &drag.original_kind {
+                    AnnotationKind::Blur { rect, .. } | AnnotationKind::Redact { rect } => {
+                        region.union(rect)
+                    }
+                    _ => region,
+                };
+                let cursor = grabbed_edge(&self.capture, pt, grab);
+                object.resize_from(&drag.original_kind, handle, cursor, limit);
+            }
+        }
+        let dirty = before.union(&object.bounds()).inflate(8, 8);
+        let drag = self.dragging_object.as_mut()?;
+        drag.last_pos = pt;
+        drag.moved = true;
+        Some(dirty)
     }
 
     /// Makes `tool` the active tool. The colour picker remembers the tool it interrupted;
@@ -840,10 +1038,7 @@ impl OverlayState {
     /// was already selected changes like it does when resized: undoable, and the
     /// annotations stay where they are.
     fn select_whole_monitor(&mut self, hwnd: HWND, cursor: (i32, i32)) {
-        if self.mode == OverlayMode::DraggingSelection
-            || self.has_active_gesture()
-            || self.pending_reselect.is_some()
-        {
+        if self.has_active_gesture() {
             return;
         }
         let before = self
@@ -863,16 +1058,37 @@ impl OverlayState {
         }
     }
 
-    /// Drops the selection and every annotation. An active selection is kept as one
-    /// snapshot so Ctrl+Z in `Hovering` can bring the session back.
+    /// Drops the selection and every annotation; Ctrl+Z can bring an active selection back.
     fn discard_session(&mut self) {
+        self.set_session_aside();
+        self.forget_bare_session();
+    }
+
+    /// Forgets the session discarded last when it has no annotations but the one before it
+    /// does, so Ctrl+Z goes straight back to the annotations.
+    fn forget_bare_session(&mut self) {
+        if let [.., earlier, last] = self.discarded_sessions.as_slice()
+            && last.objects.is_empty()
+            && !earlier.objects.is_empty()
+        {
+            self.discarded_sessions.pop();
+        }
+    }
+
+    /// Moves an active selection with everything in it to the discarded sessions and goes
+    /// back to choosing a region.
+    fn set_session_aside(&mut self) {
         if self.mode == OverlayMode::SelectionActive
             && let Some(selection) = self.committed_selection
         {
-            self.discarded_session = Some(DiscardedSession {
+            self.discarded_sessions.push(DiscardedSession {
                 selection,
                 objects: std::mem::take(&mut self.objects),
                 history: std::mem::take(&mut self.history),
+                redaction: self
+                    .recognition
+                    .job
+                    .take_if(|job| job.intent == Intent::RedactSensitive),
             });
         }
         self.leave_color_picker();
@@ -892,14 +1108,20 @@ impl OverlayState {
         self.reselecting = false;
     }
 
+    /// Puts the session discarded last back in place of the current one.
     pub fn restore_discarded_session(&mut self) -> bool {
-        let Some(session) = self.discarded_session.take() else {
+        let Some(session) = self.discarded_sessions.pop() else {
             return false;
         };
         self.mode = OverlayMode::SelectionActive;
         self.committed_selection = Some(session.selection);
         self.objects = session.objects;
         self.history = session.history;
+        // A running redaction belongs to its session: this one's comes back and that of the
+        // session it replaces is dropped.
+        if session.redaction.is_some() || self.is_redacting() {
+            self.recognition.job = session.redaction;
+        }
         self.hover_snap_rect = None;
         self.drag_start = None;
         self.reselecting = false;
@@ -907,12 +1129,47 @@ impl OverlayState {
         true
     }
 
-    /// Starts a new region from `origin`; the previous session stays restorable.
+    /// Starts a new region from `origin`; Esc puts the current session back.
     fn begin_reselect(&mut self, origin: (i32, i32)) {
-        self.discard_session();
+        self.set_session_aside();
         self.mode = OverlayMode::DraggingSelection;
         self.drag_start = Some(origin);
         self.reselecting = true;
+    }
+
+    /// The new region is released: from here on Ctrl+Z puts the previous session back, not Esc.
+    fn finish_reselect(&mut self) {
+        self.reselecting = false;
+        self.forget_bare_session();
+    }
+
+    /// Whether Undo has something to do: a step of this session or, when nothing was changed
+    /// in it, a discarded session to put back. Steps that can be redone keep a session from
+    /// being replaced, because they would be lost with it.
+    fn can_undo(&self) -> bool {
+        self.history.can_undo() || (self.history.is_empty() && !self.discarded_sessions.is_empty())
+    }
+
+    /// Ctrl+Z and the Undo button.
+    fn undo(&mut self) {
+        if !self.history.undo(&mut self.objects) && self.history.is_empty() {
+            self.restore_discarded_session();
+        }
+        self.finish_history_step();
+    }
+
+    /// Ctrl+Y and the Redo button. After a discarded session came back this repeats the steps
+    /// that were undone in it; the region it replaced does not return.
+    fn redo(&mut self) {
+        self.history.redo(&mut self.objects);
+        self.finish_history_step();
+    }
+
+    fn finish_history_step(&mut self) {
+        if let Some(selection) = self.history.take_selection_update() {
+            self.committed_selection = Some(selection);
+        }
+        self.selected_id = None;
     }
 
     pub fn handle_escape_action(&mut self) -> EscapeAction {
@@ -930,9 +1187,7 @@ impl OverlayState {
             OverlayMode::SelectionActive | OverlayMode::DraggingSelection
         ) {
             self.discard_session();
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+            release_mouse();
             EscapeAction::CancelledSelection
         } else {
             EscapeAction::CloseOverlay
@@ -968,7 +1223,7 @@ impl OverlayState {
             fade_started: None,
             pending_reselect: None,
             reselecting: false,
-            discarded_session: None,
+            discarded_sessions: Vec::new(),
             last_down_mode: None,
             toolbar: None,
             hud_rect: None,
@@ -1053,8 +1308,13 @@ impl OverlayState {
         }
     }
 
+    /// Whether the mouse button is held on something that changes with the pointer: a region,
+    /// a shape, an object, the width wheel or the selection in a text box.
     pub fn has_active_gesture(&self) -> bool {
-        self.drawing_shape.is_some()
+        self.mode == OverlayMode::DraggingSelection
+            || self.pending_reselect.is_some()
+            || self.text_dragging
+            || self.drawing_shape.is_some()
             || self.dragging_object.is_some()
             || self.dragging_selection.is_some()
             || self.thickness_drag.is_some()
@@ -1146,6 +1406,18 @@ impl OverlayState {
         if !matches!(item, ToolbarItem::Color | ToolbarItem::TextBackground) {
             self.commit_text(hwnd);
         }
+        if matches!(
+            item,
+            ToolbarItem::Action(
+                ToolbarAction::Copy
+                    | ToolbarAction::Save
+                    | ToolbarAction::Upload
+                    | ToolbarAction::Pin
+            )
+        ) && self.export_blocked(hwnd)
+        {
+            return;
+        }
 
         match item {
             ToolbarItem::Tool(k) => {
@@ -1157,19 +1429,11 @@ impl OverlayState {
                 self.redraw(hwnd);
             }
             ToolbarItem::Action(ToolbarAction::Undo) => {
-                self.history.undo(&mut self.objects);
-                if let Some(selection) = self.history.take_selection_update() {
-                    self.committed_selection = Some(selection);
-                }
-                self.selected_id = None;
+                self.undo();
                 self.redraw(hwnd);
             }
             ToolbarItem::Action(ToolbarAction::Redo) => {
-                self.history.redo(&mut self.objects);
-                if let Some(selection) = self.history.take_selection_update() {
-                    self.committed_selection = Some(selection);
-                }
-                self.selected_id = None;
+                self.redo();
                 self.redraw(hwnd);
             }
             ToolbarItem::Action(ToolbarAction::Save) => match self.save_selection_to_file() {
@@ -1322,6 +1586,11 @@ impl OverlayState {
     }
 
     fn handle_key_down(&mut self, hwnd: HWND, vk: usize, mods: isize) -> LRESULT {
+        // A gesture goes on from the state it started in; an edit underneath it would leave
+        // objects and history apart. Only Esc gets through, which cancels the gesture.
+        if vk != VK_ESCAPE.0 as usize && self.has_active_gesture() {
+            return LRESULT(0);
+        }
         if let Some(digits) = &mut self.thickness_input {
             match vk {
                 value if value == VK_BACK.0 as usize => {
@@ -1513,6 +1782,15 @@ impl OverlayState {
             return LRESULT(0);
         }
 
+        // Copy, Save, Upload and Pin wait for the boxes of an automatic redaction.
+        if self.mode == OverlayMode::SelectionActive
+            && (vk == VK_RETURN.0 as usize
+                || ctrl_down && matches!(vk as u8, b'C' | b'S' | b'T' | b'U'))
+            && self.export_blocked(hwnd)
+        {
+            return LRESULT(0);
+        }
+
         // 3. Save shortcut: Ctrl+S
         if self.mode == OverlayMode::SelectionActive && ctrl_down && vk == 'S' as usize {
             if mods as u32 & windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT.0 != 0 {
@@ -1576,26 +1854,14 @@ impl OverlayState {
 
         // 6. Undo: Ctrl+Z
         if ctrl_down && vk == 'Z' as usize {
-            if self.mode == OverlayMode::Hovering && self.restore_discarded_session() {
-                self.redraw(hwnd);
-                return LRESULT(0);
-            }
-            self.history.undo(&mut self.objects);
-            if let Some(selection) = self.history.take_selection_update() {
-                self.committed_selection = Some(selection);
-            }
-            self.selected_id = None;
+            self.undo();
             self.redraw(hwnd);
             return LRESULT(0);
         }
 
         // 7. Redo: Ctrl+Y
         if ctrl_down && vk == 'Y' as usize {
-            self.history.redo(&mut self.objects);
-            if let Some(selection) = self.history.take_selection_update() {
-                self.committed_selection = Some(selection);
-            }
-            self.selected_id = None;
+            self.redo();
             self.redraw(hwnd);
             return LRESULT(0);
         }
@@ -1644,16 +1910,8 @@ impl OverlayState {
                     self.capture.width,
                     self.capture.height,
                 ));
-                let dx = if bounds.width() <= limit.width() {
-                    dx.clamp(limit.left - bounds.left, limit.right - bounds.right)
-                } else {
-                    0
-                };
-                let dy = if bounds.height() <= limit.height() {
-                    dy.clamp(limit.top - bounds.top, limit.bottom - bounds.bottom)
-                } else {
-                    0
-                };
+                let dx = move_within(dx, (bounds.left, bounds.right), (limit.left, limit.right));
+                let dy = move_within(dy, (bounds.top, bounds.bottom), (limit.top, limit.bottom));
                 if dx == 0 && dy == 0 {
                     return LRESULT(0);
                 }
@@ -1668,28 +1926,22 @@ impl OverlayState {
                     MergeKey::Nudge,
                 );
             } else if let Some(before) = self.committed_selection {
-                let mut after = before;
                 let shift = if ctrl_down {
-                    after.right = (after.right + dx)
-                        .clamp((after.left + 8).min(self.capture.width), self.capture.width);
-                    after.bottom = (after.bottom + dy).clamp(
-                        (after.top + 8).min(self.capture.height),
+                    let mut resized = before;
+                    resized.right = (before.right + dx).clamp(
+                        (before.left + 8).min(self.capture.width),
+                        self.capture.width,
+                    );
+                    resized.bottom = (before.bottom + dy).clamp(
+                        (before.top + 8).min(self.capture.height),
                         self.capture.height,
                     );
+                    self.committed_selection = Some(resized);
                     (0, 0)
                 } else {
-                    let dx = dx.clamp(-before.left, self.capture.width - before.right);
-                    let dy = dy.clamp(-before.top, self.capture.height - before.bottom);
-                    after.left += dx;
-                    after.right += dx;
-                    after.top += dy;
-                    after.bottom += dy;
-                    for object in &mut self.objects {
-                        object.translate(dx, dy);
-                    }
-                    (dx, dy)
+                    self.move_region(before, dx, dy)
                 };
-                if after != before {
+                if let Some(after) = self.committed_selection.filter(|after| *after != before) {
                     self.history.record_merge(
                         EditCommand::Selection {
                             before,
@@ -1698,7 +1950,6 @@ impl OverlayState {
                         },
                         MergeKey::Nudge,
                     );
-                    self.committed_selection = Some(after);
                 }
             }
             self.redraw(hwnd);
@@ -2428,6 +2679,221 @@ mod tests {
         );
     }
 
+    /// A 1600 x 600 capture that starts at x = -200 on the desktop: a 1000 x 600 monitor
+    /// with a 600 x 400 one to its right.
+    fn two_monitor_capture() -> CaptureBuffer {
+        let mut capture = CaptureBuffer::dummy(1600, 600);
+        capture.x = -200;
+        capture.monitors = [Rect::new(-200, 0, 800, 600), Rect::new(800, 0, 1400, 400)]
+            .map(|bounds| crate::capture::Monitor {
+                bounds,
+                primary: bounds.left < 0,
+            })
+            .to_vec();
+        capture
+    }
+
+    #[test]
+    fn a_region_dragged_to_or_from_the_last_pixel_includes_it() {
+        let capture = CaptureBuffer::dummy(800, 600);
+        let region = |start, pt| dragged_region(&capture, start, pt, false);
+        let corner = Rect::new(100, 100, 800, 600);
+        assert_eq!(region((100, 100), (799, 599)), corner);
+        assert_eq!(region((799, 599), (100, 100)), corner);
+        assert_eq!(
+            region((799, 100), (100, 599)),
+            corner,
+            "either end of the drag can be the right or bottom one"
+        );
+        let inside = Rect::new(100, 100, 500, 400);
+        assert_eq!(region((100, 100), (500, 400)), inside);
+        assert_eq!(region((500, 400), (100, 100)), inside);
+        assert_eq!(region((500, 400), (0, 0)), Rect::new(0, 0, 500, 400));
+        assert_eq!(
+            dragged_region(&capture, (700, 100), (799, 150), true),
+            Rect::new(700, 100, 800, 200)
+        );
+    }
+
+    #[test]
+    fn the_last_pixel_is_that_of_the_monitor_the_pointer_cannot_leave() {
+        let capture = two_monitor_capture();
+        let reach = |pt| drag_reach(&capture, (10, 10), pt);
+        assert_eq!(reach((1599, 399)), (1600, 400));
+        // The right monitor continues the row, further down nothing does.
+        assert_eq!(reach((999, 300)), (999, 300));
+        assert_eq!(reach((999, 500)), (1000, 500));
+    }
+
+    #[test]
+    fn a_grabbed_edge_keeps_its_distance_until_the_border_of_the_screen() {
+        let capture = CaptureBuffer::dummy(800, 600);
+        assert_eq!(grabbed_edge(&capture, (400, 300), (3, -2)), (397, 302));
+        assert_eq!(grabbed_edge(&capture, (0, 0), (-2, -4)), (0, 0));
+        assert_eq!(grabbed_edge(&capture, (799, 599), (4, 2)), (800, 600));
+        assert_eq!(grabbed_edge(&capture, (799, 300), (4, 2)), (800, 298));
+    }
+
+    #[test]
+    fn a_move_stops_at_the_limit_and_never_exceeds_what_was_asked_for() {
+        let limit = (0, 100);
+        assert_eq!(move_within(5, (10, 20), limit), 5);
+        assert_eq!(move_within(200, (10, 20), limit), 80);
+        assert_eq!(move_within(-50, (10, 20), limit), -10);
+        // Sticking out on the left: it may come back in, at its own pace.
+        assert_eq!(move_within(0, (-30, 20), limit), 0);
+        assert_eq!(move_within(5, (-30, 20), limit), 5);
+        assert_eq!(move_within(-5, (-30, 20), limit), 0);
+        assert_eq!(move_within(-5, (90, 130), limit), -5);
+        assert_eq!(
+            move_within(7, (-10, 200), limit),
+            0,
+            "longer than the limit"
+        );
+    }
+
+    #[test]
+    fn a_frame_pressed_on_the_last_pixel_of_the_region_includes_it() {
+        let region = Rect::new(100, 100, 300, 200);
+        assert_eq!(
+            dragged_frame((299, 199), (150, 120), false, region),
+            Some(Rect::new(150, 120, 300, 200))
+        );
+        assert_eq!(
+            dragged_frame((299, 199), (250, 180), true, region),
+            Some(Rect::new(250, 150, 300, 200))
+        );
+        assert_eq!(
+            dragged_frame((298, 198), (150, 120), false, region),
+            Some(Rect::new(150, 120, 298, 198))
+        );
+        // Dragged on towards the edge, the press is the left end.
+        assert_eq!(
+            frame_between((299, 150), (300, 180), region),
+            Rect::new(299, 150, 300, 180)
+        );
+    }
+
+    fn redaction(rect: Rect) -> AnnotationKind {
+        AnnotationKind::Redact { rect }
+    }
+
+    #[test]
+    fn redactions_and_blur_stay_put_when_the_region_moves_and_when_the_move_is_cancelled() {
+        let mut state = state_with_rectangle();
+        let region = state.committed_selection().unwrap();
+        let frame = state.objects[0].kind.clone();
+        let fixed = [
+            redaction(Rect::new(200, 200, 300, 220)),
+            AnnotationKind::Blur {
+                rect: Rect::new(120, 300, 180, 340),
+                block_size: DEFAULT_BLUR_BLOCK,
+            },
+        ];
+        for (id, kind) in fixed.iter().enumerate() {
+            state
+                .objects
+                .push(AnnotationObject::new(50 + id, kind.clone()));
+        }
+        let unmoved = |state: &OverlayState| {
+            state.objects[1..]
+                .iter()
+                .map(|object| object.kind.clone())
+                .eq(fixed.iter().cloned())
+        };
+        state.dragging_selection = Some(DragSelectionState::new(
+            region,
+            DragSelectionAction::Move,
+            (200, 200),
+        ));
+        // The left border of the capture is 100 px away and stops the move.
+        assert_eq!(state.move_region(region, -300, 10), (-100, 10));
+        assert_eq!(
+            state.committed_selection(),
+            Some(Rect::new(0, 110, 400, 410))
+        );
+        assert_eq!(
+            state.objects[0].geometry_bounds(),
+            Rect::new(50, 160, 150, 260)
+        );
+        assert!(unmoved(&state));
+
+        assert_eq!(state.handle_escape_action(), EscapeAction::CancelledGesture);
+        assert_eq!(state.committed_selection(), Some(region));
+        assert_eq!(state.objects[0].kind, frame);
+        assert!(unmoved(&state));
+    }
+
+    /// Presses the only object of a state at `press` to do `action`.
+    fn press_object(state: &mut OverlayState, action: DragObjectAction, press: (i32, i32)) {
+        state.dragging_object = Some(DragObjectState {
+            id: state.objects[0].id,
+            action,
+            last_pos: press,
+            moved: false,
+            original_kind: state.objects[0].kind.clone(),
+        });
+    }
+
+    #[test]
+    fn a_pressed_object_moves_once_the_pointer_leaves_the_click_threshold() {
+        let mut state = state_with_rectangle();
+        let (x, y) = drag_threshold(state.dpi);
+        press_object(&mut state, DragObjectAction::Move, (150, 200));
+        assert_eq!(state.drag_object((150 + x, 200 - y)), None);
+        assert_eq!(
+            state.objects[0].geometry_bounds(),
+            Rect::new(150, 150, 250, 250)
+        );
+        // Then it catches up with the pointer, and follows it pixel by pixel.
+        assert!(state.drag_object((150 + x + 1, 200)).is_some());
+        assert_eq!(state.objects[0].geometry_bounds().left, 150 + x + 1);
+        assert!(state.drag_object((151, 200)).is_some());
+        assert_eq!(
+            state.objects[0].geometry_bounds(),
+            Rect::new(151, 150, 251, 250)
+        );
+        state.dragging_object = None;
+        assert_eq!(state.drag_object((300, 300)), None);
+    }
+
+    #[test]
+    fn an_object_that_sticks_out_of_the_region_is_not_pulled_in() {
+        let mut state = state_with_rectangle();
+        state.committed_selection = Some(Rect::new(200, 100, 500, 400));
+        press_object(&mut state, DragObjectAction::Move, (250, 200));
+        assert!(state.drag_object((250, 220)).is_some());
+        assert_eq!(
+            state.objects[0].geometry_bounds(),
+            Rect::new(150, 170, 250, 270),
+            "straight down, although 50 px stick out on the left"
+        );
+    }
+
+    #[test]
+    fn resizing_a_redaction_keeps_the_part_outside_the_region() {
+        let mut state = state_with_rectangle();
+        state.committed_selection = Some(Rect::new(200, 100, 500, 400));
+        state.objects[0].kind = redaction(Rect::new(150, 150, 250, 250));
+        let grip = DragObjectAction::Resize(AnnotationResizeHandle::BottomRight, (3, 3));
+        press_object(&mut state, grip, (253, 253));
+        assert_eq!(state.drag_object((254, 254)), None, "still a click");
+        assert!(state.drag_object((303, 303)).is_some());
+        assert_eq!(
+            state.objects[0].kind,
+            redaction(Rect::new(150, 150, 300, 300))
+        );
+        // Any other drawing is cut to what will be exported.
+        let mut state = state_with_rectangle();
+        state.committed_selection = Some(Rect::new(200, 100, 500, 400));
+        press_object(&mut state, grip, (253, 253));
+        assert!(state.drag_object((303, 303)).is_some());
+        assert_eq!(
+            state.objects[0].geometry_bounds(),
+            Rect::new(200, 150, 300, 300)
+        );
+    }
+
     #[test]
     fn escape_cancels_a_shape_without_touching_the_session() {
         let mut state = state_with_rectangle();
@@ -2449,6 +2915,7 @@ mod tests {
             id,
             action: DragObjectAction::Move,
             last_pos: (0, 0),
+            moved: true,
             original_kind: original_kind.clone(),
         });
         assert_eq!(state.handle_escape_action(), EscapeAction::CancelledGesture);
@@ -2547,6 +3014,105 @@ mod tests {
         assert_eq!(state.mode(), OverlayMode::SelectionActive);
         assert_eq!(state.committed_selection(), Some(original));
         assert_eq!(state.object_count(), 1);
+    }
+
+    const OTHER_REGION: Rect = Rect::new(550, 450, 700, 550);
+
+    /// Releases a new region, as dragging outside the current one does.
+    fn drag_new_region(state: &mut OverlayState, region: Rect) {
+        state.begin_reselect((region.left, region.top));
+        state.finish_reselect();
+        state.set_selection_active(region);
+    }
+
+    #[test]
+    fn undo_puts_back_the_session_a_new_region_discarded() {
+        let mut state = state_with_rectangle();
+        let original = state.committed_selection();
+        // An undone step of the first session, to be redone after it came back.
+        state.add_test_rectangle(Rect::new(300, 300, 340, 340));
+        state.undo();
+        assert_eq!(state.object_count(), 1);
+        drag_new_region(&mut state, OTHER_REGION);
+        assert_eq!(state.object_count(), 0);
+        assert!(state.can_undo());
+
+        state.undo();
+        assert_eq!(state.mode(), OverlayMode::SelectionActive);
+        assert_eq!(state.committed_selection(), original);
+        assert_eq!(state.object_count(), 1);
+        // Redo goes on in the session that came back; the newer region does not return.
+        state.redo();
+        assert_eq!(state.committed_selection(), original);
+        assert_eq!(state.object_count(), 2);
+        state.undo();
+        state.undo();
+        assert_eq!(state.object_count(), 0);
+        assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn a_new_region_with_steps_of_its_own_is_not_replaced_by_undo() {
+        let mut state = state_with_rectangle();
+        let original = state.committed_selection();
+        drag_new_region(&mut state, OTHER_REGION);
+        state.add_test_rectangle(Rect::new(560, 460, 600, 500));
+        state.undo();
+        assert_eq!(state.object_count(), 0);
+        // One press too many must not lose what can still be redone.
+        assert!(!state.can_undo());
+        state.undo();
+        assert_eq!(state.committed_selection(), Some(OTHER_REGION));
+        state.redo();
+        assert_eq!(state.object_count(), 1);
+        // Esc and Ctrl+Z go back one session at a time.
+        state.discard_session();
+        state.undo();
+        assert_eq!(state.committed_selection(), Some(OTHER_REGION));
+        assert_eq!(state.discarded_sessions.len(), 1);
+        assert!(state.restore_discarded_session());
+        assert_eq!(state.committed_selection(), original);
+    }
+
+    #[test]
+    fn a_region_without_drawings_does_not_bury_a_discarded_one_that_has_some() {
+        let mut state = state_with_rectangle();
+        let original = state.committed_selection();
+        drag_new_region(&mut state, OTHER_REGION);
+        // Moving the region makes history but no drawings.
+        let (dx, dy) = state.move_region(OTHER_REGION, 5, 0);
+        state.history.record(EditCommand::Selection {
+            before: OTHER_REGION,
+            after: state.committed_selection().unwrap(),
+            shift: (dx, dy),
+        });
+        assert_eq!(
+            state.handle_escape_action(),
+            EscapeAction::CancelledSelection
+        );
+        state.undo();
+        assert_eq!(state.committed_selection(), original);
+        assert_eq!(state.object_count(), 1);
+
+        // Two regions in a row: the first new one is forgotten once the second is released.
+        drag_new_region(&mut state, OTHER_REGION);
+        drag_new_region(&mut state, Rect::new(10, 10, 60, 60));
+        state.undo();
+        assert_eq!(state.committed_selection(), original);
+        assert_eq!(state.object_count(), 1);
+    }
+
+    #[test]
+    fn escape_during_a_new_region_puts_a_region_without_drawings_back_too() {
+        let mut state = state_with_rectangle();
+        let original = state.committed_selection();
+        drag_new_region(&mut state, OTHER_REGION);
+        state.begin_reselect((10, 10));
+        assert_eq!(state.handle_escape_action(), EscapeAction::CancelledGesture);
+        assert_eq!(state.committed_selection(), Some(OTHER_REGION));
+        assert_eq!(state.object_count(), 0);
+        state.undo();
+        assert_eq!(state.committed_selection(), original);
     }
 
     #[test]

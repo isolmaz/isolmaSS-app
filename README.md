@@ -67,14 +67,14 @@ Press **V**, click any drawing, then drag it, drag its handles or press Delete. 
 
 ## Hide sensitive details
 
-Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels with solid ones and is applied last, so nothing shows through in the exported image.
+Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels with solid ones and is applied last, so nothing shows through in the exported image. Redact and Blur boxes stay on the pixels they cover when you move the selection.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/redact-dark.gif">
   <img src="docs/media/redact-light.gif" alt="Ctrl+Shift+R covering the email and phone, redacting the API key and blurring the message">
 </picture>
 
-**Ctrl+Shift+R** finds email addresses and phone numbers in the selection and covers each with a Redact box, as one undo step. It errs on the side of privacy and also covers other long digit sequences that look like phone numbers, such as order numbers; Ctrl+Z undoes it, or delete a single box. Check the result: text recognition can miss what it cannot read.
+**Ctrl+Shift+R** finds email addresses and phone numbers in the selection and covers each with a Redact box, as one undo step. It errs on the side of privacy and also covers other long digit sequences that look like phone numbers, such as order numbers; Ctrl+Z undoes it, or delete a single box. Copy, Save, Upload and Pin are refused until it has finished. Check the result: text recognition can miss what it cannot read.
 
 ## Copy text from an image
 
