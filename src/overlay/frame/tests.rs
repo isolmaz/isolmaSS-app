@@ -587,7 +587,16 @@ fn text_with_marks_may_draw_anywhere_in_the_region() {
             },
         )
     };
-    assert_eq!(object_area(&text("a\u{301}"), REGION), REGION);
+    // One mark of every block that has some.
+    for marked in [
+        "a\u{301}",
+        "a\u{1ab0}",
+        "a\u{1dc4}",
+        "a\u{20d7}",
+        "a\u{fe20}",
+    ] {
+        assert_eq!(object_area(&text(marked), REGION), REGION, "{marked:?}");
+    }
     let plain = object_area(&text("Çığ é"), REGION);
     assert!(plain.height() < 100, "{plain:?}");
     let mut edit = TextEditState::new((200, 200), "a\u{301}".to_owned(), RED, 22, None);
@@ -640,7 +649,7 @@ fn chrome_is_shown(state: &OverlayState) -> bool {
         .filter(|layer| {
             matches!(
                 layer.look,
-                Look::Toolbar(..) | Look::Readout(..) | Look::Notice(_)
+                Look::Toolbar(..) | Look::Readout(..) | Look::Notice(..)
             )
         })
         .count();

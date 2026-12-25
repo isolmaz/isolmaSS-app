@@ -17,22 +17,42 @@ pub struct Limit {
     range: (u64, u64),
 }
 
-const fn limit(field: &'static str, unit: u64, min: u64, max: u64) -> Limit {
-    Limit {
-        field,
-        unit,
-        range: (min, max),
-    }
-}
-
 pub const LIMITS: [Limit; 7] = [
-    limit("max_active", 1, 1, 5000),
-    limit("daily_upload_limit", 1, 1, 1000),
-    limit("daily_view_limit", 1, 1, 20_000),
-    limit("max_image_bytes", 1024 * 1024, 1024, 10 * 1024 * 1024),
-    limit("max_storage_bytes", 1_000_000, 1_048_576, 800_000_000),
-    limit("retention_days", 1, 1, 3650),
-    limit("warning_percent", 1, 1, 100),
+    Limit {
+        field: "max_active",
+        unit: 1,
+        range: (1, 5000),
+    },
+    Limit {
+        field: "daily_upload_limit",
+        unit: 1,
+        range: (1, 1000),
+    },
+    Limit {
+        field: "daily_view_limit",
+        unit: 1,
+        range: (1, 20_000),
+    },
+    Limit {
+        field: "max_image_bytes",
+        unit: 1024 * 1024,
+        range: (1024, 10 * 1024 * 1024),
+    },
+    Limit {
+        field: "max_storage_bytes",
+        unit: 1_000_000,
+        range: (1_048_576, 800_000_000),
+    },
+    Limit {
+        field: "retention_days",
+        unit: 1,
+        range: (1, 3650),
+    },
+    Limit {
+        field: "warning_percent",
+        unit: 1,
+        range: (1, 100),
+    },
 ];
 
 pub fn limit_labels() -> [&'static str; LIMITS.len()] {

@@ -113,10 +113,7 @@ impl OverlayState {
     }
 
     /// The notice is an amber card with ink text, the look of a primary button.
-    pub(super) fn render_notice(&self) {
-        let (Some(text), Some(bounds)) = (self.notice_text(), self.notice_rect) else {
-            return;
-        };
+    pub(super) fn render_notice(&self, text: &str, bounds: Rect) {
         let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
         let tokens = crate::theme::tokens();
         crate::drawing::elevation(

@@ -193,6 +193,15 @@ fn a_manual_request_is_refused_while_a_download_runs() {
 }
 
 #[test]
+fn an_automatic_check_does_not_displace_a_finished_download() {
+    let _state = exclusive();
+    set_pending(Event::Downloaded(Ok(PathBuf::from("setup.exe"))));
+    assert!(start(true, true, Box::new(nothing)));
+    wait_until_idle();
+    assert!(matches!(pending(), Some(Event::Downloaded(Ok(_)))));
+}
+
+#[test]
 fn a_manual_result_replaces_a_pending_automatic_one() {
     let _state = exclusive();
     set_pending(nothing());

@@ -94,11 +94,9 @@ mod tests {
 
     #[test]
     fn ordinary_windows_never_query_alpha() {
-        assert!(!is_invisible_to_input(0, || unreachable!()));
-        assert!(!is_invisible_to_input(
-            WS_EX_TOOLWINDOW.0,
-            || unreachable!()
-        ));
+        for style in [0, WS_EX_TOOLWINDOW.0] {
+            assert!(!is_invisible_to_input(style, || unreachable!()));
+        }
     }
 
     #[test]

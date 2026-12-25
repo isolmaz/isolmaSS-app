@@ -1118,6 +1118,11 @@ fn after_a_display_went_away_the_window_goes_where_the_region_is_seen() {
     assert_eq!(editor.state.committed_selection(), Some(region));
     assert_eq!(settled(&mut editor), (-480, 3360));
 
+    // The region is back before the window has gone anywhere.
+    editor.state.step_back(window);
+    editor.ctrl('Z');
+    assert_eq!(settled(&mut editor), (-480, 3360));
+
     // A new region is drawn where it is seen, so the window neither moves under the pointer nor
     // afterwards.
     editor.press((700, 100));

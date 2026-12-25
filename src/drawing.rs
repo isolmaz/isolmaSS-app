@@ -131,13 +131,8 @@ fn with_object<T>(
     }
     impl Drop for Selection {
         fn drop(&mut self) {
-            // A failed SelectObject leaves the DC unchanged and returns an
-            // invalid sentinel; restoring that sentinel would corrupt the DC.
-            if !self.previous.is_invalid() {
-                unsafe {
-                    SelectObject(self.hdc, self.previous);
-                }
-            }
+            // A failed selection returned an invalid handle and left the DC unchanged.
+            select_if_valid(self.hdc, self.previous);
         }
     }
     let previous = select_if_valid(hdc, object);
@@ -664,11 +659,12 @@ fn smooth_stroke(
         }
         GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
         GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
-        let mut drawn = false;
+        // A failed creation leaves a null path or pen, which every call below rejects with an
+        // error status instead of drawing; false then asks for the GDI fallback.
         let mut path = std::ptr::null_mut();
-        // A failed creation leaves a null path, which every call below rejects with an
-        // error status instead of drawing; `drawn` then stays false for the GDI fallback.
-        let created = GdipCreatePath(FillModeAlternate, &mut path) == Ok;
+        let has_path = GdipCreatePath(FillModeAlternate, &mut path) == Ok;
+        let mut pen = std::ptr::null_mut();
+        let has_pen = GdipCreatePen1(argb(color), width as f32, UnitPixel, &mut pen) == Ok;
         // The pen is centred on the path, so the path runs half a stroke
         // inside the frame.
         let half = width as f32 / 2.0;
@@ -686,19 +682,15 @@ fn smooth_stroke(
             GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
             GdipClosePathFigure(path);
         }
-        let mut pen = std::ptr::null_mut();
-        if GdipCreatePen1(argb(color), width as f32, UnitPixel, &mut pen) == Ok {
-            if d >= w.max(h) {
-                // GDI+ draws a circle as short lines, whose miter joins stick out of the frame.
-                GdipSetPenLineJoin(pen, LineJoinRound);
-            }
-            GdipDrawPath(graphics, pen, path);
-            GdipDeletePen(pen);
-            drawn = created;
+        if d >= w.max(h) {
+            // GDI+ draws a circle as short lines, whose miter joins stick out of the frame.
+            GdipSetPenLineJoin(pen, LineJoinRound);
         }
+        GdipDrawPath(graphics, pen, path);
+        GdipDeletePen(pen);
         GdipDeletePath(path);
         GdipDeleteGraphics(graphics);
-        drawn
+        has_path && has_pen
     }
 }
 

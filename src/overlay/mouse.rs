@@ -42,6 +42,38 @@ fn resized_region(
     resized
 }
 
+/// Continues the shape being drawn to `pt`; it stays inside the exported `region`.
+fn drag_shape(
+    shape: &mut InProgressDrawing,
+    capture: &CaptureBuffer,
+    region: Rect,
+    pt: (i32, i32),
+    shift: bool,
+) {
+    match shape {
+        InProgressDrawing::Rectangle { start, current }
+        | InProgressDrawing::Ellipse { start, current }
+        | InProgressDrawing::Blur { start, current, .. } => {
+            let pt = drag_reach(capture, *start, pt);
+            *current = frame_drag_end(*start, pt, shift, region);
+        }
+        InProgressDrawing::Arrow { start, current }
+        | InProgressDrawing::Line { start, current } => {
+            *current = segment_drag_end(*start, pt, shift, region);
+        }
+        InProgressDrawing::Pen { points } => {
+            let pt = clamp_point(pt, pixel_bounds(region));
+            if points.len() < 32_768
+                && points
+                    .last()
+                    .is_none_or(|last| (last.0 - pt.0).abs() + (last.1 - pt.1).abs() >= 2)
+            {
+                points.push(pt);
+            }
+        }
+    }
+}
+
 impl OverlayState {
     /// The pointer shape at `pt`.
     pub(super) fn cursor_at(&self, pt: (i32, i32)) -> PCWSTR {
@@ -124,14 +156,18 @@ impl OverlayState {
     fn drag_in_session(&mut self, hwnd: HWND, pt: (i32, i32), shift: bool) {
         if self.thickness_drag.is_some() {
             self.drag_thickness(hwnd, pt);
-        } else if let Some(drag) = self.dragging_selection.take() {
-            self.drag_region(hwnd, drag, pt);
+        } else if let Some(region) = self.committed_selection
+            && let Some(drag) = self.dragging_selection.take()
+        {
+            self.drag_region(hwnd, region, drag, pt);
         } else if self.dragging_object.is_some() {
             if self.drag_object(pt).is_some() {
                 self.redraw(hwnd);
             }
-        } else if self.drawing_shape.is_some() {
-            self.drag_shape(hwnd, pt, shift);
+        } else if let Some(shape) = &mut self.drawing_shape {
+            let region = self.committed_selection.unwrap_or_default();
+            drag_shape(shape, &self.capture, region, pt, shift);
+            self.redraw(hwnd);
         } else if self.text_dragging {
             self.drag_text(hwnd, pt);
         } else if self.toolbar.as_mut().is_some_and(|tb| tb.update_hover(pt)) {
@@ -141,37 +177,37 @@ impl OverlayState {
 
     /// Scrolls the line-width wheel: dragging it up brings the thicker rows to the middle.
     fn drag_thickness(&mut self, hwnd: HWND, pt: (i32, i32)) {
-        if let Some(drag) = &mut self.thickness_drag {
+        let row = self
+            .toolbar
+            .as_ref()
+            .map_or(1, |toolbar| toolbar.wheel_row_height());
+        let value = self.thickness_drag.as_mut().and_then(|drag| {
             let rise = drag.start_y - pt.1;
-            let row = self
-                .toolbar
-                .as_ref()
-                .map_or(1, |toolbar| toolbar.wheel_row_height());
             drag.moved |= rise.abs() > row / 4;
             let value = (drag.start_value + rise / row).clamp(1, 64);
-            if drag.moved && value != self.active_thickness {
-                if let Some(digits) = &mut self.thickness_input {
-                    digits.clear();
-                }
-                self.change_thickness(value, false);
-                self.redraw(hwnd);
+            drag.moved.then_some(value)
+        });
+        if let Some(value) = value
+            && value != self.active_thickness
+        {
+            if let Some(digits) = &mut self.thickness_input {
+                digits.clear();
             }
+            self.change_thickness(value, false);
+            self.redraw(hwnd);
         }
     }
 
-    /// Moves or resizes the finished region and goes on with `drag`.
-    fn drag_region(&mut self, hwnd: HWND, drag: DragSelectionState, pt: (i32, i32)) {
-        if let Some(region) = self.committed_selection {
-            match drag.action {
-                DragSelectionAction::Move => {
-                    let (dx, dy) = (pt.0 - drag.last_pos.0, pt.1 - drag.last_pos.1);
-                    self.move_region(region, dx, dy, &drag.covered);
-                }
-                DragSelectionAction::Resize(zone) => {
-                    let edge = grabbed_edge(&self.capture, pt, drag.grab);
-                    self.committed_selection =
-                        Some(resized_region(&self.capture, region, zone, edge));
-                }
+    /// Moves or resizes the finished `region` and goes on with `drag`.
+    fn drag_region(&mut self, hwnd: HWND, region: Rect, drag: DragSelectionState, pt: (i32, i32)) {
+        match drag.action {
+            DragSelectionAction::Move => {
+                let (dx, dy) = (pt.0 - drag.last_pos.0, pt.1 - drag.last_pos.1);
+                self.move_region(region, dx, dy, &drag.covered);
+            }
+            DragSelectionAction::Resize(zone) => {
+                let edge = grabbed_edge(&self.capture, pt, drag.grab);
+                self.committed_selection = Some(resized_region(&self.capture, region, zone, edge));
             }
         }
         self.dragging_selection = Some(DragSelectionState {
@@ -181,45 +217,15 @@ impl OverlayState {
         self.redraw(hwnd);
     }
 
-    /// Continues the shape being drawn; it stays inside the exported region.
-    fn drag_shape(&mut self, hwnd: HWND, pt: (i32, i32), shift: bool) {
-        let region = self.committed_selection.unwrap_or_default();
-        if let Some(shape) = &mut self.drawing_shape {
-            match shape {
-                InProgressDrawing::Rectangle { start, current }
-                | InProgressDrawing::Ellipse { start, current }
-                | InProgressDrawing::Blur { start, current, .. } => {
-                    let pt = drag_reach(&self.capture, *start, pt);
-                    *current = frame_drag_end(*start, pt, shift, region);
-                }
-                InProgressDrawing::Arrow { start, current }
-                | InProgressDrawing::Line { start, current } => {
-                    *current = segment_drag_end(*start, pt, shift, region);
-                }
-                InProgressDrawing::Pen { points } => {
-                    let pt = clamp_point(pt, pixel_bounds(region));
-                    if points.len() < 32_768
-                        && points
-                            .last()
-                            .is_none_or(|last| (last.0 - pt.0).abs() + (last.1 - pt.1).abs() >= 2)
-                    {
-                        points.push(pt);
-                    }
-                }
-            }
-            self.redraw(hwnd);
-        }
-    }
-
     /// Extends the selection in the text box to `pt`.
     fn drag_text(&mut self, hwnd: HWND, pt: (i32, i32)) {
-        if let Some(edit) = &mut self.text_edit {
-            let at = edit.caret_at(pt);
-            if at != edit.caret {
-                edit.move_to(at, true);
-                start_caret_timer(hwnd);
-                self.redraw(hwnd);
-            }
+        if let Some(edit) = &mut self.text_edit
+            && let at = edit.caret_at(pt)
+            && at != edit.caret
+        {
+            edit.move_to(at, true);
+            start_caret_timer(hwnd);
+            self.redraw(hwnd);
         }
     }
 
@@ -521,14 +527,13 @@ impl OverlayState {
     /// a region that is too small lead back to choosing one.
     fn release_new_region(&mut self, hwnd: HWND, pt: (i32, i32), shift: bool) {
         self.finish_reselect();
-        if let Some(start) = self.drag_start.take() {
-            let region = if exceeds_drag_threshold(start, pt, drag_threshold(self.dpi)) {
-                dragged_region(&self.capture, start, pt, shift)
-            } else {
-                self.snap_at(pt).unwrap_or_default()
-            };
-            self.commit_selection(hwnd, region);
-        }
+        let dragged = self
+            .drag_start
+            .take()
+            .filter(|&start| exceeds_drag_threshold(start, pt, drag_threshold(self.dpi)))
+            .map(|start| dragged_region(&self.capture, start, pt, shift));
+        let region = dragged.or_else(|| self.snap_at(pt)).unwrap_or_default();
+        self.commit_selection(hwnd, region);
     }
 
     /// Ends the gesture in the finished selection; history gets one step for it.
