@@ -13,7 +13,10 @@ use std::path::PathBuf;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 mod window;
-pub use window::{close_all, save, saving, show, take_failed_save, wait_until_closed};
+pub use window::{
+    close_all, close_shown, focus_next, save, saving, show, shown_count, take_failed_save,
+    wait_until_closed,
+};
 
 /// Zoom limits and the levels the wheel steps through, in percent.
 const ZOOM_STEPS: [u32; 12] = [25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400];
@@ -86,9 +89,20 @@ impl FailureReport {
     }
 }
 
-/// Width of the amber border: one pixel at 96 DPI, scaled with the display.
-fn border_width(dpi: u32) -> i32 {
-    (dpi as i32 / 96).max(1)
+/// Width of the amber border: one pixel at 96 DPI, scaled with the display, and three times
+/// that around the pin with the keyboard focus.
+fn border_width(dpi: u32, focused: bool) -> i32 {
+    (dpi as i32 / 96).max(1) * if focused { 3 } else { 1 }
+}
+
+/// The pin that takes the keyboard next: the one opened after `last`, which had it last. The
+/// first one follows the newest, and a pin that is closed.
+fn next_pin(shown: &[isize], last: isize) -> Option<isize> {
+    let after = shown
+        .iter()
+        .position(|pin| *pin == last)
+        .map_or(0, |at| at + 1);
+    shown.get(after).or(shown.first()).copied()
 }
 
 /// `len` pixels at `zoom` percent, never less than one.
@@ -142,6 +156,9 @@ pub struct PinView {
     /// Screen position of the zoomed image's top-left corner.
     origin: (i32, i32),
     zoom: u32,
+    dpi: u32,
+    /// Whether the pin has the keyboard focus.
+    focused: bool,
     border: i32,
 }
 
@@ -152,13 +169,23 @@ impl PinView {
             image: (selection.width(), selection.height()),
             origin: (selection.left, selection.top),
             zoom: 100,
-            border: border_width(dpi),
+            dpi,
+            focused: false,
+            border: border_width(dpi, false),
         }
     }
 
     /// The pin moved to a display of another `dpi`: only the border changes.
     pub fn set_dpi(&mut self, dpi: u32) {
-        self.border = border_width(dpi);
+        self.dpi = dpi;
+        self.border = border_width(dpi, self.focused);
+    }
+
+    /// The pin got or lost the keyboard focus, which its border shows; the image stays where it
+    /// is.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        self.border = border_width(self.dpi, focused);
     }
 
     /// The window is now at `corner`, the screen position of its top-left corner.
@@ -321,6 +348,36 @@ mod tests {
         assert_eq!(border(192), 2);
         assert_eq!(border(288), 3);
         assert_eq!(border(48), 1, "never thinner than a pixel");
+    }
+
+    #[test]
+    fn the_keyboard_focus_thickens_the_border_around_an_image_that_stays() {
+        let screen_image = |pin: &PinView| {
+            let (window, image) = (pin.window_rect(), pin.image_rect());
+            (window.left + image.left, window.top + image.top)
+        };
+        let mut pin = view();
+        pin.set_focused(true);
+        assert_eq!(pin.window_rect(), Rect::new(97, 47, 303, 253));
+        assert_eq!(screen_image(&pin), (100, 50));
+        // A display of another scale keeps the pin marked.
+        pin.set_dpi(192);
+        assert_eq!(pin.border, 6);
+        pin.set_focused(false);
+        assert_eq!(pin.border, 2);
+        assert_eq!(screen_image(&pin), (100, 50));
+    }
+
+    #[test]
+    fn the_keyboard_goes_from_pin_to_pin_and_around() {
+        let shown = [11, 22, 33];
+        assert_eq!(next_pin(&shown, 0), Some(11), "no pin had it yet");
+        assert_eq!(next_pin(&shown, 11), Some(22));
+        assert_eq!(next_pin(&shown, 22), Some(33));
+        assert_eq!(next_pin(&shown, 33), Some(11));
+        assert_eq!(next_pin(&[11, 33], 22), Some(11), "the last one was closed");
+        assert_eq!(next_pin(&[11], 11), Some(11));
+        assert_eq!(next_pin(&[], 11), None);
     }
 
     #[test]

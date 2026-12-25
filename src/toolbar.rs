@@ -28,6 +28,8 @@ pub enum ToolbarAction {
     RedactSensitive,
     /// Selects the whole monitor; listed in the command menu and bound to Ctrl+A only.
     SelectMonitor,
+    /// Opens the command menu, as F10 does.
+    AllCommands,
     Settings,
     Cancel,
 }
@@ -42,6 +44,16 @@ pub const MORE_TOOLS: [ToolKind; 8] = [
     ToolKind::Blur,
     ToolKind::Redact,
     ToolKind::ColorPicker,
+];
+
+/// The commands at the end of the action bar, left to right.
+const ACTION_BAR: [ToolbarAction; 6] = [
+    ToolbarAction::Save,
+    ToolbarAction::Copy,
+    ToolbarAction::Upload,
+    ToolbarAction::AllCommands,
+    ToolbarAction::Settings,
+    ToolbarAction::Cancel,
 ];
 
 fn is_more_tool(item: ToolbarItem) -> bool {
@@ -63,7 +75,7 @@ pub enum ToolbarItem {
     TextBackground,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolbarButton {
     pub item: ToolbarItem,
     pub rect: Rect,
@@ -72,6 +84,16 @@ pub struct ToolbarButton {
     pub is_checked: bool,
 }
 
+/// The label that names the button under the pointer.
+struct Tooltip {
+    text: &'static str,
+    keys: Option<&'static str>,
+    /// Width of `text`; the keys follow it.
+    text_width: i32,
+    bounds: Rect,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Toolbar {
     pub tool_bounds: Rect,
     pub action_bounds: Rect,
@@ -174,7 +196,9 @@ impl Toolbar {
         } else {
             0
         };
-        let action_width = pad * 2 + style_width + 5 * action_button + 4 * action_gap;
+        let action_count = ACTION_BAR.len() as i32;
+        let action_width =
+            pad * 2 + style_width + action_count * action_button + (action_count - 1) * action_gap;
         let action_height = scale(Self::ACTION_HEIGHT);
         let safe = Rect::new(
             viewport.left + outer_pad,
@@ -307,14 +331,31 @@ impl Toolbar {
             None
         };
 
-        let (tool_bounds, action_bounds) = outside.or(beside).or(inside).unwrap_or_else(|| {
-            // A tiny selection cannot contain the editor. Keep the complete L bounded to
-            // the selected monitor's work area rather than leaking onto another monitor.
-            make_l(true, true, safe.right, safe.bottom - action_height)
-        });
+        // A selection as wide as the work area leaves no room for the rail beside it, but often
+        // enough above or below: the whole L goes there, its bar next to the selection and its
+        // right side as far right as the work area allows.
+        let flush_right = (selection.right + gap + tool_width)
+            .clamp((safe.left + action_width).min(safe.right), safe.right);
+        let flush = [
+            (true, selection.top - gap - action_height),
+            (false, selection.bottom + gap + action_height),
+        ]
+        .into_iter()
+        .map(|(rail_on_top, y)| make_l(true, rail_on_top, flush_right, y))
+        .find(|(tool, action)| contains(safe, *tool) && contains(safe, *action));
+
+        let (tool_bounds, action_bounds) =
+            outside.or(beside).or(inside).or(flush).unwrap_or_else(|| {
+                // Nothing keeps the selection free. Keep the complete L bounded to the selected
+                // monitor's work area rather than leaking onto another monitor.
+                make_l(true, true, safe.right, safe.bottom - action_height)
+            });
 
         let mut buttons = Vec::with_capacity(
-            visible_count as usize + usize::from(show_color) + usize::from(show_thickness) + 5,
+            visible_count as usize
+                + usize::from(show_color)
+                + usize::from(show_thickness)
+                + ACTION_BAR.len(),
         );
         // The main column stays on the selection's side, so the chevron does not move
         // sideways when the rail grows a second column; it keeps its row too while the rail
@@ -385,13 +426,7 @@ impl Toolbar {
             });
             x += action_button + section_gap;
         }
-        for action in [
-            ToolbarAction::Save,
-            ToolbarAction::Copy,
-            ToolbarAction::Upload,
-            ToolbarAction::Settings,
-            ToolbarAction::Cancel,
-        ] {
+        for action in ACTION_BAR {
             buttons.push(ToolbarButton {
                 item: ToolbarItem::Action(action),
                 rect: Rect::new(x, item_y, x + action_button, item_y + action_button),
@@ -766,6 +801,7 @@ impl Toolbar {
                         ToolbarAction::CopyText => 0xe8d2,
                         ToolbarAction::RedactSensitive => 0xe73b,
                         ToolbarAction::SelectMonitor => 0xe7f4,
+                        ToolbarAction::AllCommands => 0xe712,
                         ToolbarAction::Settings => 0xe713,
                         ToolbarAction::Cancel => 0xe711,
                     };
@@ -773,82 +809,57 @@ impl Toolbar {
                 }
             }
         }
-        if let Some(item) = self.hovered_item
-            && let Some(button) = self.buttons.iter().find(|button| button.item == item)
-        {
-            let tip = match item {
-                ToolbarItem::Tool(ToolKind::Select) => crate::i18n::t("Select and move"),
-                ToolbarItem::Tool(ToolKind::Rectangle) => crate::i18n::t("Frame"),
-                ToolbarItem::Tool(ToolKind::Arrow) => crate::i18n::t("Arrow"),
-                ToolbarItem::Tool(ToolKind::Ellipse) => crate::i18n::t("Ellipse"),
-                ToolbarItem::Tool(ToolKind::Line) => crate::i18n::t("Line"),
-                ToolbarItem::Tool(ToolKind::Pen) => crate::i18n::t("Pen"),
-                ToolbarItem::Tool(ToolKind::Highlight) => crate::i18n::t("Highlighter"),
-                ToolbarItem::Tool(ToolKind::Step) => crate::i18n::t("Numbered steps"),
-                ToolbarItem::Tool(ToolKind::Text) => crate::i18n::t("Text"),
-                ToolbarItem::Tool(ToolKind::Blur) => crate::i18n::t("Blur"),
-                ToolbarItem::Tool(ToolKind::Redact) => crate::i18n::t("Redact"),
-                ToolbarItem::Tool(ToolKind::ColorPicker) => crate::i18n::t("Pick color"),
-                ToolbarItem::MoreTools if self.expanded => crate::i18n::t("Hide more tools"),
-                ToolbarItem::MoreTools => crate::i18n::t("More tools"),
-                ToolbarItem::Action(ToolbarAction::Undo) => crate::i18n::t("Undo"),
-                ToolbarItem::Action(ToolbarAction::Redo) => crate::i18n::t("Redo"),
-                ToolbarItem::Action(ToolbarAction::Save) => crate::i18n::t("Save"),
-                ToolbarItem::Action(ToolbarAction::SaveAs) => crate::i18n::t("Save as…"),
-                ToolbarItem::Action(ToolbarAction::Copy) => crate::i18n::t("Copy"),
-                ToolbarItem::Action(ToolbarAction::Upload) => crate::i18n::t("Upload"),
-                ToolbarItem::Action(ToolbarAction::UploadOptions) => {
-                    crate::i18n::t("Upload with password or expiry…")
-                }
-                ToolbarItem::Action(ToolbarAction::Pin) => crate::i18n::t("Pin to screen"),
-                ToolbarItem::Action(ToolbarAction::CopyText) => crate::i18n::t("Copy text"),
-                ToolbarItem::Action(ToolbarAction::RedactSensitive) => {
-                    crate::i18n::t("Redact emails and phone numbers")
-                }
-                ToolbarItem::Action(ToolbarAction::SelectMonitor) => {
-                    crate::i18n::t("Select the whole monitor")
-                }
-                ToolbarItem::Action(ToolbarAction::Settings) => crate::i18n::t("Settings"),
-                ToolbarItem::Action(ToolbarAction::Cancel) => crate::i18n::t("Cancel"),
-                ToolbarItem::Color => crate::i18n::t("Color"),
-                ToolbarItem::Thickness => crate::i18n::t("Line width"),
-                ToolbarItem::TextBackground => crate::i18n::t("Text background"),
-                // The wheel rows already show their value.
-                ToolbarItem::ThicknessOption(_) => return,
-            };
-            let keys = shortcut(item);
-            let size = scale(13);
-            let pad = scale(10);
-            let split = scale(8);
-            // `label` draws with a negative (character-height) size; measure the same way.
-            let tip_width = crate::drawing::measure_text(tip, -size).0;
-            let keys_width = keys.map_or(0, |keys| {
-                crate::drawing::measure_text(keys, -size).0 + split
-            });
-            let width = (tip_width + keys_width + pad * 2)
-                .min((self.viewport.width() - scale(4) * 2).max(1));
-            let bounds = self.tooltip_bounds(button.rect, width, scale(30));
-            elevation(hdc, bounds, scale(RADIUS_OVERLAY), self.dpi);
+        if let Some(tip) = self.tooltip() {
+            let size = scale(TOOLTIP_TEXT);
+            elevation(hdc, tip.bounds, scale(RADIUS_OVERLAY), self.dpi);
             rounded(
                 hdc,
-                bounds,
+                tip.bounds,
                 corner(RADIUS_OVERLAY),
                 tokens.card,
                 tokens.stroke,
             );
-            let inner = Rect::new(
-                bounds.left + pad,
-                bounds.top,
-                bounds.right - pad,
-                bounds.bottom,
-            );
-            label(hdc, inner, tip, size, tokens.text, false);
-            if let Some(keys) = keys {
-                let left = (inner.left + tip_width + split).min(inner.right);
+            let inner = tip.bounds.inflate(-scale(TOOLTIP_PAD), 0);
+            label(hdc, inner, tip.text, size, tokens.text, false);
+            if let Some(keys) = tip.keys {
+                let left = (inner.left + tip.text_width + scale(TOOLTIP_SPLIT)).min(inner.right);
                 let rect = Rect::new(left, inner.top, inner.right, inner.bottom);
                 label(hdc, rect, keys, size, tokens.text_secondary, false);
             }
         }
+    }
+
+    /// The tooltip of the button under the pointer.
+    fn tooltip(&self) -> Option<Tooltip> {
+        let item = self.hovered_item?;
+        let button = self.buttons.iter().find(|button| button.item == item)?;
+        let text = tooltip_text(item, self.expanded)?;
+        let keys = shortcut(item);
+        let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
+        // `label` draws with a negative (character-height) size; measure the same way.
+        let width_of = |text: &str| crate::drawing::measure_text(text, -scale(TOOLTIP_TEXT)).0;
+        let text_width = width_of(text);
+        let keys_width = keys.map_or(0, |keys| width_of(keys) + scale(TOOLTIP_SPLIT));
+        let width = (text_width + keys_width + scale(TOOLTIP_PAD) * 2)
+            .min((self.viewport.width() - scale(4) * 2).max(1));
+        Some(Tooltip {
+            text,
+            keys,
+            text_width,
+            bounds: self.tooltip_bounds(button.rect, width, scale(30)),
+        })
+    }
+
+    /// The area [`render`](Self::render) draws in, shadows and the tooltip included.
+    pub fn painted_area(&self) -> Rect {
+        let tooltip = self.tooltip().map(|tip| tip.bounds);
+        [Some(self.tool_bounds), Some(self.action_bounds)]
+            .into_iter()
+            .chain([self.wheel_bounds, tooltip])
+            .flatten()
+            .fold(Rect::default(), |area, panel| {
+                area.union(&crate::drawing::elevation_extent(panel, self.dpi))
+            })
     }
 
     /// Where the tooltip for the button at `anchor` opens. Rail buttons get it beside the
@@ -902,6 +913,57 @@ impl Toolbar {
     }
 }
 
+/// Size of the tooltip text and the air on either side of it, in 96-DPI pixels.
+const TOOLTIP_TEXT: i32 = 13;
+const TOOLTIP_PAD: i32 = 10;
+/// Air between the name of a button and its keys.
+const TOOLTIP_SPLIT: i32 = 8;
+
+/// The name of a button in its tooltip.
+fn tooltip_text(item: ToolbarItem, expanded: bool) -> Option<&'static str> {
+    Some(match item {
+        ToolbarItem::Tool(ToolKind::Select) => crate::i18n::t("Select and move"),
+        ToolbarItem::Tool(ToolKind::Rectangle) => crate::i18n::t("Frame"),
+        ToolbarItem::Tool(ToolKind::Arrow) => crate::i18n::t("Arrow"),
+        ToolbarItem::Tool(ToolKind::Ellipse) => crate::i18n::t("Ellipse"),
+        ToolbarItem::Tool(ToolKind::Line) => crate::i18n::t("Line"),
+        ToolbarItem::Tool(ToolKind::Pen) => crate::i18n::t("Pen"),
+        ToolbarItem::Tool(ToolKind::Highlight) => crate::i18n::t("Highlighter"),
+        ToolbarItem::Tool(ToolKind::Step) => crate::i18n::t("Numbered steps"),
+        ToolbarItem::Tool(ToolKind::Text) => crate::i18n::t("Text"),
+        ToolbarItem::Tool(ToolKind::Blur) => crate::i18n::t("Blur"),
+        ToolbarItem::Tool(ToolKind::Redact) => crate::i18n::t("Redact"),
+        ToolbarItem::Tool(ToolKind::ColorPicker) => crate::i18n::t("Pick color"),
+        ToolbarItem::MoreTools if expanded => crate::i18n::t("Hide more tools"),
+        ToolbarItem::MoreTools => crate::i18n::t("More tools"),
+        ToolbarItem::Action(ToolbarAction::Undo) => crate::i18n::t("Undo"),
+        ToolbarItem::Action(ToolbarAction::Redo) => crate::i18n::t("Redo"),
+        ToolbarItem::Action(ToolbarAction::Save) => crate::i18n::t("Save"),
+        ToolbarItem::Action(ToolbarAction::SaveAs) => crate::i18n::t("Save as…"),
+        ToolbarItem::Action(ToolbarAction::Copy) => crate::i18n::t("Copy"),
+        ToolbarItem::Action(ToolbarAction::Upload) => crate::i18n::t("Upload"),
+        ToolbarItem::Action(ToolbarAction::UploadOptions) => {
+            crate::i18n::t("Upload with password or expiry…")
+        }
+        ToolbarItem::Action(ToolbarAction::Pin) => crate::i18n::t("Pin to screen"),
+        ToolbarItem::Action(ToolbarAction::CopyText) => crate::i18n::t("Copy text"),
+        ToolbarItem::Action(ToolbarAction::RedactSensitive) => {
+            crate::i18n::t("Redact emails and phone numbers")
+        }
+        ToolbarItem::Action(ToolbarAction::SelectMonitor) => {
+            crate::i18n::t("Select the whole monitor")
+        }
+        ToolbarItem::Action(ToolbarAction::AllCommands) => crate::i18n::t("All commands"),
+        ToolbarItem::Action(ToolbarAction::Settings) => crate::i18n::t("Settings"),
+        ToolbarItem::Action(ToolbarAction::Cancel) => crate::i18n::t("Cancel"),
+        ToolbarItem::Color => crate::i18n::t("Color"),
+        ToolbarItem::Thickness => crate::i18n::t("Line width"),
+        ToolbarItem::TextBackground => crate::i18n::t("Text background"),
+        // The wheel rows already show their value.
+        ToolbarItem::ThicknessOption(_) => return None,
+    })
+}
+
 /// The keyboard shortcut shown after a toolbar tooltip. Key names are not translated.
 /// Every entry is handled by the editor's key handling in `overlay.rs`.
 fn shortcut(item: ToolbarItem) -> Option<&'static str> {
@@ -928,6 +990,7 @@ fn shortcut(item: ToolbarItem) -> Option<&'static str> {
         ToolbarItem::Action(ToolbarAction::CopyText) => "Ctrl+Shift+C",
         ToolbarItem::Action(ToolbarAction::RedactSensitive) => "Ctrl+Shift+R",
         ToolbarItem::Action(ToolbarAction::SelectMonitor) => "Ctrl+A",
+        ToolbarItem::Action(ToolbarAction::AllCommands) => "F10",
         ToolbarItem::Action(ToolbarAction::Settings) => "Ctrl+,",
         ToolbarItem::Action(ToolbarAction::Cancel) => "Esc",
         ToolbarItem::TextBackground => "Ctrl+B",
@@ -1096,6 +1159,9 @@ fn build_command_menu(buttons: &[ToolbarButton]) -> windows::core::Result<Option
             }
             ToolbarItem::Action(ToolbarAction::SelectMonitor) => {
                 crate::i18n::t("Select the whole monitor").to_owned()
+            }
+            ToolbarItem::Action(ToolbarAction::AllCommands) => {
+                crate::i18n::t("All commands").to_owned()
             }
             ToolbarItem::Action(ToolbarAction::Settings) => crate::i18n::t("Settings").to_owned(),
             ToolbarItem::Action(ToolbarAction::Cancel) => crate::i18n::t("Cancel").to_owned(),
@@ -1339,6 +1405,107 @@ mod tests {
         assert_exact_l_corner(&toolbar);
         assert_in_viewport(toolbar.tool_bounds, viewport);
         assert_in_viewport(toolbar.action_bounds, viewport);
+    }
+
+    #[test]
+    fn a_selection_across_the_bottom_gets_the_l_above_it() {
+        let viewport = Rect::new(0, 0, 1920, 1040);
+        let selection = Rect::new(0, 790, 1920, 1040);
+        let toolbar = layout(selection, viewport);
+        assert_eq!(
+            toolbar.action_bounds.bottom,
+            selection.top - Toolbar::GAP,
+            "the bar is next to the selection"
+        );
+        for panel in [toolbar.tool_bounds, toolbar.action_bounds] {
+            assert!(!panel.intersects(&selection), "{panel:?}");
+            assert_eq!(panel.right, viewport.right - Toolbar::OUTER_PAD);
+            assert_in_viewport(panel, viewport);
+        }
+        assert_exact_l_corner(&toolbar);
+    }
+
+    #[test]
+    fn a_selection_across_the_top_gets_the_l_below_it() {
+        let viewport = Rect::new(1920, 0, 3840, 1040);
+        let selection = Rect::new(1920, 0, 3840, 200);
+        let toolbar = layout(selection, viewport);
+        assert_eq!(
+            toolbar.action_bounds.top,
+            selection.bottom + Toolbar::GAP,
+            "the bar is next to the selection"
+        );
+        for panel in [toolbar.tool_bounds, toolbar.action_bounds] {
+            assert!(!panel.intersects(&selection), "{panel:?}");
+            assert_eq!(panel.right, viewport.right - Toolbar::OUTER_PAD);
+            assert_in_viewport(panel, viewport);
+        }
+        assert_exact_l_corner(&toolbar);
+    }
+
+    #[test]
+    fn with_room_on_both_sides_the_l_prefers_the_place_above() {
+        let viewport = Rect::new(0, 0, 1920, 1200);
+        let selection = Rect::new(0, 480, 1920, 720);
+        let toolbar = layout(selection, viewport);
+        assert!(toolbar.action_bounds.bottom <= selection.top);
+        assert!(toolbar.tool_bounds.bottom <= selection.top);
+    }
+
+    #[test]
+    fn a_small_selection_in_the_top_corner_gets_the_l_right_below_it() {
+        let viewport = Rect::new(0, 0, 1920, 1040);
+        for selection in [Rect::new(0, 0, 60, 40), Rect::new(1860, 0, 1920, 40)] {
+            let toolbar = layout(selection, viewport);
+            assert_eq!(
+                toolbar.action_bounds.top,
+                selection.bottom + Toolbar::GAP,
+                "{selection:?}"
+            );
+            assert!(
+                toolbar.action_bounds.left <= selection.right + Toolbar::GAP + 60
+                    && toolbar.action_bounds.right >= selection.left,
+                "{:?} is near {selection:?}",
+                toolbar.action_bounds
+            );
+            assert_in_viewport(toolbar.tool_bounds, viewport);
+            assert_in_viewport(toolbar.action_bounds, viewport);
+            assert_exact_l_corner(&toolbar);
+        }
+    }
+
+    #[test]
+    fn a_selection_that_leaves_no_room_anywhere_gets_the_l_in_the_corner() {
+        let viewport = Rect::new(0, 0, 1920, 600);
+        // Too low for the L inside, too high for it above or below.
+        let toolbar = layout(Rect::new(0, 200, 1920, 440), viewport);
+        assert_eq!(
+            toolbar.action_bounds.bottom,
+            viewport.bottom - Toolbar::OUTER_PAD
+        );
+        assert_eq!(
+            toolbar.action_bounds.right,
+            viewport.right - Toolbar::OUTER_PAD
+        );
+        assert_exact_l_corner(&toolbar);
+    }
+
+    #[test]
+    fn the_action_bar_has_a_button_for_every_command() {
+        let toolbar = layout(Rect::new(200, 100, 800, 600), Rect::new(0, 0, 1920, 1040));
+        let button = toolbar
+            .buttons
+            .iter()
+            .find(|button| button.item == ToolbarItem::Action(ToolbarAction::AllCommands))
+            .expect("the button is always shown");
+        assert!(button.is_enabled);
+        assert!(
+            button.rect.left >= toolbar.action_bounds.left
+                && button.rect.right <= toolbar.action_bounds.right,
+            "{:?}",
+            button.rect
+        );
+        assert_eq!(shortcut(button.item), Some("F10"));
     }
 
     #[test]

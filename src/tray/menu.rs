@@ -19,6 +19,8 @@ const RECENT_FIRST: usize = 104;
 const CAPTURE_LAST_REGION: usize = 109;
 const COPY_LAST_LINK: usize = 110;
 const RETRY_UPLOAD: usize = 111;
+const FOCUS_PIN: usize = 112;
+const CLOSE_PINS: usize = 113;
 const EXIT: usize = 200;
 
 struct PopupMenu(HMENU);
@@ -54,6 +56,20 @@ fn upload_items(link: Option<&str>, failed: bool) -> Vec<(usize, &'static str)> 
     items
 }
 
+/// The commands for the `shown` pins on the screen, which have no taskbar button: the keyboard
+/// route to each of them, and a way to close them all.
+fn pin_items(shown: usize) -> Vec<(usize, &'static str)> {
+    let focus = match shown {
+        0 => return Vec::new(),
+        1 => crate::i18n::t("Go to the &pin"),
+        _ => crate::i18n::t("Go to the next &pin"),
+    };
+    vec![
+        (FOCUS_PIN, focus),
+        (CLOSE_PINS, crate::i18n::t("Close &all pins")),
+    ]
+}
+
 fn append(menu: HMENU, id: usize, text: &str, flags: MENU_ITEM_FLAGS) -> Result<()> {
     let label: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe { AppendMenuW(menu, flags, id, PCWSTR(label.as_ptr())) }
@@ -83,6 +99,9 @@ pub(super) fn show(
     )?;
     let last_link = crate::upload::last_link();
     for (id, label) in upload_items(last_link.as_deref(), crate::toast::has_failed_upload()) {
+        append(menu.0, id, label, MF_STRING)?;
+    }
+    for (id, label) in pin_items(crate::pin::shown_count()) {
         append(menu.0, id, label, MF_STRING)?;
     }
     append(menu.0, SETTINGS, crate::i18n::t("&Settings"), MF_STRING)?;
@@ -160,6 +179,14 @@ pub(super) fn show(
             crate::toast::retry_failed_upload();
             None
         }
+        FOCUS_PIN => {
+            crate::pin::focus_next();
+            None
+        }
+        CLOSE_PINS => {
+            crate::pin::close_shown();
+            None
+        }
         SETTINGS => Some(TrayCommand::Settings),
         OPEN_FOLDER => Some(TrayCommand::OpenFolder),
         CHECK_UPDATES => Some(TrayCommand::CheckUpdates),
@@ -195,5 +222,17 @@ mod tests {
         assert_eq!(ids(link, false), [COPY_LAST_LINK]);
         assert_eq!(ids(None, true), [RETRY_UPLOAD]);
         assert_eq!(ids(link, true), [COPY_LAST_LINK, RETRY_UPLOAD]);
+    }
+
+    #[test]
+    fn pin_items_appear_only_while_there_are_pins() {
+        let ids = |shown| pin_items(shown).into_iter().map(|(id, _)| id);
+        assert!(pin_items(0).is_empty());
+        for shown in [1, 2, 7] {
+            assert!(ids(shown).eq([FOCUS_PIN, CLOSE_PINS]), "{shown} pins");
+        }
+        // With several the command says that it goes on to another one.
+        assert_ne!(pin_items(1)[0].1, pin_items(2)[0].1);
+        assert_eq!(pin_items(2)[0].1, pin_items(7)[0].1);
     }
 }

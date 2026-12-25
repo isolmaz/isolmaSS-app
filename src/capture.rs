@@ -128,6 +128,18 @@ impl Rect {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    /// The pixels the two rectangles share; empty when there are none.
+    pub fn intersection(&self, other: &Self) -> Self {
+        let left = self.left.max(other.left);
+        let top = self.top.max(other.top);
+        Self {
+            left,
+            top,
+            right: self.right.min(other.right).max(left),
+            bottom: self.bottom.min(other.bottom).max(top),
+        }
+    }
+
     /// Whether the two rectangles share at least one pixel.
     pub fn intersects(&self, other: &Self) -> bool {
         !self.is_empty()
@@ -728,14 +740,20 @@ impl CaptureBuffer {
         )
     }
 
-    /// The colour of the original capture at (`x`, `y`) as `#RRGGBB`; `None` outside it.
-    pub fn color_hex_at(&self, x: i32, y: i32) -> Option<String> {
+    /// The colour of the original capture at (`x`, `y`), opaque; `None` outside it.
+    pub fn color_at(&self, x: i32, y: i32) -> Option<[u8; 4]> {
         if !(0..self.width).contains(&x) || !(0..self.height).contains(&y) {
             return None;
         }
         let offset = (y as usize * self.width as usize + x as usize) * 4;
         let pixel = self.original.get(offset..offset + 4)?;
-        Some(format!("#{:02X}{:02X}{:02X}", pixel[2], pixel[1], pixel[0]))
+        Some([pixel[0], pixel[1], pixel[2], 255])
+    }
+
+    /// [`color_at`](Self::color_at) as `#RRGGBB`.
+    pub fn color_hex_at(&self, x: i32, y: i32) -> Option<String> {
+        let [blue, green, red, _] = self.color_at(x, y)?;
+        Some(format!("#{red:02X}{green:02X}{blue:02X}"))
     }
 
     /// Pre-renders a dimmed version of the original BGRA pixel buffer.
@@ -790,7 +808,8 @@ impl CaptureBuffer {
         Self::copy_rect(target, self.width, self.height, rect, &self.original);
     }
 
-    /// Draws a crisp 1px or 2px rectangle border directly onto the 32-bit BGRA buffer.
+    /// Draws a crisp 1px or 2px rectangle border directly onto the 32-bit BGRA buffer, as far
+    /// as it lies inside `clip`.
     pub fn draw_border(
         target: &mut [u8],
         width: i32,
@@ -798,54 +817,27 @@ impl CaptureBuffer {
         rect: &Rect,
         color_bgra: [u8; 4],
         thickness: i32,
+        clip: &Rect,
     ) {
         if rect.is_empty() || thickness <= 0 || width <= 0 || height <= 0 {
             return;
         }
 
         let clamped = rect.clamp(width, height);
-        if clamped.is_empty() {
-            return;
-        }
-
         let t = thickness.min(clamped.width()).min(clamped.height());
-        let stride = width as usize * 4;
-
-        // Every border pixel lies inside `clamped`, which is inside the buffer's
-        // `width` x `height`; only a `target` shorter than that needs a guard.
-        let fill_pixel = |target: &mut [u8], x: i32, y: i32| {
-            let offset = (y as usize * stride) + (x as usize * 4);
-            if offset + 4 <= target.len() {
-                target[offset..offset + 4].copy_from_slice(&color_bgra);
-            }
-        };
-
-        // Top horizontal border (full width)
-        for y in clamped.top..(clamped.top + t) {
-            for x in clamped.left..clamped.right {
-                fill_pixel(target, x, y);
-            }
-        }
-
-        // Bottom horizontal border (full width)
-        for y in (clamped.bottom - t)..clamped.bottom {
-            for x in clamped.left..clamped.right {
-                fill_pixel(target, x, y);
-            }
-        }
-
-        // Left vertical border (between top and bottom borders)
-        for y in (clamped.top + t)..(clamped.bottom - t) {
-            for x in clamped.left..(clamped.left + t) {
-                fill_pixel(target, x, y);
-            }
-        }
-
-        // Right vertical border (between top and bottom borders)
-        for y in (clamped.top + t)..(clamped.bottom - t) {
-            for x in (clamped.right - t)..clamped.right {
-                fill_pixel(target, x, y);
-            }
+        let Rect {
+            left,
+            top,
+            right,
+            bottom,
+        } = clamped;
+        for strip in [
+            Rect::new(left, top, right, top + t),
+            Rect::new(left, bottom - t, right, bottom),
+            Rect::new(left, top + t, left + t, bottom - t),
+            Rect::new(right - t, top + t, right, bottom - t),
+        ] {
+            Self::fill_rect(target, width, height, &strip.intersection(clip), color_bgra);
         }
     }
 
@@ -879,6 +871,7 @@ impl CaptureBuffer {
     /// Outer border: dark outline, `(dpi / 96).max(1)` px, outside the accent ring.
     /// Handles: white squares, `8 * dpi / 96` px (at least 8) with a dark border,
     /// centred on the accent ring's outer edge.
+    /// Only the pixels inside `clip` are drawn.
     pub fn draw_contrast_selection(
         target: &mut [u8],
         width: i32,
@@ -886,6 +879,7 @@ impl CaptureBuffer {
         rect: &Rect,
         accent_bgra: [u8; 4],
         dpi: u32,
+        clip: &Rect,
     ) {
         if rect.is_empty() || width <= 0 || height <= 0 {
             return;
@@ -899,8 +893,8 @@ impl CaptureBuffer {
 
         // 1. Dual-tone selection rectangle: dark outline around the accent frame.
         let outer = frame.inflate(outline, outline);
-        Self::draw_border(target, width, height, &outer, dark_border, outline);
-        Self::draw_border(target, width, height, &frame, accent_bgra, thickness);
+        Self::draw_border(target, width, height, &outer, dark_border, outline, clip);
+        Self::draw_border(target, width, height, &frame, accent_bgra, thickness, clip);
 
         // Four corners and four edge midpoints share the hit-test geometry.
         let half_h = (4 * dpi / 96).max(4) as i32;
@@ -919,8 +913,22 @@ impl CaptureBuffer {
 
         for (cx, cy) in handles {
             let handle_rect = Rect::new(cx - half_h, cy - half_h, cx + half_h, cy + half_h);
-            Self::fill_rect(target, width, height, &handle_rect, handle_fill);
-            Self::draw_border(target, width, height, &handle_rect, dark_border, outline);
+            Self::fill_rect(
+                target,
+                width,
+                height,
+                &handle_rect.intersection(clip),
+                handle_fill,
+            );
+            Self::draw_border(
+                target,
+                width,
+                height,
+                &handle_rect,
+                dark_border,
+                outline,
+                clip,
+            );
         }
     }
 }
@@ -928,6 +936,9 @@ impl CaptureBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No clipping at all.
+    const EVERYWHERE: Rect = Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
     use windows::Win32::Foundation::{COLORREF, ERROR_INVALID_HANDLE, SetLastError};
     use windows::Win32::Graphics::Gdi::SetPixel;
 
@@ -994,11 +1005,55 @@ mod tests {
             &rect,
             [246, 130, 59, 255],
             96,
+            &EVERYWHERE,
         );
 
         // The grip is centred on the frame's outer corner (8, 8), not on the selection's.
         let offset = (8 * 100 + 8) * 4;
         assert_eq!(&buffer[offset..offset + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_frame_drawn_piece_by_piece_is_the_frame_drawn_at_once() {
+        let accent = [11, 158, 245, 255];
+        for rect in [Rect::new(60, 60, 140, 120), Rect::new(0, 0, 200, 130)] {
+            let frame = |buffer: &mut [u8], clip: Rect| {
+                CaptureBuffer::draw_contrast_selection(buffer, 200, 200, &rect, accent, 96, &clip);
+            };
+            let mut whole = vec![0u8; 200 * 200 * 4];
+            frame(&mut whole, EVERYWHERE);
+            let mut pieces = vec![0u8; 200 * 200 * 4];
+            for y in (0..200).step_by(23) {
+                for x in (0..200).step_by(31) {
+                    let clip = Rect::new(x, y, x + 31, y + 23);
+                    let before = pieces.clone();
+                    frame(&mut pieces, clip);
+                    for (index, (now, then)) in pieces
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(before.as_chunks::<4>().0)
+                        .enumerate()
+                    {
+                        let at = (index as i32 % 200, index as i32 / 200);
+                        assert!(now == then || clip.contains(at.0, at.1), "{at:?} {clip:?}");
+                    }
+                }
+            }
+            assert!(whole == pieces, "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn the_intersection_of_two_rectangles_is_what_both_cover() {
+        let a = Rect::new(0, 0, 10, 10);
+        assert_eq!(
+            a.intersection(&Rect::new(5, 6, 15, 15)),
+            Rect::new(5, 6, 10, 10)
+        );
+        assert_eq!(a.intersection(&a), a);
+        assert!(a.intersection(&Rect::new(20, 20, 30, 30)).is_empty());
+        assert!(a.intersection(&Rect::new(10, 0, 20, 10)).is_empty());
     }
 
     #[test]
@@ -1025,7 +1080,15 @@ mod tests {
         for dpi in [96, 192] {
             let mut buffer = vec![0u8; 200 * 200 * 4];
             let rect = Rect::new(60, 60, 140, 120);
-            CaptureBuffer::draw_contrast_selection(&mut buffer, 200, 200, &rect, accent, dpi);
+            CaptureBuffer::draw_contrast_selection(
+                &mut buffer,
+                200,
+                200,
+                &rect,
+                accent,
+                dpi,
+                &EVERYWHERE,
+            );
             let thickness = Rect::selection_frame_thickness(dpi);
             let pixel =
                 |x: i32, y: i32| buffer[(y as usize * 200 + x as usize) * 4..][..4].to_vec();
@@ -1057,7 +1120,15 @@ mod tests {
         let accent = [246, 130, 59, 255];
         let mut buffer = vec![0u8; 100 * 100 * 4];
         let full = Rect::new(0, 0, 100, 100);
-        CaptureBuffer::draw_contrast_selection(&mut buffer, 100, 100, &full, accent, 96);
+        CaptureBuffer::draw_contrast_selection(
+            &mut buffer,
+            100,
+            100,
+            &full,
+            accent,
+            96,
+            &EVERYWHERE,
+        );
         // Ring sides that fall outside the buffer are clamped onto its outermost
         // pixels; the probes sit between the grips.
         for (x, y) in [(0, 20), (99, 20), (20, 0), (20, 99)] {
@@ -1071,7 +1142,15 @@ mod tests {
         let mut buffer = vec![0u8; 200 * 200 * 4];
         let rect = Rect::new(60, 60, 140, 120);
         let accent = [246, 130, 59, 255];
-        CaptureBuffer::draw_contrast_selection(&mut buffer, 200, 200, &rect, accent, dpi);
+        CaptureBuffer::draw_contrast_selection(
+            &mut buffer,
+            200,
+            200,
+            &rect,
+            accent,
+            dpi,
+            &EVERYWHERE,
+        );
         let frame = rect.selection_frame(dpi);
         let middle_x = frame.left + frame.width() / 2;
         let middle_y = frame.top + frame.height() / 2;
@@ -1107,6 +1186,7 @@ mod tests {
             &rect,
             [246, 130, 59, 255],
             192,
+            &EVERYWHERE,
         );
 
         // The top-left grip is centred on the frame's outer corner (26, 26); its top
@@ -1126,7 +1206,15 @@ mod tests {
         for (dpi, outline, frame) in [(96, 1, 2), (192, 2, 4)] {
             let mut buffer = vec![0u8; 200 * 200 * 4];
             let rect = Rect::new(30, 30, 90, 90);
-            CaptureBuffer::draw_contrast_selection(&mut buffer, 200, 200, &rect, accent, dpi);
+            CaptureBuffer::draw_contrast_selection(
+                &mut buffer,
+                200,
+                200,
+                &rect,
+                accent,
+                dpi,
+                &EVERYWHERE,
+            );
 
             // Row 45 crosses only the left edge, between the grips.
             // The ring lies outside the selection; its first selected pixel stays untouched.
@@ -1316,7 +1404,15 @@ mod tests {
     fn border_and_fill_cover_exactly_their_pixels() {
         let accent = [1, 2, 3, 255];
         let mut buffer = vec![0u8; 10 * 10 * 4];
-        CaptureBuffer::draw_border(&mut buffer, 10, 10, &Rect::new(2, 2, 8, 8), accent, 2);
+        CaptureBuffer::draw_border(
+            &mut buffer,
+            10,
+            10,
+            &Rect::new(2, 2, 8, 8),
+            accent,
+            2,
+            &EVERYWHERE,
+        );
         for y in 0..10 {
             for x in 0..10 {
                 let on_ring = (2..8).contains(&x)
@@ -1342,7 +1438,15 @@ mod tests {
     fn a_border_thicker_than_its_rect_fills_it_and_one_off_the_buffer_is_cut() {
         let accent = [1, 2, 3, 255];
         let mut buffer = vec![0u8; 10 * 10 * 4];
-        CaptureBuffer::draw_border(&mut buffer, 10, 10, &Rect::new(2, 2, 5, 4), accent, 9);
+        CaptureBuffer::draw_border(
+            &mut buffer,
+            10,
+            10,
+            &Rect::new(2, 2, 5, 4),
+            accent,
+            9,
+            &EVERYWHERE,
+        );
         for y in 0..10 {
             for x in 0..10 {
                 let inside = (2..5).contains(&x) && (2..4).contains(&y);
@@ -1353,7 +1457,15 @@ mod tests {
 
         // A frame hanging over the buffer is drawn on its outermost pixels.
         let mut buffer = vec![0u8; 10 * 10 * 4];
-        CaptureBuffer::draw_border(&mut buffer, 10, 10, &Rect::new(6, 6, 14, 14), accent, 1);
+        CaptureBuffer::draw_border(
+            &mut buffer,
+            10,
+            10,
+            &Rect::new(6, 6, 14, 14),
+            accent,
+            1,
+            &EVERYWHERE,
+        );
         assert_eq!(at(&buffer, 10, 6, 8), accent);
         assert_eq!(at(&buffer, 10, 8, 6), accent);
         assert_eq!(at(&buffer, 10, 9, 9), accent);
@@ -1377,7 +1489,15 @@ mod tests {
             (off_buffer, 1, 10, 10),
         ] {
             let mut buffer = untouched.clone();
-            CaptureBuffer::draw_border(&mut buffer, width, height, &rect, accent, thickness);
+            CaptureBuffer::draw_border(
+                &mut buffer,
+                width,
+                height,
+                &rect,
+                accent,
+                thickness,
+                &EVERYWHERE,
+            );
             assert_eq!(buffer, untouched, "{rect:?} {thickness} {width}x{height}");
         }
         for (rect, width, height) in [
@@ -1392,7 +1512,15 @@ mod tests {
         }
         let mut buffer = untouched.clone();
         for (rect, width, height) in [(empty, 10, 10), (full, 0, 10), (full, 10, 0)] {
-            CaptureBuffer::draw_contrast_selection(&mut buffer, width, height, &rect, accent, 96);
+            CaptureBuffer::draw_contrast_selection(
+                &mut buffer,
+                width,
+                height,
+                &rect,
+                accent,
+                96,
+                &EVERYWHERE,
+            );
         }
         assert_eq!(buffer, untouched);
     }
@@ -1403,7 +1531,7 @@ mod tests {
         let full = Rect::new(0, 0, 10, 10);
         // The buffer holds only the first two of the ten rows.
         let mut short = vec![0u8; 10 * 2 * 4];
-        CaptureBuffer::draw_border(&mut short, 10, 10, &full, accent, 1);
+        CaptureBuffer::draw_border(&mut short, 10, 10, &full, accent, 1, &EVERYWHERE);
         for x in 0..10 {
             assert_eq!(at(&short, 10, x, 0), accent, "top row {x}");
             let on_side = x == 0 || x == 9;

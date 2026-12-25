@@ -3,6 +3,7 @@
 use super::mouse::message_point;
 use super::*;
 use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::Accessibility::{IAccPropServices, LiveSetting_Property_GUID};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
     WM_ACTIVATE, WM_DISPLAYCHANGE, WM_NCDESTROY,
@@ -45,6 +46,26 @@ fn take_focus(hwnd: HWND) {
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
+    }
+}
+
+thread_local! {
+    /// What makes the editor window a live region, whose name screen readers read when it
+    /// changes; taken away before the window goes.
+    pub(super) static LIVE_REGION: std::cell::Cell<Option<IAccPropServices>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn end_live_region(hwnd: HWND) {
+    if let Some(services) = LIVE_REGION.take() {
+        unsafe {
+            let _ = services.ClearHwndProps(
+                hwnd,
+                OBJID_CLIENT.0 as u32,
+                CHILDID_SELF,
+                &[LiveSetting_Property_GUID],
+            );
+        }
     }
 }
 
@@ -313,6 +334,19 @@ fn paint(hwnd: HWND, state: &mut OverlayState) {
         state.composite_scene();
         state.scene_dirty = false;
     }
+    let unshown = std::mem::take(&mut state.unshown);
+    if !unshown.is_empty() {
+        let changed = WIN_RECT {
+            left: unshown.left,
+            top: unshown.top,
+            right: unshown.right,
+            bottom: unshown.bottom,
+        };
+        // `BeginPaint` adds it to what other windows uncovered.
+        unsafe {
+            let _ = InvalidateRect(hwnd, Some(&changed), false);
+        }
+    }
     let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
     let width = ps.rcPaint.right - ps.rcPaint.left;
@@ -428,7 +462,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                 CARET_TIMER => {
                     if let Some(edit) = &mut state.text_edit {
                         edit.caret_visible = !edit.caret_visible;
-                        state.redraw_chrome(hwnd);
+                        state.redraw(hwnd);
                     }
                 }
                 FADE_TIMER => state.advance_fade(hwnd),
@@ -528,6 +562,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
         WM_DESTROY => {
             unregister_overlay();
             set_overlay_ime_composing(false);
+            end_live_region(hwnd);
         }
         WM_NCDESTROY => {
             unsafe {

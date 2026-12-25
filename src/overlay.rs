@@ -1,6 +1,6 @@
 use crate::annotation::{
     AnnotationKind, AnnotationObject, AnnotationResizeHandle, EditCommand, HistoryManager,
-    MergeKey, ToolKind, render_pen_preview, snap_angle_45, snap_square,
+    MergeKey, ToolKind, snap_angle_45, snap_square,
 };
 use crate::capture::{CaptureBuffer, Rect, SelectionHitZone};
 use crate::clipboard::copy_image;
@@ -11,7 +11,7 @@ use crate::hotkey::{
 use crate::ocr::Intent;
 use crate::save::Destination;
 use crate::settings::{SaveFormat, Settings, show_settings_dialog};
-use crate::toolbar::{MORE_TOOLS, Toolbar, ToolbarAction, ToolbarItem};
+use crate::toolbar::{MORE_TOOLS, Toolbar, ToolbarAction, ToolbarButton, ToolbarItem};
 use crate::window_snap::{WindowInfo, get_visible_windows, snap_area};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -22,28 +22,32 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GdiFlush, GetDC,
-    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, IntersectClipRect, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, RGBQUAD, ReleaseDC, RestoreDC, SRCCOPY,
-    SaveDC, ScreenToClient, SelectObject,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, HRGN, IntersectClipRect, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, RDW_INTERNALPAINT, RGBQUAD,
+    RedrawWindow, ReleaseDC, RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject,
 };
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_CONTROL, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_ESCAPE, VK_OEM_COMMA, VK_RETURN, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_OEM_COMMA, VK_RETURN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCaretBlinkTime,
-    GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LWA_ALPHA, LoadCursorW,
-    MA_ACTIVATE, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    CHILDID_SELF, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EVENT_OBJECT_LIVEREGIONCHANGED, GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos,
+    GetWindowLongPtrW, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
+    OBJID_CLIENT, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_SHOW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
+mod frame;
+mod magnifier;
 mod mouse;
 mod recognition;
 mod render;
@@ -153,6 +157,33 @@ fn post_request(hwnd: HWND, message: u32) {
     }
 }
 
+/// Names the editor window `text`. Screen readers read the name when the window gets the
+/// focus.
+fn name_window(hwnd: HWND, text: &str) {
+    unsafe {
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(text));
+    }
+}
+
+/// The name of the editor window while it has nothing to say.
+fn editor_name() -> &'static str {
+    crate::i18n::t("Screenshot editor. F10 lists all commands.")
+}
+
+/// Has screen readers read `text`, which the editor only paints. Its window is a live region:
+/// its name is read out when this event says that it changed.
+fn say(hwnd: HWND, text: &str) {
+    name_window(hwnd, text);
+    unsafe {
+        NotifyWinEvent(
+            EVENT_OBJECT_LIVEREGIONCHANGED,
+            hwnd,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+        );
+    }
+}
+
 /// The pointer's screen position; a point outside every monitor when Windows cannot tell.
 fn pointer_on_screen() -> (i32, i32) {
     let mut point = windows::Win32::Foundation::POINT::default();
@@ -199,7 +230,8 @@ pub fn is_editor_shortcut(vk: u32, modifiers: u32, editing: bool) -> bool {
         ) || modifiers & MOD_SHIFT.0 != 0 && vk == 0x52
             || editing && matches!(vk, 0x56 | 0x58 | 8 | 46)
     } else {
-        matches!(vk, 8 | 13 | 27 | 35..=40 | 46) || !editing && tool_for_key(vk).is_some()
+        matches!(vk, 8 | 13 | 27 | 35..=40 | 46)
+            || !editing && (vk == u32::from(VK_TAB.0) || tool_for_key(vk).is_some())
     }
 }
 
@@ -219,15 +251,40 @@ fn rects_intersect(a: &Rect, b: &Rect) -> bool {
         && b.top < a.bottom
 }
 
-fn intersect_rects(a: Rect, b: Rect) -> Rect {
-    let left = a.left.max(b.left);
-    let top = a.top.max(b.top);
-    Rect::new(
-        left,
-        top,
-        a.right.min(b.right).max(left),
-        a.bottom.min(b.bottom).max(top),
-    )
+/// What an annotation is called when it is selected with the keyboard.
+fn annotation_name(kind: &AnnotationKind) -> &'static str {
+    match kind {
+        AnnotationKind::Rectangle { .. } => crate::i18n::t("Frame"),
+        AnnotationKind::Arrow { .. } => crate::i18n::t("Arrow"),
+        AnnotationKind::Ellipse { .. } => crate::i18n::t("Ellipse"),
+        AnnotationKind::Line { .. } => crate::i18n::t("Line"),
+        AnnotationKind::Pen { .. } => crate::i18n::t("Pen"),
+        AnnotationKind::Highlight { .. } => crate::i18n::t("Highlighter"),
+        AnnotationKind::Step { .. } => crate::i18n::t("Numbered step"),
+        AnnotationKind::Text { .. } => crate::i18n::t("Text"),
+        AnnotationKind::Blur { .. } => crate::i18n::t("Blur"),
+        AnnotationKind::Redact { .. } => crate::i18n::t("Redact"),
+    }
+}
+
+/// The commands without a button, each after the command it follows in the command menu.
+const MENU_COMMANDS: &[(ToolbarAction, ToolbarAction)] = &[
+    (ToolbarAction::Save, ToolbarAction::SaveAs),
+    (ToolbarAction::Upload, ToolbarAction::UploadOptions),
+    (ToolbarAction::UploadOptions, ToolbarAction::Pin),
+    (ToolbarAction::Pin, ToolbarAction::CopyText),
+    (ToolbarAction::CopyText, ToolbarAction::RedactSensitive),
+    (ToolbarAction::RedactSensitive, ToolbarAction::SelectMonitor),
+];
+
+/// A row of the command menu that has no button on screen.
+fn menu_row(item: ToolbarItem, is_enabled: bool, is_checked: bool) -> ToolbarButton {
+    ToolbarButton {
+        item,
+        rect: Rect::default(),
+        is_enabled,
+        is_checked,
+    }
 }
 
 /// Edge length of a selection grip; `Rect::hit_test_selection` uses half of it.
@@ -631,32 +688,6 @@ pub enum OverlayMode {
     SelectionActive,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CompositionPolicy {
-    selection_frame: bool,
-    selected_handles: bool,
-    toolbar_and_tooltip: bool,
-    caret: bool,
-    in_progress_preview: bool,
-}
-
-impl CompositionPolicy {
-    const EDITOR: Self = Self {
-        selection_frame: true,
-        selected_handles: true,
-        toolbar_and_tooltip: true,
-        caret: true,
-        in_progress_preview: true,
-    };
-    const EXPORT: Self = Self {
-        selection_frame: false,
-        selected_handles: false,
-        toolbar_and_tooltip: false,
-        caret: false,
-        in_progress_preview: false,
-    };
-}
-
 #[derive(Debug, Clone)]
 enum InProgressDrawing {
     Rectangle {
@@ -871,9 +902,16 @@ pub struct OverlayState {
     /// The image was handed to its upload card or pin and the window is about to close.
     closing: bool,
     setup_pending: bool,
+    /// The state has changed since the back buffer was drawn.
     scene_dirty: bool,
+    /// The frame that the back buffer shows; `None` while it holds something else.
+    painted: Option<frame::Painted>,
+    /// The part of the back buffer that the window does not show yet.
+    unshown: Rect,
+    /// The whole capture with the finished annotations, redactions aside, and nothing of the
+    /// editor; empty until there are annotations. It belongs to `painted`.
     base_cache: Vec<u8>,
-    cache_requested: bool,
+    /// Where the pointer is; outside the capture until it moves.
     pointer: (i32, i32),
     preferences_dirty: bool,
     recognition: RecognitionState,
@@ -1077,7 +1115,16 @@ impl OverlayState {
         unsafe {
             let _ = SetTimer(hwnd, NOTICE_TIMER, NOTICE_MS, None);
         }
-        self.redraw_chrome(hwnd);
+        self.notice_changed(hwnd);
+    }
+
+    /// Draws the notice there is now and tells it to screen readers.
+    fn notice_changed(&mut self, hwnd: HWND) {
+        match self.notice_text() {
+            Some(text) => say(hwnd, text),
+            None => name_window(hwnd, editor_name()),
+        }
+        self.redraw(hwnd);
     }
 
     fn clear_notice(&mut self, hwnd: HWND) {
@@ -1085,8 +1132,67 @@ impl OverlayState {
             let _ = KillTimer(hwnd, NOTICE_TIMER);
         }
         if self.notice.take().is_some() {
-            self.redraw_chrome(hwnd);
+            self.notice_changed(hwnd);
         }
+    }
+
+    /// Whether a drawing is being drawn, moved or resized. The toolbar, the size readout and the
+    /// notice stay away meanwhile, so they cover nothing of where it goes. Within the click
+    /// threshold the press may still become a click.
+    fn shape_in_motion(&self) -> bool {
+        let threshold = drag_threshold(self.dpi);
+        let drawn = match &self.drawing_shape {
+            Some(InProgressDrawing::Pen { points }) => points
+                .iter()
+                .any(|point| exceeds_drag_threshold(points[0], *point, threshold)),
+            Some(
+                InProgressDrawing::Rectangle { start, current }
+                | InProgressDrawing::Ellipse { start, current }
+                | InProgressDrawing::Arrow { start, current }
+                | InProgressDrawing::Line { start, current }
+                | InProgressDrawing::Blur { start, current, .. },
+            ) => exceeds_drag_threshold(*start, *current, threshold),
+            None => false,
+        };
+        drawn || self.dragging_object.as_ref().is_some_and(|drag| drag.moved)
+    }
+
+    /// Tab and Shift+Tab: selects the next or the previous annotation in the order they were
+    /// added, with Select/move, so that the keys for the selected annotation work on it. One
+    /// that lies wholly outside the region is left out, as it is for the mouse.
+    fn select_next(&mut self, hwnd: HWND, backwards: bool) {
+        let Some(region) = self
+            .committed_selection
+            .filter(|_| self.mode == OverlayMode::SelectionActive)
+        else {
+            return;
+        };
+        let shown: Vec<&AnnotationObject> = self
+            .objects
+            .iter()
+            .filter(|object| object.bounds().intersects(&region))
+            .collect();
+        let count = shown.len();
+        if count == 0 {
+            return;
+        }
+        let selected = shown
+            .iter()
+            .position(|object| Some(object.id) == self.selected_id);
+        let next = match selected {
+            Some(at) if backwards => (at + count - 1) % count,
+            Some(at) => (at + 1) % count,
+            None if backwards => count - 1,
+            None => 0,
+        };
+        let id = shown[next].id;
+        let name = annotation_name(&shown[next].kind);
+        if self.active_tool != ToolKind::Select {
+            self.select_tool(ToolKind::Select);
+        }
+        self.selected_id = Some(id);
+        let position = crate::i18n::tf("{}, {} of {}", &[&name, &(next + 1), &count]);
+        self.show_notice(hwnd, position);
     }
 
     /// An export succeeded: the result counts as committed, and its region is what
@@ -1310,9 +1416,10 @@ impl OverlayState {
             closing: false,
             setup_pending: false,
             scene_dirty: false,
+            painted: None,
+            unshown: Rect::default(),
             base_cache: Vec::new(),
-            cache_requested: false,
-            pointer: (0, 0),
+            pointer: (-1, -1),
             preferences_dirty: false,
             recognition: RecognitionState::system(),
         }
@@ -1533,7 +1640,12 @@ impl OverlayState {
             ToolbarItem::Action(ToolbarAction::RedactSensitive) => {
                 self.start_recognition(hwnd, Intent::RedactSensitive)
             }
+            ToolbarItem::Action(ToolbarAction::AllCommands) => post_request(hwnd, WM_EDITOR_MENU),
             ToolbarItem::Action(ToolbarAction::Settings) => post_request(hwnd, WM_EDITOR_SETTINGS),
+            // Without a region there is only the editor to close.
+            ToolbarItem::Action(ToolbarAction::Cancel) if self.mode == OverlayMode::Hovering => {
+                self.step_back(hwnd);
+            }
             ToolbarItem::Action(ToolbarAction::Cancel) => {
                 self.discard_session();
                 self.redraw(hwnd);
@@ -1667,7 +1779,7 @@ impl OverlayState {
             } else {
                 set_caret_timer(hwnd, None);
             }
-            self.redraw_chrome(hwnd);
+            self.redraw(hwnd);
         }
     }
 
@@ -1692,7 +1804,7 @@ impl OverlayState {
             && self.thickness_input.take().is_some()
         {
             set_overlay_text_editing(false);
-            self.redraw_chrome(hwnd);
+            self.redraw(hwnd);
         }
         if let Some(digits) = &mut self.thickness_input {
             match vk {
@@ -1727,11 +1839,10 @@ impl OverlayState {
             return LRESULT(0);
         }
         // F10 / Apps: expose every command as a native popup menu for keyboard and
-        // screen-reader access.
+        // screen-reader access, before a region exists too.
         if matches!(vk, 0x79 | 0x5d)
-            && self.mode == OverlayMode::SelectionActive
             && self.text_edit.is_none()
-            && self.toolbar.is_some()
+            && (self.mode == OverlayMode::Hovering || self.toolbar.is_some())
         {
             post_request(hwnd, WM_EDITOR_MENU);
             return LRESULT(0);
@@ -1931,6 +2042,11 @@ impl OverlayState {
             return LRESULT(0);
         }
 
+        if vk == VK_TAB.0 as usize {
+            self.select_next(hwnd, shift);
+            return LRESULT(0);
+        }
+
         if !ctrl_down && let Some(tool) = tool_for_key(vk as u32) {
             self.select_tool(tool);
             self.redraw(hwnd);
@@ -2002,10 +2118,27 @@ impl OverlayState {
     }
 
     /// Every command for the F10 menu: the buttons on screen, the tools the collapsed tool
-    /// strip hides and the commands that have no button. `None` until a frame has laid the
-    /// toolbar out.
-    fn command_menu_buttons(&self) -> Option<Vec<crate::toolbar::ToolbarButton>> {
+    /// strip hides and the commands that have no button. Before a region exists, the few that
+    /// work without one. `None` until a frame has laid the toolbar out.
+    fn command_menu_buttons(&self) -> Option<Vec<ToolbarButton>> {
+        if self.mode == OverlayMode::Hovering {
+            let command = |action, enabled| menu_row(ToolbarItem::Action(action), enabled, false);
+            return Some(vec![
+                command(ToolbarAction::Undo, self.can_undo()),
+                command(ToolbarAction::SelectMonitor, true),
+                command(ToolbarAction::Settings, true),
+                command(ToolbarAction::Cancel, true),
+            ]);
+        }
         let mut buttons = self.toolbar.as_ref()?.buttons.clone();
+        // The menu does not list itself, nor the rows of the width wheel: the wheel closes
+        // when the menu opens.
+        buttons.retain(|button| {
+            !matches!(
+                button.item,
+                ToolbarItem::Action(ToolbarAction::AllCommands) | ToolbarItem::ThicknessOption(_)
+            )
+        });
         for tool in MORE_TOOLS {
             let item = ToolbarItem::Tool(tool);
             if !buttons.iter().any(|button| button.item == item) {
@@ -2013,64 +2146,45 @@ impl OverlayState {
                     .iter()
                     .position(|button| button.item == ToolbarItem::Action(ToolbarAction::Undo))
                     .unwrap_or(buttons.len());
-                buttons.insert(
-                    at,
-                    crate::toolbar::ToolbarButton {
-                        item,
-                        rect: Rect::default(),
-                        is_enabled: true,
-                        is_checked: tool == self.active_tool,
-                    },
-                );
+                buttons.insert(at, menu_row(item, true, tool == self.active_tool));
             }
         }
-        // Each command follows the one it belongs to.
-        for (before, action) in [
-            (ToolbarAction::Save, ToolbarAction::SaveAs),
-            (ToolbarAction::Upload, ToolbarAction::UploadOptions),
-            (ToolbarAction::UploadOptions, ToolbarAction::Pin),
-            (ToolbarAction::Pin, ToolbarAction::CopyText),
-            (ToolbarAction::CopyText, ToolbarAction::RedactSensitive),
-            (ToolbarAction::RedactSensitive, ToolbarAction::SelectMonitor),
-        ] {
+        for &(before, action) in MENU_COMMANDS {
             let at = buttons
                 .iter()
                 .position(|button| button.item == ToolbarItem::Action(before))
                 .map_or(buttons.len(), |index| index + 1);
-            buttons.insert(
-                at,
-                crate::toolbar::ToolbarButton {
-                    item: ToolbarItem::Action(action),
-                    rect: Rect::default(),
-                    is_enabled: true,
-                    is_checked: false,
-                },
-            );
+            buttons.insert(at, menu_row(ToolbarItem::Action(action), true, false));
         }
         Some(buttons)
     }
 
-    /// Screen position the command menu opens at: the top-left corner of the action bar.
+    /// Screen position the command menu opens at: below its button. `None`, for the pointer's
+    /// position, before there is a toolbar.
     fn command_menu_anchor(&self, hwnd: HWND) -> Option<(i32, i32)> {
-        self.toolbar.as_ref().map(|toolbar| {
-            let mut origin = windows::Win32::Foundation::POINT {
-                x: toolbar.action_bounds.left,
-                y: toolbar.action_bounds.top,
-            };
-            unsafe {
-                let _ = ClientToScreen(hwnd, &mut origin);
-            }
-            (origin.x, origin.y)
-        })
+        let button = self
+            .toolbar
+            .as_ref()?
+            .buttons
+            .iter()
+            .find(|button| button.item == ToolbarItem::Action(ToolbarAction::AllCommands))?;
+        let mut origin = windows::Win32::Foundation::POINT {
+            x: button.rect.left,
+            y: button.rect.bottom,
+        };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut origin);
+        }
+        Some((origin.x, origin.y))
     }
 
-    /// Applies what the command menu returned. A tool and the commands without a button take
-    /// effect directly; any other command is replayed as a click on its toolbar button so
+    /// Applies what the command menu returned. A tool and the commands without a button on screen
+    /// take effect directly; any other command is replayed as a click on its toolbar button so
     /// behavior stays identical.
     fn apply_command_menu_choice(
         &mut self,
         hwnd: HWND,
-        buttons: &[crate::toolbar::ToolbarButton],
+        buttons: &[ToolbarButton],
         choice: Result<Option<ToolbarItem>>,
     ) {
         match choice {
@@ -2078,30 +2192,25 @@ impl OverlayState {
                 self.select_tool(tool);
                 self.redraw(hwnd);
             }
-            // No button to click: the menu is the only place that lists these.
-            Ok(Some(
-                item @ ToolbarItem::Action(
-                    ToolbarAction::SaveAs
-                    | ToolbarAction::UploadOptions
-                    | ToolbarAction::Pin
-                    | ToolbarAction::CopyText
-                    | ToolbarAction::RedactSensitive
-                    | ToolbarAction::SelectMonitor,
-                ),
-            )) => self.activate_toolbar_item(hwnd, item, self.pointer),
             Ok(Some(item)) => {
-                if let Some(rect) = buttons
+                let rect = buttons
                     .iter()
                     .find(|button| button.item == item)
-                    .map(|button| button.rect)
-                {
-                    let packed = (((rect.left + rect.right) / 2) as u16 as u32)
-                        | ((((rect.top + rect.bottom) / 2) as u16 as u32) << 16);
-                    unsafe {
-                        let packed = LPARAM(packed as isize);
-                        let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), packed);
-                        let _ = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), packed);
+                    .map(|button| button.rect);
+                match rect {
+                    Some(rect) if rect.is_empty() => {
+                        self.activate_toolbar_item(hwnd, item, self.pointer);
                     }
+                    Some(rect) => {
+                        let packed = (((rect.left + rect.right) / 2) as u16 as u32)
+                            | ((((rect.top + rect.bottom) / 2) as u16 as u32) << 16);
+                        unsafe {
+                            let packed = LPARAM(packed as isize);
+                            let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), packed);
+                            let _ = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), packed);
+                        }
+                    }
+                    None => {}
                 }
             }
             Ok(None) => {}
@@ -2121,7 +2230,7 @@ impl OverlayState {
                 let next = digits.parse::<i32>().unwrap_or(0) * 10 + (digit as i32 - '0' as i32);
                 if (1..=64).contains(&next) {
                     digits.push(digit);
-                    self.redraw_chrome(hwnd);
+                    self.redraw(hwnd);
                 }
             }
             return LRESULT(0);
@@ -2135,17 +2244,12 @@ impl OverlayState {
         LRESULT(0)
     }
 
+    /// Asks for a new frame. Which part of the window it changes is only known once it has been
+    /// composed, so nothing is invalidated here; `WM_PAINT` comes regardless.
     fn redraw(&mut self, hwnd: HWND) {
-        self.base_cache.clear();
-        self.redraw_chrome(hwnd);
-        self.cache_requested = false;
-    }
-
-    fn redraw_chrome(&mut self, hwnd: HWND) {
-        self.cache_requested = true;
         self.scene_dirty = true;
         unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
+            let _ = RedrawWindow(hwnd, None, HRGN::default(), RDW_INTERNALPAINT);
         }
     }
 
@@ -2195,7 +2299,7 @@ impl OverlayState {
 
     fn copy_selection_to_clipboard(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
         let selection = self.selected_region()?;
-        self.composite_scene_with(CompositionPolicy::EXPORT);
+        self.composite_export();
 
         let width = self.capture.width;
         let height = self.capture.height;
@@ -2253,7 +2357,7 @@ impl OverlayState {
         &mut self,
         selection: Rect,
     ) -> std::result::Result<crate::pin::PinImage, String> {
-        self.composite_scene_with(CompositionPolicy::EXPORT);
+        self.composite_export();
         let width = self.capture.width;
         let height = self.capture.height;
         let buffer = unsafe {
@@ -2303,7 +2407,7 @@ impl OverlayState {
         selection: Rect,
     ) -> std::result::Result<(crate::upload::Prepared, windows::Win32::Foundation::POINT), String>
     {
-        self.composite_scene_with(CompositionPolicy::EXPORT);
+        self.composite_export();
         let width = self.capture.width;
         let height = self.capture.height;
         let pixels = unsafe {
@@ -2595,11 +2699,6 @@ mod tests {
         assert!(!rects_intersect(&a, &Rect::new(10, 0, 20, 10)));
         assert!(rects_intersect(&a, &Rect::new(5, 5, 15, 15)));
         assert!(!rects_intersect(&a, &Rect::default()));
-        assert_eq!(
-            intersect_rects(a, Rect::new(5, 5, 15, 15)),
-            Rect::new(5, 5, 10, 10)
-        );
-        assert!(intersect_rects(a, Rect::new(20, 20, 30, 30)).is_empty());
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, POINT};
 use windows::Win32::Graphics::Gdi::{
     Ellipse as GdiEllipse, GET_STOCK_OBJECT_FLAGS, GetStockObject, HDC, NULL_BRUSH, NULL_PEN,
-    PS_DOT, PS_SOLID, Polygon, Polyline, Rectangle as GdiRectangle, SelectObject, WHITE_BRUSH,
+    PS_DOT, PS_SOLID, Polygon, Polyline, Rectangle as GdiRectangle, SelectObject, SetBkMode,
+    TRANSPARENT, WHITE_BRUSH,
 };
 
 mod smooth;
@@ -381,10 +382,6 @@ fn plain_polyline(hdc: HDC, points: &[(i32, i32)], color: [u8; 4], thickness: i3
             },
         );
     });
-}
-
-pub fn render_pen_preview(hdc: HDC, points: &[(i32, i32)], color: [u8; 4], thickness: i32) {
-    draw_polyline(hdc, points, color, thickness, true);
 }
 
 /// Draws the stroke through GDI+ when `anti_aliased`, and falls back to plain GDI when GDI+
@@ -1146,7 +1143,16 @@ impl AnnotationObject {
                 color,
                 thickness,
             } => {
-                render_highlight(buffer, width, height, points, *color, *thickness);
+                let everywhere = Rect::new(0, 0, width, height);
+                render_highlight(
+                    buffer,
+                    width,
+                    height,
+                    points,
+                    *color,
+                    *thickness,
+                    &everywhere,
+                );
             }
             AnnotationKind::Blur { rect, block_size } => {
                 apply_pixelate_blur(buffer, width, height, rect, *block_size)
@@ -1169,12 +1175,20 @@ impl AnnotationObject {
         }
     }
 
+    /// The area that [`render_selection_indicator`](Self::render_selection_indicator) draws in.
+    pub fn selection_indicator_area(&self, dpi: u32) -> Rect {
+        let half = grip_half(dpi);
+        self.selection_box(dpi).inflate(half, half)
+    }
+
     /// Renders selection bounding indicators (dashed rectangle + corner handles) around this object.
     pub fn render_selection_indicator(&self, hdc: HDC, dpi: u32) {
         let half = grip_half(dpi);
         let b = self.selection_box(dpi);
         crate::drawing::with_pen(hdc, PS_DOT, 1, crate::theme::BRAND_AMBER, || {
             with_stock_object(hdc, NULL_BRUSH, || unsafe {
+                // The gaps of a dotted pen take the background colour unless it is transparent.
+                let _ = SetBkMode(hdc, TRANSPARENT);
                 let _ = GdiRectangle(hdc, b.left, b.top, b.right, b.bottom);
             })
         });
@@ -1193,7 +1207,8 @@ impl AnnotationObject {
     }
 }
 
-/// Blend each marker stroke once, including its self-intersections, over the preceding image.
+/// Blend each marker stroke once, including its self-intersections, over the preceding image,
+/// as far as it lies inside `clip`.
 pub(crate) fn render_highlight(
     buffer: &mut [u8],
     width: i32,
@@ -1201,6 +1216,7 @@ pub(crate) fn render_highlight(
     points: &[(i32, i32)],
     color: [u8; 4],
     thickness: i32,
+    clip: &Rect,
 ) {
     if width <= 0
         || height <= 0
@@ -1229,7 +1245,8 @@ pub(crate) fn render_highlight(
         right.saturating_add(radius + 1),
         bottom.saturating_add(radius + 1),
     )
-    .clamp(width, height);
+    .clamp(width, height)
+    .intersection(clip);
     if bounds.is_empty() {
         return;
     }
@@ -3316,7 +3333,9 @@ mod tests {
     fn a_single_point_highlight_is_a_disc_and_degenerate_requests_change_nothing() {
         let original = [100, 100, 100, 255];
         let mut pixels = original.repeat(40 * 20);
-        render_highlight(&mut pixels, 40, 20, &[(20, 10)], [200, 0, 0, 255], 2);
+        let everywhere = Rect::new(0, 0, 40, 20);
+        let color = [200, 0, 0, 255];
+        render_highlight(&mut pixels, 40, 20, &[(20, 10)], color, 2, &everywhere);
         // Radius 4: the marker blend of the highlighter test, centred on the point.
         assert_eq!(pixel_at(&pixels, 40, 20, 10), [138, 62, 62, 255]);
         assert_eq!(pixel_at(&pixels, 40, 24, 10), [138, 62, 62, 255]);
@@ -3333,7 +3352,7 @@ mod tests {
             (40, 20, &line[..], untouched.len() - 4),
         ] {
             let mut pixels = untouched[..buffer_len].to_vec();
-            render_highlight(&mut pixels, width, height, points, [200, 0, 0, 255], 2);
+            render_highlight(&mut pixels, width, height, points, color, 2, &everywhere);
             assert_eq!(
                 pixels,
                 untouched[..buffer_len],
@@ -3353,8 +3372,34 @@ mod tests {
             &[(-100, -100), (-90, -100)],
             [200, 0, 0, 255],
             2,
+            &Rect::new(0, 0, 40, 20),
         );
         assert_eq!(pixels, original);
+    }
+
+    #[test]
+    fn a_highlight_changes_only_the_part_inside_the_clip() {
+        let original: Vec<u8> = (0..40 * 20 * 4).map(|byte| (byte % 251) as u8).collect();
+        let draw = |pixels: &mut [u8], clip: Rect| {
+            let points = [(4, 4), (34, 15), (10, 15)];
+            render_highlight(pixels, 40, 20, &points, [200, 0, 0, 255], 2, &clip);
+        };
+        let mut whole = original.clone();
+        draw(&mut whole, Rect::new(0, 0, 40, 20));
+        let clip = Rect::new(8, 6, 25, 13);
+        let mut part = original.clone();
+        draw(&mut part, clip);
+        for y in 0..20 {
+            for x in 0..40 {
+                let expected = if clip.contains(x, y) {
+                    &whole
+                } else {
+                    &original
+                };
+                let at = |pixels: &[u8]| pixel_at(pixels, 40, x as usize, y as usize);
+                assert_eq!(at(&part), at(expected), "({x}, {y})");
+            }
+        }
     }
 
     #[test]

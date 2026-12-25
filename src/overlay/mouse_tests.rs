@@ -124,6 +124,8 @@ fn frame(state: &OverlayState) -> Rect {
 }
 
 const FRAME: Rect = Rect::new(150, 150, 250, 250);
+/// The color a test state draws in.
+const RED: [u8; 4] = [49, 49, 224, 255];
 const REGION: Rect = Rect::new(100, 100, 500, 400);
 
 /// An empty region with `tool` active.
@@ -917,6 +919,28 @@ fn releasing_the_mouse_is_not_taken_for_losing_it() {
     assert!(editor.state.has_active_gesture());
     editor.release((210, 230));
     assert_eq!(frame(&editor.state), Rect::new(210, 180, 310, 280));
+}
+
+// ---- painting -----------------------------------------------------------------------
+
+#[test]
+fn a_paint_draws_what_changed_and_leaves_nothing_to_show() {
+    let mut state = with_toolbar();
+    state.composite_scene();
+    state.unshown = Rect::default();
+    let mut editor = Editor::new(state);
+    editor.state.active_tool = ToolKind::Select;
+    editor.press((150, 200));
+    editor.move_to((200, 230));
+    assert!(editor.state.scene_dirty);
+    editor.send(WM_PAINT, 0, 0);
+    assert!(!editor.state.scene_dirty);
+    assert!(editor.state.unshown.is_empty());
+    let moved = count_color(&editor.state, Rect::new(194, 180, 206, 270), RED);
+    assert!(
+        moved > 100,
+        "the frame is where the pointer took it: {moved}"
+    );
 }
 
 // ---- exports asked of the window ----------------------------------------------------

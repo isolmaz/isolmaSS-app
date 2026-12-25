@@ -1,4 +1,4 @@
-use super::window::overlay_wnd_proc;
+use super::window::{LIVE_REGION, overlay_wnd_proc};
 use super::*;
 use std::time::Instant;
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -226,9 +226,10 @@ fn run_session(
         closing: false,
         setup_pending: false,
         scene_dirty: false,
+        painted: None,
+        unshown: Rect::default(),
         base_cache: Vec::new(),
-        cache_requested: false,
-        pointer: (0, 0),
+        pointer: (-1, -1),
         preferences_dirty: false,
         recognition: RecognitionState::system(),
     });
@@ -259,6 +260,8 @@ fn run_session(
         return Err(windows::core::Error::from_win32());
     }
     let _window = crate::ui::OwnedWindow(hwnd);
+    name_window(hwnd, editor_name());
+    LIVE_REGION.set(crate::toast::live_region(hwnd));
     state.dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
 
     // The dimming fades in over the live desktop, which is identical to the frozen capture

@@ -4,7 +4,7 @@
 //! failed save is reported is decided and tested in the parent module.
 use super::{
     FailureReport, PinCommand, PinImage, PinView, command_for_id, command_for_key, menu_labels,
-    wheel_steps,
+    next_pin, wheel_steps,
 };
 use crate::capture::Rect;
 use crate::save::{Destination, SaveJob};
@@ -58,6 +58,8 @@ struct Save {
 }
 
 thread_local! { static PINS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) }; }
+// The pin that had the keyboard focus last.
+thread_local! { static LAST_FOCUSED: Cell<isize> = const { Cell::new(0) }; }
 static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Destroys a popup menu when dropped.
@@ -156,6 +158,34 @@ fn create(image: PinImage) -> Result<HWND, String> {
 fn destroy(hwnd: HWND) {
     unsafe {
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// The pins on the screen, in the order they were opened. The others only carry a save.
+fn shown() -> Vec<isize> {
+    let mut pins = PINS.with(|pins| pins.borrow().clone());
+    pins.retain(|pin| unsafe { IsWindowVisible(HWND(*pin as *mut _)) }.as_bool());
+    pins
+}
+
+pub fn shown_count() -> usize {
+    shown().len()
+}
+
+/// Gives the keyboard to the pin after the one that had it last.
+pub fn focus_next() {
+    if let Some(pin) = next_pin(&shown(), LAST_FOCUSED.get()) {
+        LAST_FOCUSED.set(pin);
+        // A dialog that a pin has open takes the keyboard for it.
+        crate::ui::bring_to_front(unsafe { GetLastActivePopup(HWND(pin as *mut _)) });
+    }
+}
+
+/// Closes the pins on the screen as Esc does. An image that is still being saved is kept until
+/// that is done.
+pub fn close_shown() {
+    for pin in shown() {
+        close(HWND(pin as *mut _));
     }
 }
 
@@ -543,6 +573,20 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let focused = msg == WM_SETFOCUS;
+            if focused {
+                LAST_FOCUSED.set(hwnd.0 as isize);
+            }
+            let mut view = state.view.get();
+            view.set_focused(focused);
+            state.view.set(view);
+            place(hwnd, view);
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }

@@ -6,6 +6,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT;
 const CTRL: isize = MOD_CONTROL.0 as isize;
 const SHIFT: isize = MOD_SHIFT.0 as isize;
 const BACK: usize = 8;
+const TAB: usize = 9;
 const RETURN: usize = 13;
 const ESCAPE: usize = 27;
 const END: usize = 35;
@@ -181,6 +182,177 @@ fn f10_and_the_menu_key_ask_for_the_command_menu_outside_a_text_box() {
     state.set_text_edit(editing_state("abc").text_edit.clone());
     press(&mut state, &window, F10, 0);
     assert!(!window.has(WM_EDITOR_MENU));
+}
+
+#[test]
+fn f10_and_the_menu_key_work_before_a_region_exists() {
+    let window = TestWindow::new();
+    let mut state = plain_state();
+    assert_eq!(state.mode(), OverlayMode::Hovering);
+    for vk in [F10, APPS] {
+        press(&mut state, &window, vk, 0);
+        assert!(window.take(WM_EDITOR_MENU).is_some(), "vk {vk:#x}");
+    }
+    // While a region is dragged the pointer is busy.
+    state.mode = OverlayMode::DraggingSelection;
+    press(&mut state, &window, F10, 0);
+    assert!(!window.has(WM_EDITOR_MENU));
+}
+
+/// Two frames and a blur in the region, and a frame outside of it.
+fn four_drawings() -> OverlayState {
+    let mut state = backbuffer_state(640, 480);
+    state.set_selection_active(Rect::new(100, 100, 500, 400));
+    state.add_test_rectangle(Rect::new(150, 150, 250, 250));
+    state.add_test_rectangle(Rect::new(10, 10, 50, 50));
+    let blur = AnnotationKind::Blur {
+        rect: Rect::new(300, 200, 350, 260),
+        block_size: 12,
+    };
+    state
+        .objects
+        .push(AnnotationObject::new(state.next_id, blur));
+    state.next_id += 1;
+    state.add_test_rectangle(Rect::new(200, 300, 280, 360));
+    state.active_tool = ToolKind::Pen;
+    state
+}
+
+#[test]
+fn tab_selects_the_drawings_in_the_region_one_after_the_other() {
+    let window = TestWindow::new();
+    let mut state = four_drawings();
+    let ids: Vec<usize> = state.objects.iter().map(|object| object.id).collect();
+    let (frame, blur) = (crate::i18n::t("Frame"), crate::i18n::t("Blur"));
+    let mut tab = |mods, index: usize, name, position: usize| {
+        press(&mut state, &window, TAB, mods);
+        assert_eq!(state.selected_id(), Some(ids[index]));
+        assert_eq!(state.active_tool, ToolKind::Select);
+        // The notice also tells a screen reader what is selected.
+        let said = crate::i18n::tf("{}, {} of {}", &[&name, &position, &3]);
+        assert_eq!(state.notice, Some(said));
+    };
+    tab(0, 0, frame, 1);
+    tab(0, 2, blur, 2);
+    tab(0, 3, frame, 3);
+    tab(0, 0, frame, 1);
+    tab(SHIFT, 3, frame, 3);
+    tab(SHIFT, 2, blur, 2);
+
+    let mut state = four_drawings();
+    press(&mut state, &window, TAB, SHIFT);
+    assert_eq!(state.selected_id(), Some(ids[3]), "backwards from the end");
+}
+
+#[test]
+fn a_drawing_selected_with_tab_is_moved_restyled_and_deleted_with_the_keyboard() {
+    let window = TestWindow::new();
+    let mut state = four_drawings();
+    press(&mut state, &window, TAB, 0);
+    press(&mut state, &window, RIGHT, 0);
+    assert_eq!(
+        rectangle_of(&state.objects[0]),
+        Rect::new(151, 150, 251, 250)
+    );
+    state.change_color([1, 2, 3, 255]);
+    state.change_thickness(9, true);
+    assert_eq!(state.objects[0].get_color(), Some([1, 2, 3, 255]));
+    assert_eq!(state.objects[0].get_thickness(), Some(9));
+    assert_ne!(state.objects[3].get_thickness(), Some(9), "only that one");
+    press(&mut state, &window, DELETE, 0);
+    assert_eq!(state.object_count(), 3);
+    assert_eq!(state.selected_id(), None);
+}
+
+#[test]
+fn tab_without_a_drawing_in_a_region_changes_nothing() {
+    let window = TestWindow::new();
+    let mut hovering = plain_state();
+    let mut empty = plain_state();
+    empty.set_selection_active(Rect::new(100, 100, 500, 400));
+    empty.add_test_rectangle(Rect::new(10, 10, 50, 50));
+    for state in [&mut hovering, &mut empty] {
+        state.active_tool = ToolKind::Pen;
+        press(state, &window, TAB, 0);
+        assert_eq!(state.selected_id(), None);
+        assert_eq!(state.active_tool, ToolKind::Pen);
+        assert!(!state.scene_dirty);
+    }
+}
+
+#[test]
+fn tab_is_a_shortcut_of_the_editor_unless_text_is_typed() {
+    let tab = TAB as u32;
+    let alt = windows::Win32::UI::Input::KeyboardAndMouse::MOD_ALT.0;
+    assert!(is_editor_shortcut(tab, 0, false));
+    assert!(is_editor_shortcut(tab, SHIFT as u32, false));
+    assert!(!is_editor_shortcut(tab, 0, true));
+    for mods in [alt, alt | SHIFT as u32, CTRL as u32] {
+        assert!(!is_editor_shortcut(tab, mods, false), "{mods}");
+    }
+}
+
+#[test]
+fn every_kind_of_drawing_has_a_name() {
+    let rect = Rect::new(1, 1, 9, 9);
+    let (start, end, color, thickness) = ((1, 1), (9, 9), [0; 4], 1);
+    let points = vec![start, end];
+    let kinds = [
+        AnnotationKind::Rectangle {
+            rect,
+            color,
+            thickness,
+        },
+        AnnotationKind::Arrow {
+            start,
+            end,
+            color,
+            thickness,
+        },
+        AnnotationKind::Ellipse {
+            rect,
+            color,
+            thickness,
+        },
+        AnnotationKind::Line {
+            start,
+            end,
+            color,
+            thickness,
+        },
+        AnnotationKind::Pen {
+            points: points.clone(),
+            color,
+            thickness,
+        },
+        AnnotationKind::Highlight {
+            points,
+            color,
+            thickness,
+        },
+        AnnotationKind::Step {
+            pos: start,
+            number: 1,
+            color,
+            radius: 5,
+        },
+        AnnotationKind::Text {
+            pos: start,
+            text: "x".to_owned(),
+            color,
+            font_size: 22,
+            background: false,
+        },
+        AnnotationKind::Blur {
+            rect,
+            block_size: 12,
+        },
+        AnnotationKind::Redact { rect },
+    ];
+    let mut names: Vec<_> = kinds.iter().map(annotation_name).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), kinds.len());
 }
 
 #[test]

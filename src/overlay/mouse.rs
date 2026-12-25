@@ -55,6 +55,7 @@ impl OverlayState {
     // ---- moving -------------------------------------------------------------------------
 
     pub(super) fn mouse_move(&mut self, hwnd: HWND, pt: (i32, i32), shift: bool) {
+        let magnified = self.magnified_pixel();
         let previous = std::mem::replace(&mut self.pointer, pt);
         // The size readout shows that it can be dragged.
         if self.mode == OverlayMode::SelectionActive
@@ -62,7 +63,7 @@ impl OverlayState {
                 .hud_rect
                 .is_some_and(|hud| hud.contains(previous.0, previous.1) != hud.contains(pt.0, pt.1))
         {
-            self.redraw_chrome(hwnd);
+            self.redraw(hwnd);
         }
         // A press outside the selection only becomes a new region once it drags.
         if let Some(origin) = self.pending_reselect {
@@ -75,6 +76,9 @@ impl OverlayState {
             OverlayMode::Hovering => self.hover(hwnd, pt),
             OverlayMode::DraggingSelection => self.drag_new_region(hwnd, pt, shift),
             OverlayMode::SelectionActive => self.drag_in_session(hwnd, pt, shift),
+        }
+        if self.magnified_pixel() != magnified {
+            self.redraw(hwnd);
         }
     }
 
@@ -131,7 +135,7 @@ impl OverlayState {
         } else if self.text_dragging {
             self.drag_text(hwnd, pt);
         } else if self.toolbar.as_mut().is_some_and(|tb| tb.update_hover(pt)) {
-            self.redraw_chrome(hwnd);
+            self.redraw(hwnd);
         }
     }
 
@@ -202,7 +206,7 @@ impl OverlayState {
                     }
                 }
             }
-            self.redraw_chrome(hwnd);
+            self.redraw(hwnd);
         }
     }
 
@@ -213,7 +217,7 @@ impl OverlayState {
             if at != edit.caret {
                 edit.move_to(at, true);
                 start_caret_timer(hwnd);
-                self.redraw_chrome(hwnd);
+                self.redraw(hwnd);
             }
         }
     }
@@ -256,7 +260,7 @@ impl OverlayState {
             }
             Some(_) => {
                 toolbar.pressed_item = item;
-                self.redraw_chrome(hwnd);
+                self.redraw(hwnd);
             }
             None => {}
         }
@@ -286,7 +290,7 @@ impl OverlayState {
             edit.move_to(at, shift);
             self.text_dragging = true;
             start_caret_timer(hwnd);
-            self.redraw_chrome(hwnd);
+            self.redraw(hwnd);
             return;
         }
         self.commit_text(hwnd);
@@ -472,7 +476,7 @@ impl OverlayState {
             if toolbar.hit_test(pt) == Some(item) {
                 self.activate_toolbar_item(hwnd, item, pt);
             } else {
-                self.redraw_chrome(hwnd);
+                self.redraw(hwnd);
             }
             return;
         }

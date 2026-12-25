@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_PEN, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetCurrentObject, HBITMAP, HGDIOBJ, OBJ_PEN,
-    RGBQUAD, SetBkMode, TRANSPARENT,
+    RGBQUAD,
 };
 
 const BACKGROUND: [u8; 3] = [200, 200, 200];
@@ -19,8 +19,7 @@ const AMBER: [u8; 3] = [
 ];
 const WHITE: [u8; 3] = [255, 255, 255];
 
-/// A `BACKGROUND`-filled 32-bit canvas behind a memory device context. Like the editor's
-/// overlay, the context draws transparently.
+/// A `BACKGROUND`-filled 32-bit canvas behind a new memory device context.
 struct Canvas {
     dc: HDC,
     bitmap: HBITMAP,
@@ -49,7 +48,6 @@ impl Canvas {
             let mut bits: *mut c_void = std::ptr::null_mut();
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
             let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
-            let _ = SetBkMode(dc, TRANSPARENT);
             let canvas = Self {
                 dc,
                 bitmap,
@@ -307,9 +305,7 @@ fn pen_strokes_join_and_end_in_the_stroke_color() {
         assert!(smooth::polyline(dc, &points, COLOR, 3));
     });
     let plain = drawn(60, 50, |dc| plain_polyline(dc, &points, COLOR, 3));
-    let preview = drawn(60, 50, |dc| render_pen_preview(dc, &points, COLOR, 3));
     let rendered = drawn(60, 50, |dc| pen(&points, 3).render_gdi(dc));
-    assert_eq!(preview.pixels(), smooth.pixels());
     assert_eq!(rendered.pixels(), smooth.pixels());
 
     for canvas in [&smooth, &plain] {
@@ -331,10 +327,10 @@ fn pen_strokes_join_and_end_in_the_stroke_color() {
 }
 
 #[test]
-fn pen_previews_need_two_points() {
+fn a_pen_stroke_needs_two_points() {
     let canvas = drawn(40, 40, |dc| {
-        render_pen_preview(dc, &[], COLOR, 3);
-        render_pen_preview(dc, &[(20, 20)], COLOR, 3);
+        pen(&[], 3).render_gdi(dc);
+        pen(&[(20, 20)], 3).render_gdi(dc);
     });
     assert!(canvas.changed().is_empty());
 }
@@ -570,6 +566,28 @@ fn an_arrow_selection_has_a_grip_on_each_end_only() {
     // Two grips with a 6 x 6 white interior each.
     assert_eq!(canvas.count(WHITE), 2 * 36);
     assert!(canvas.count(AMBER) > 0);
+}
+
+#[test]
+fn the_box_and_the_grips_are_drawn_inside_the_indicator_area() {
+    let frame = Rect::new(60, 50, 110, 90);
+    for dpi in [96, 144, 192] {
+        for object in [
+            rectangle(frame, 7),
+            arrow((60, 90), (110, 50), 5),
+            pen(&[(60, 50), (90, 90), (110, 60)], 4),
+            step((80, 70), 14, COLOR),
+        ] {
+            let changed =
+                drawn(180, 150, |dc| object.render_selection_indicator(dc, dpi)).changed();
+            let area = object.selection_indicator_area(dpi);
+            assert!(!changed.is_empty());
+            assert!(
+                changed.iter().all(|&(x, y)| area.contains(x, y)),
+                "{object:?} at {dpi}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -848,7 +866,16 @@ fn the_selection_box_encloses_every_pixel_of_a_thick_highlight() {
     let points = [(60, 60), (140, 100)];
     for thickness in [3, 6] {
         let mut pixels = [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255].repeat(200 * 160);
-        render_highlight(&mut pixels, 200, 160, &points, COLOR, thickness);
+        let everywhere = Rect::new(0, 0, 200, 160);
+        render_highlight(
+            &mut pixels,
+            200,
+            160,
+            &points,
+            COLOR,
+            thickness,
+            &everywhere,
+        );
         let changed: Vec<(i32, i32)> = (0..160)
             .flat_map(|y| (0..200).map(move |x| (x, y)))
             .filter(|&(x, y)| {

@@ -1,22 +1,5 @@
 use super::*;
 
-/// Bounding box of `points`, one pixel wide at least.
-fn points_extent(points: &[(i32, i32)]) -> Rect {
-    let Some(&(x, y)) = points.first() else {
-        return Rect::default();
-    };
-    points
-        .iter()
-        .fold(Rect::new(x, y, x + 1, y + 1), |extent, &(px, py)| {
-            Rect::new(
-                extent.left.min(px),
-                extent.top.min(py),
-                extent.right.max(px + 1),
-                extent.bottom.max(py + 1),
-            )
-        })
-}
-
 /// Outline colour that keeps a caret of `color` visible: dark around light carets,
 /// white around dark ones.
 fn caret_halo(color: [u8; 4]) -> [u8; 4] {
@@ -31,20 +14,27 @@ fn caret_halo(color: [u8; 4]) -> [u8; 4] {
 
 impl OverlayState {
     /// What the size readout measures: the region being selected, else the hovered window.
-    fn hud_target(&self) -> Option<Rect> {
+    pub(super) fn hud_target(&self) -> Option<Rect> {
         self.committed_selection.or(self.hover_snap_rect)
     }
 
-    fn render_capture_hud(&self) {
+    /// Whether the pointer is on the readout. It is only a handle to move the selection once
+    /// there is one to move.
+    pub(super) fn readout_is_lit(&self) -> bool {
+        self.mode == OverlayMode::SelectionActive
+            && self
+                .hud_rect
+                .is_some_and(|bounds| bounds.contains(self.pointer.0, self.pointer.1))
+    }
+
+    pub(super) fn render_capture_hud(&self) {
         let (Some(selection), Some(bounds)) = (self.hud_target(), self.hud_rect) else {
             return;
         };
         let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
         let tokens = crate::theme::tokens();
         let label = format!("{} × {} px", selection.width(), selection.height());
-        // The readout is only a handle to move the selection once there is one to move.
-        let hovered = self.mode == OverlayMode::SelectionActive
-            && bounds.contains(self.pointer.0, self.pointer.1);
+        let hovered = self.readout_is_lit();
         crate::drawing::elevation(
             self.mem_dc,
             bounds,
@@ -123,7 +113,7 @@ impl OverlayState {
     }
 
     /// The notice is an amber card with ink text, the look of a primary button.
-    fn render_notice(&self) {
+    pub(super) fn render_notice(&self) {
         let (Some(text), Some(bounds)) = (self.notice_text(), self.notice_rect) else {
             return;
         };
@@ -153,7 +143,7 @@ impl OverlayState {
     }
 
     /// Runs GDI drawing clipped to `clip`.
-    fn with_clip(&self, clip: Rect, draw: impl FnOnce()) {
+    pub(super) fn with_clip(&self, clip: Rect, draw: impl FnOnce()) {
         unsafe {
             let saved = SaveDC(self.mem_dc);
             let _ = IntersectClipRect(self.mem_dc, clip.left, clip.top, clip.right, clip.bottom);
@@ -162,162 +152,87 @@ impl OverlayState {
         }
     }
 
-    /// Restores the dimmed capture in the parts of `area` outside `sel`.
-    fn restore_outside(&self, buffer: &mut [u8], area: Rect, sel: Rect) {
-        for strip in [
-            Rect::new(area.left, area.top, area.right, sel.top),
-            Rect::new(area.left, sel.bottom, area.right, area.bottom),
-            Rect::new(area.left, sel.top, sel.left, sel.bottom),
-            Rect::new(sel.right, sel.top, area.right, sel.bottom),
-        ] {
-            self.capture.restore_dimmed(buffer, &strip);
-        }
-    }
-
-    /// Draws a CPU effect so it stays inside `sel`: blur and redaction are clamped before
-    /// they run (they would otherwise average the dimmed margin), a highlight is trimmed after.
-    fn render_effect(&self, obj: &AnnotationObject, buffer: &mut [u8], sel: Rect) {
+    /// Draws a CPU effect as far as it lies inside `sel`. Blur and redaction are cut before they
+    /// run, or the blur would average the dimmed margin.
+    pub(super) fn render_effect(&self, obj: &AnnotationObject, buffer: &mut [u8], sel: Rect) {
         let (width, height) = (self.capture.width, self.capture.height);
         match &obj.kind {
             AnnotationKind::Blur { rect, block_size } => {
-                let rect = intersect_rects(*rect, sel);
-                if !rect.is_empty() {
-                    let kind = AnnotationKind::Blur {
-                        rect,
-                        block_size: *block_size,
-                    };
-                    AnnotationObject::new(obj.id, kind).render_blur(buffer, width, height);
-                }
+                let kind = AnnotationKind::Blur {
+                    rect: rect.intersection(&sel),
+                    block_size: *block_size,
+                };
+                AnnotationObject::new(obj.id, kind).render_blur(buffer, width, height);
             }
             AnnotationKind::Redact { rect } => {
-                let rect = intersect_rects(*rect, sel);
-                if !rect.is_empty() {
-                    AnnotationObject::new(obj.id, AnnotationKind::Redact { rect })
-                        .render_blur(buffer, width, height);
-                }
+                let rect = rect.intersection(&sel);
+                AnnotationObject::new(obj.id, AnnotationKind::Redact { rect })
+                    .render_blur(buffer, width, height);
             }
-            AnnotationKind::Highlight { .. } => {
-                obj.render_blur(buffer, width, height);
-                self.restore_outside(buffer, obj.bounds(), sel);
-            }
+            AnnotationKind::Highlight {
+                points,
+                color,
+                thickness,
+            } => crate::annotation::render_highlight(
+                buffer, width, height, points, *color, *thickness, &sel,
+            ),
             _ => {}
         }
     }
 
-    /// In-progress content and the live text glyphs; they sit with the other content so
-    /// the redaction pass covers them exactly like the exported image.
-    fn render_live_content(&self, buffer: &mut [u8], sel: Rect, policy: CompositionPolicy) {
-        let (width, height) = (self.capture.width, self.capture.height);
-        if policy.in_progress_preview {
-            match &self.drawing_shape {
-                Some(InProgressDrawing::Blur {
-                    start,
-                    current,
-                    redact,
-                }) => {
-                    unsafe {
-                        let _ = GdiFlush();
-                    }
-                    let rect = frame_between(*start, *current, sel);
-                    let kind = if *redact {
-                        AnnotationKind::Redact { rect }
-                    } else {
-                        AnnotationKind::Blur {
-                            rect,
-                            block_size: DEFAULT_BLUR_BLOCK,
-                        }
-                    };
-                    self.render_effect(&AnnotationObject::new(0, kind), buffer, sel);
+    /// The shape being drawn, as the annotation that it becomes in `region`.
+    pub(super) fn preview(&self, region: Rect) -> Option<AnnotationObject> {
+        let (color, thickness) = (self.active_color, self.active_thickness);
+        let frame =
+            |start: &(i32, i32), current: &(i32, i32)| frame_between(*start, *current, region);
+        let kind = match self.drawing_shape.as_ref()? {
+            InProgressDrawing::Rectangle { start, current } => AnnotationKind::Rectangle {
+                rect: frame(start, current),
+                color,
+                thickness,
+            },
+            InProgressDrawing::Ellipse { start, current } => AnnotationKind::Ellipse {
+                rect: frame(start, current),
+                color,
+                thickness,
+            },
+            InProgressDrawing::Arrow { start, current } => AnnotationKind::Arrow {
+                start: *start,
+                end: *current,
+                color,
+                thickness,
+            },
+            InProgressDrawing::Line { start, current } => AnnotationKind::Line {
+                start: *start,
+                end: *current,
+                color,
+                thickness,
+            },
+            InProgressDrawing::Pen { points } if self.active_tool == ToolKind::Highlight => {
+                AnnotationKind::Highlight {
+                    points: points.clone(),
+                    color,
+                    thickness,
                 }
-                Some(InProgressDrawing::Rectangle { start, current }) => {
-                    AnnotationObject::new(
-                        0,
-                        AnnotationKind::Rectangle {
-                            rect: frame_between(*start, *current, sel),
-                            color: self.active_color,
-                            thickness: self.active_thickness,
-                        },
-                    )
-                    .render_gdi(self.mem_dc);
-                }
-                Some(InProgressDrawing::Ellipse { start, current }) => {
-                    AnnotationObject::new(
-                        0,
-                        AnnotationKind::Ellipse {
-                            rect: frame_between(*start, *current, sel),
-                            color: self.active_color,
-                            thickness: self.active_thickness,
-                        },
-                    )
-                    .render_gdi(self.mem_dc);
-                }
-                Some(InProgressDrawing::Arrow { start, current }) => {
-                    AnnotationObject::new(
-                        0,
-                        AnnotationKind::Arrow {
-                            start: *start,
-                            end: *current,
-                            color: self.active_color,
-                            thickness: self.active_thickness,
-                        },
-                    )
-                    .render_gdi(self.mem_dc);
-                }
-                Some(InProgressDrawing::Line { start, current }) => {
-                    AnnotationObject::new(
-                        0,
-                        AnnotationKind::Line {
-                            start: *start,
-                            end: *current,
-                            color: self.active_color,
-                            thickness: self.active_thickness,
-                        },
-                    )
-                    .render_gdi(self.mem_dc);
-                }
-                Some(InProgressDrawing::Pen { points }) => {
-                    if self.active_tool == ToolKind::Highlight {
-                        unsafe {
-                            let _ = GdiFlush();
-                        }
-                        crate::annotation::render_highlight(
-                            buffer,
-                            width,
-                            height,
-                            points,
-                            self.active_color,
-                            self.active_thickness,
-                        );
-                        let radius = self.active_thickness.clamp(1, 64) * 2 + 1;
-                        self.restore_outside(
-                            buffer,
-                            points_extent(points).inflate(radius, radius),
-                            sel,
-                        );
-                    } else {
-                        render_pen_preview(
-                            self.mem_dc,
-                            points,
-                            self.active_color,
-                            self.active_thickness,
-                        );
-                    }
-                }
-                None => {}
             }
-        }
-        if policy.caret
-            && let Some(edit) = &self.text_edit
-        {
-            crate::annotation::render_text(
-                self.mem_dc,
-                edit.pos,
-                &edit.text,
-                edit.color,
-                edit.font_size,
-                edit.background,
-            );
-        }
+            InProgressDrawing::Pen { points } => AnnotationKind::Pen {
+                points: points.clone(),
+                color,
+                thickness,
+            },
+            InProgressDrawing::Blur {
+                start,
+                current,
+                redact: true,
+            } => AnnotationKind::Redact {
+                rect: frame(start, current),
+            },
+            InProgressDrawing::Blur { start, current, .. } => AnnotationKind::Blur {
+                rect: frame(start, current),
+                block_size: DEFAULT_BLUR_BLOCK,
+            },
+        };
+        Some(AnnotationObject::new(0, kind))
     }
 
     /// Dotted amber frame, the style of the selected-object indicator.
@@ -347,7 +262,7 @@ impl OverlayState {
     }
 
     /// Text box frame, selection highlight and caret: editor chrome drawn above the redactions.
-    fn render_text_chrome(&self, buffer: &mut [u8], sel: Rect, edit: &TextEditState) {
+    pub(super) fn render_text_chrome(&self, buffer: &mut [u8], sel: Rect, edit: &TextEditState) {
         let (width, height) = (self.capture.width, self.capture.height);
         let bounds = edit.bounds();
         let ink = crate::annotation::text_ink(edit.color, edit.background);
@@ -360,7 +275,7 @@ impl OverlayState {
                 crate::theme::TEXT_SELECTION,
             );
             // The highlight covers the glyphs drawn earlier, so the line is drawn again.
-            self.with_clip(intersect_rects(highlight, sel), || {
+            self.with_clip(highlight.intersection(&sel), || {
                 crate::drawing::text(
                     self.mem_dc,
                     (edit.pos.0, highlight.top),
@@ -392,222 +307,95 @@ impl OverlayState {
         }
     }
 
-    pub(super) fn composite_scene(&mut self) {
-        self.composite_scene_with(CompositionPolicy::EDITOR);
+    /// The selected annotation.
+    pub(super) fn selected_object(&self) -> Option<&AnnotationObject> {
+        let id = self.selected_id?;
+        self.objects.iter().find(|object| object.id == id)
     }
 
-    pub(super) fn composite_scene_with(&mut self, policy: CompositionPolicy) {
-        assert!(
-            !self.bits_ptr.is_null(),
-            "Overlay pixel buffer is not initialized"
-        );
-        // Synchronize the DIB's GDI target before replacing its pixels on the CPU.
-        unsafe {
-            let _ = GdiFlush();
+    /// Lays out the toolbar, the size readout and the notice for the current state, in the
+    /// scale of the monitor that holds the selection.
+    pub(super) fn place_chrome(&mut self) {
+        if let Some(target) = self.hud_target() {
+            self.dpi = selection_monitor_dpi(&self.capture, target, self.dpi);
         }
-        // Grips, toolbar and readout all follow the DPI of the monitor holding the selection.
-        if policy.toolbar_and_tooltip
-            && let Some(selection) = self.hud_target()
+        if self.mode == OverlayMode::SelectionActive
+            && let Some(region) = self.committed_selection
         {
-            self.dpi = selection_monitor_dpi(&self.capture, selection, self.dpi);
+            self.toolbar = Some(self.lay_out_toolbar(region));
         }
-        let width = self.capture.width;
-        let height = self.capture.height;
-        let len = (width as usize) * (height as usize) * 4;
-        let buffer = unsafe { std::slice::from_raw_parts_mut(self.bits_ptr, len) };
+        self.place_capture_hud();
+        self.place_notice();
+    }
 
-        match self.mode {
-            OverlayMode::Hovering | OverlayMode::DraggingSelection => {
-                buffer.copy_from_slice(&self.capture.dimmed);
-
-                // Until a drag leaves the click threshold the hovered window stays highlighted.
-                if let Some(rect) = self.committed_selection.or(self.hover_snap_rect) {
-                    self.capture.punch_out(buffer, &rect);
-                    CaptureBuffer::draw_border(
-                        buffer,
-                        width,
-                        height,
-                        &rect.selection_frame(self.dpi),
-                        crate::theme::BRAND_AMBER_BGRA,
-                        Rect::selection_frame_thickness(self.dpi),
-                    );
+    /// The contextual L-shaped toolbar beside `sel`.
+    fn lay_out_toolbar(&self, sel: Rect) -> Toolbar {
+        let can_undo = self.can_undo();
+        let can_redo = self.history.can_redo();
+        let selected = self
+            .selected_object()
+            .filter(|_| self.active_tool == ToolKind::Select);
+        let (toolbar_color, toolbar_thickness, show_color, show_thickness) = if let Some(object) =
+            selected
+        {
+            (
+                object.get_color().unwrap_or(self.active_color),
+                object.get_thickness().unwrap_or(self.active_thickness),
+                object.get_color().is_some(),
+                object.get_thickness().is_some(),
+            )
+        } else {
+            match self.active_tool {
+                ToolKind::Rectangle
+                | ToolKind::Ellipse
+                | ToolKind::Arrow
+                | ToolKind::Line
+                | ToolKind::Pen
+                | ToolKind::Highlight => (self.active_color, self.active_thickness, true, true),
+                ToolKind::Text | ToolKind::Step => {
+                    (self.active_color, self.active_thickness, true, false)
+                }
+                ToolKind::Blur | ToolKind::Redact | ToolKind::Select | ToolKind::ColorPicker => {
+                    (self.active_color, self.active_thickness, false, false)
                 }
             }
-            OverlayMode::SelectionActive => {
-                let Some(sel) = self.committed_selection else {
-                    return;
-                };
-
-                if policy == CompositionPolicy::EDITOR && self.base_cache.len() == len {
-                    buffer.copy_from_slice(&self.base_cache);
-                } else {
-                    buffer.copy_from_slice(&self.capture.dimmed);
-                    self.capture.punch_out(buffer, &sel);
-                    // Composite in object order, clipped to the exported region. CPU
-                    // effects see preceding GDI annotations.
-                    self.with_clip(sel, || {
-                        for obj in &self.objects {
-                            if policy.caret
-                                && self
-                                    .text_edit
-                                    .as_ref()
-                                    .is_some_and(|edit| edit.editing_id == Some(obj.id))
-                            {
-                                continue;
-                            }
-                            if matches!(
-                                obj.kind,
-                                AnnotationKind::Blur { .. } | AnnotationKind::Highlight { .. }
-                            ) {
-                                unsafe {
-                                    let _ = GdiFlush();
-                                }
-                                self.render_effect(obj, buffer, sel);
-                            } else {
-                                obj.render_gdi(self.mem_dc);
-                            }
-                        }
-                    });
-                    unsafe {
-                        let _ = GdiFlush();
-                    }
-                    if policy == CompositionPolicy::EDITOR
-                        && self.cache_requested
-                        && !self.objects.is_empty()
-                        && len <= 32 * 1024 * 1024
-                    {
-                        self.base_cache.clear();
-                        self.base_cache.extend_from_slice(buffer);
-                    }
-                }
-
-                self.with_clip(sel, || self.render_live_content(buffer, sel, policy));
-
-                // Opaque redactions cover all content; only the editor chrome stays above them.
-                unsafe {
-                    let _ = GdiFlush();
-                }
-                for obj in &self.objects {
-                    if matches!(obj.kind, AnnotationKind::Redact { .. }) {
-                        self.render_effect(obj, buffer, sel);
-                    }
-                }
-
-                if policy.selection_frame {
-                    CaptureBuffer::draw_contrast_selection(
-                        buffer,
-                        width,
-                        height,
-                        &sel,
-                        crate::theme::BRAND_AMBER_BGRA,
-                        self.dpi,
-                    );
-                }
-
-                if policy.selected_handles
-                    && let Some(obj) = self
-                        .selected_id
-                        .and_then(|id| self.objects.iter().find(|o| o.id == id))
-                {
-                    obj.render_selection_indicator(self.mem_dc, self.dpi);
-                }
-
-                if policy.caret
-                    && let Some(text_edit) = &self.text_edit
-                {
-                    self.render_text_chrome(buffer, sel, text_edit);
-                }
-
-                // Render the contextual L-shaped editor toolbar.
-                if policy.toolbar_and_tooltip {
-                    let can_undo = self.can_undo();
-                    let can_redo = self.history.can_redo();
-                    let selected = if self.active_tool == ToolKind::Select {
-                        self.selected_id
-                            .and_then(|id| self.objects.iter().find(|object| object.id == id))
-                    } else {
-                        None
-                    };
-                    let (toolbar_color, toolbar_thickness, show_color, show_thickness) =
-                        if let Some(object) = selected {
-                            (
-                                object.get_color().unwrap_or(self.active_color),
-                                object.get_thickness().unwrap_or(self.active_thickness),
-                                object.get_color().is_some(),
-                                object.get_thickness().is_some(),
-                            )
-                        } else {
-                            match self.active_tool {
-                                ToolKind::Rectangle
-                                | ToolKind::Ellipse
-                                | ToolKind::Arrow
-                                | ToolKind::Line
-                                | ToolKind::Pen
-                                | ToolKind::Highlight => {
-                                    (self.active_color, self.active_thickness, true, true)
-                                }
-                                ToolKind::Text | ToolKind::Step => {
-                                    (self.active_color, self.active_thickness, true, false)
-                                }
-                                ToolKind::Blur
-                                | ToolKind::Redact
-                                | ToolKind::Select
-                                | ToolKind::ColorPicker => {
-                                    (self.active_color, self.active_thickness, false, false)
-                                }
-                            }
-                        };
-                    // The background switch follows the text being typed, else the selected
-                    // text object, else the choice kept for new text under the Text tool.
-                    let text_background = match &self.text_edit {
-                        Some(edit) => Some(edit.background),
-                        None => selected
-                            .and_then(|object| object.text_background())
-                            .or_else(|| {
-                                (self.active_tool == ToolKind::Text)
-                                    .then_some(self.settings.text_background)
-                            }),
-                    };
-                    let viewport = selection_work_viewport(&self.capture, sel);
-                    let mut tb = Toolbar::layout(
-                        &sel,
-                        viewport,
-                        self.active_tool,
-                        toolbar_color,
-                        toolbar_thickness,
-                        self.tools_expanded,
-                        show_color,
-                        show_thickness,
-                        self.thickness_input.is_some(),
-                        can_undo,
-                        can_redo,
-                        self.dpi,
-                        text_background,
-                    );
-                    if let Some(existing) = &self.toolbar {
-                        let still_shown = |item: Option<ToolbarItem>| {
-                            item.filter(|item| tb.buttons.iter().any(|button| button.item == *item))
-                        };
-                        let hovered = still_shown(existing.hovered_item);
-                        let pressed = still_shown(existing.pressed_item);
-                        tb.hovered_item = hovered;
-                        tb.pressed_item = pressed;
-                    }
-                    tb.render(self.mem_dc, self.thickness_input.as_deref());
-                    self.toolbar = Some(tb);
-                }
-            }
+        };
+        // The background switch follows the text being typed, else the selected
+        // text object, else the choice kept for new text under the Text tool.
+        let text_background = match &self.text_edit {
+            Some(edit) => Some(edit.background),
+            None => selected
+                .and_then(|object| object.text_background())
+                .or_else(|| {
+                    (self.active_tool == ToolKind::Text).then_some(self.settings.text_background)
+                }),
+        };
+        let viewport = selection_work_viewport(&self.capture, sel);
+        let mut tb = Toolbar::layout(
+            &sel,
+            viewport,
+            self.active_tool,
+            toolbar_color,
+            toolbar_thickness,
+            self.tools_expanded,
+            show_color,
+            show_thickness,
+            self.thickness_input.is_some(),
+            can_undo,
+            can_redo,
+            self.dpi,
+            text_background,
+        );
+        if let Some(existing) = &self.toolbar {
+            let still_shown = |item: Option<ToolbarItem>| {
+                item.filter(|item| tb.buttons.iter().any(|button| button.item == *item))
+            };
+            let hovered = still_shown(existing.hovered_item);
+            let pressed = still_shown(existing.pressed_item);
+            tb.hovered_item = hovered;
+            tb.pressed_item = pressed;
         }
-        if policy.toolbar_and_tooltip {
-            self.place_capture_hud();
-            self.render_capture_hud();
-            self.place_notice();
-            self.render_notice();
-        }
-        // Make the fully rebuilt backbuffer visible to the subsequent WM_PAINT copy.
-        unsafe {
-            let _ = GdiFlush();
-        }
+        tb
     }
 }
 
@@ -656,16 +444,6 @@ mod tests {
         let mut state = backbuffer_state(640, 480);
         state.set_selection_active(SEL);
         state
-    }
-
-    #[test]
-    fn the_bounding_box_of_points_is_one_pixel_wider_than_the_extremes() {
-        assert_eq!(points_extent(&[]), Rect::default());
-        assert_eq!(points_extent(&[(5, 7)]), Rect::new(5, 7, 6, 8));
-        assert_eq!(
-            points_extent(&[(5, 7), (-2, 20), (9, 3)]),
-            Rect::new(-2, 3, 10, 21)
-        );
     }
 
     #[test]
@@ -721,7 +499,7 @@ mod tests {
         assert!(editor.hud_rect.is_some());
 
         let mut export = scene();
-        export.composite_scene_with(CompositionPolicy::EXPORT);
+        export.composite_export();
         assert_eq!(
             rgb_at(&export, SEL.left - 1, SEL.top + 20),
             [DIMMED[0], DIMMED[1], DIMMED[2]]
@@ -820,23 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn restoring_outside_the_selection_leaves_the_inside_alone() {
-        let state = scene();
-        let mut buffer = solid(&state, 77);
-        state.restore_outside(
-            &mut buffer,
-            Rect::new(10, 10, 100, 100),
-            Rect::new(30, 30, 70, 70),
-        );
-        for (x, y) in [(10, 10), (20, 50), (80, 50), (50, 15), (50, 90)] {
-            assert_eq!(at(&buffer, x, y), dimmed_rgb(), "({x}, {y})");
-        }
-        for (x, y) in [(50, 50), (5, 5), (100, 100)] {
-            assert_eq!(at(&buffer, x, y), [77, 77, 77], "({x}, {y})");
-        }
-    }
-
-    #[test]
     fn blur_pixelates_only_the_part_inside_the_selection() {
         let state = scene();
         let mut buffer = checker(&state);
@@ -896,8 +657,8 @@ mod tests {
         state.render_effect(&highlight, &mut buffer, SEL);
         assert_eq!(
             at(&buffer, 80, 150),
-            dimmed_rgb(),
-            "outside the selection it is undone"
+            [200, 200, 200],
+            "outside the selection nothing is drawn"
         );
         assert_ne!(
             at(&buffer, 150, 150),
@@ -987,7 +748,7 @@ mod tests {
         assert_eq!(editor.dpi, expected);
         let mut export = scene();
         export.dpi = 7;
-        export.composite_scene_with(CompositionPolicy::EXPORT);
+        export.composite_export();
         assert_eq!(export.dpi, 7);
     }
 
@@ -1024,7 +785,7 @@ mod tests {
             let mut export = scene();
             export.active_tool = ToolKind::Pen;
             export.drawing_shape = Some(shape);
-            export.composite_scene_with(CompositionPolicy::EXPORT);
+            export.composite_export();
             assert_eq!(red(&export), 0);
         }
     }
@@ -1047,7 +808,7 @@ mod tests {
         ] {
             let mut export = scene();
             export.objects.push(AnnotationObject::new(1, kind.clone()));
-            export.composite_scene_with(CompositionPolicy::EXPORT);
+            export.composite_export();
             assert!(red(&export) > 20, "{kind:?}");
         }
     }
@@ -1137,7 +898,7 @@ mod tests {
         assert!(count_color(&state, SEL, PLUM) > 0, "the live text is drawn");
         let mut export = scene();
         export.objects = state.objects.clone();
-        export.composite_scene_with(CompositionPolicy::EXPORT);
+        export.composite_export();
         assert!(count_color(&export, SEL, GREEN) > 0);
     }
 
@@ -1347,48 +1108,8 @@ mod tests {
         let mut export = scene();
         export.objects = state.objects.clone();
         export.set_selected_id(Some(1));
-        export.composite_scene_with(CompositionPolicy::EXPORT);
+        export.composite_export();
         assert_eq!(rgb_at(&export, 150 - half, 100 - half), [0, 0, 0]);
-    }
-
-    #[test]
-    fn the_content_layer_is_cached_until_a_full_redraw() {
-        let window = crate::overlay::test_support::TestWindow::new();
-        let mut state = scene();
-        state
-            .objects
-            .push(rectangle(1, Rect::new(150, 100, 250, 170), 8));
-        state.cache_requested = true;
-        state.composite_scene();
-        assert_eq!(state.base_cache.len(), 640 * 480 * 4);
-        let old = Rect::new(144, 120, 156, 150);
-        let moved = Rect::new(194, 120, 206, 150);
-        state.objects[0].translate(50, 0);
-        state.composite_scene();
-        assert!(
-            count_color(&state, old, RED) > 0,
-            "the cached layer is reused"
-        );
-        assert_eq!(count_color(&state, moved, RED), 0);
-        state.redraw(window.0);
-        state.composite_scene();
-        assert_eq!(count_color(&state, old, RED), 0);
-        assert!(count_color(&state, Rect::new(194, 120, 206, 150), RED) > 0);
-    }
-
-    #[test]
-    fn nothing_is_cached_without_objects_or_for_the_export() {
-        let mut empty = scene();
-        empty.cache_requested = true;
-        empty.composite_scene();
-        assert!(empty.base_cache.is_empty());
-        let mut export = scene();
-        export
-            .objects
-            .push(rectangle(1, Rect::new(150, 100, 250, 170), 8));
-        export.cache_requested = true;
-        export.composite_scene_with(CompositionPolicy::EXPORT);
-        assert!(export.base_cache.is_empty());
     }
 
     fn items(state: &OverlayState) -> Vec<ToolbarItem> {
@@ -1538,7 +1259,7 @@ mod tests {
 
         let mut export = scene();
         export.notice = Some("Copied #FEAB10".to_string());
-        export.composite_scene_with(CompositionPolicy::EXPORT);
+        export.composite_export();
         assert_ne!(rgb_at(&export, probe.0, probe.1), accent);
     }
 

@@ -5,8 +5,9 @@
 use super::{ToolbarButton, ToolbarItem, build_command_menu};
 use windows::Win32::Foundation::{HWND, POINT};
 
-/// Presents the toolbar's commands as a native popup menu for keyboard and screen-reader
-/// access (F10 / Apps key). Returns the chosen command; the overlay is never mutated.
+/// Presents the toolbar's commands as a native popup menu for the All commands button and for
+/// keyboard and screen-reader access (F10 / Apps key). Returns the chosen command; the overlay
+/// is never mutated.
 /// The menu opens at `anchor` (screen pixels) or, without one, at the cursor.
 pub fn show_command_menu(
     owner: HWND,

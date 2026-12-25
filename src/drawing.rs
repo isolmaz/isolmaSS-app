@@ -465,6 +465,14 @@ fn elevation_layers(
     })
 }
 
+/// The area that a panel at `rect` and the shadow [`elevation`] draws under it cover.
+pub(crate) fn elevation_extent(rect: crate::capture::Rect, dpi: u32) -> crate::capture::Rect {
+    // The radius only rounds the corners of the layers.
+    elevation_layers(rect, 0, dpi)
+        .into_iter()
+        .fold(rect, |extent, (layer, _, _)| extent.union(&layer))
+}
+
 /// Fluent flyout elevation: a soft shadow under a floating panel, drawn before the
 /// panel itself. `radius_px` is the panel's visible corner radius in device pixels.
 /// GDI cannot blend, so without GDI+ the panel is simply drawn without a shadow.
