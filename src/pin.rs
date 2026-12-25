@@ -16,8 +16,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 mod window;
 pub use window::{
-    close_all, close_shown, end_session, focus_next, has_unsaved, save, saving, show, show_unsaved,
-    shown_count, wait_until_closed,
+    close_all, close_shown, end_session, focus_next, has_unsaved, save, saving, session_may_end,
+    show, show_unsaved, shown_count, wait_until_closed,
 };
 
 /// Zoom limits and the levels the wheel steps through, in percent.

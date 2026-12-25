@@ -747,6 +747,11 @@ pub fn session_deadline() -> Instant {
     })
 }
 
+/// Gives the next end of the session a deadline of its own.
+pub fn forget_session_deadline() {
+    SESSION_DEADLINE.set(None);
+}
+
 /// Windows is shutting down or the user is signing out, and the process ends when this
 /// returns. Windows tells one window after the other and may stop waiting at any time, so the
 /// first card or pin makes the screenshots of all of them safe; then a running upload, or the
@@ -1463,6 +1468,10 @@ unsafe extern "system" fn wnd_proc(
                 settle(hwnd, state, result);
             }
             LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            crate::pin::session_may_end();
+            LRESULT(1)
         }
         WM_ENDSESSION if wparam.0 != 0 => {
             end_session(hwnd);

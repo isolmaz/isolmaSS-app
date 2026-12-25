@@ -680,6 +680,13 @@ impl Leaving {
     }
 }
 
+/// Windows asks every window before it ends the session. The user can have cancelled an earlier
+/// attempt while the app waited, so this one starts afresh.
+pub fn session_may_end() {
+    SESSION_ENDED.set(false);
+    crate::toast::forget_session_deadline();
+}
+
 /// The session ends, and the process with it. Windows tells every window, and the first one that
 /// hears of it takes care of the images of all cards and pins. Windows can end the process at
 /// any time, so they are first made safe in a folder on this computer. Then they are saved in the
@@ -708,8 +715,9 @@ fn end_session_within(staging: &Path, deadline: Instant) {
         .collect();
     images.extend(pins.iter_mut().filter_map(Leaving::rescue_now));
     rescue_by(deadline, images);
-    let failed = pins.into_iter().filter_map(|pin| pin.wait(deadline));
-    rescue_by(deadline, failed.collect());
+    for pin in pins {
+        rescue_by(deadline, pin.wait(deadline).into_iter().collect());
+    }
 }
 
 /// Shows a hidden pin above everything else, also an editor opened meanwhile.
@@ -865,6 +873,10 @@ unsafe extern "system" fn wnd_proc(
         }
         // Windows tells one window after the other and may stop waiting at any time, so the first
         // card or pin saves the images of all of them.
+        WM_QUERYENDSESSION => {
+            session_may_end();
+            LRESULT(1)
+        }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 end_session(crate::toast::session_deadline());
@@ -1123,6 +1135,30 @@ mod tests {
         assert_eq!(custody_of(pin), Custody::Glance, "not saved in time");
         assert!(release.send(()).is_ok(), "nobody waited for the folder");
         destroy(pin);
+    }
+
+    #[test]
+    fn a_session_that_ends_after_a_cancelled_attempt_saves_new_images_too() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_session_end_twice");
+        let (folder, staging) = (dir.path().join("shots"), dir.path().join("staging"));
+        let pins = [hidden_pin(&folder), hidden_pin(&folder)];
+        let mut earlier = None;
+        for (done, pin) in pins.into_iter().enumerate() {
+            let state = state_of(pin).expect("the state of the pin");
+            state.custody.set(Custody::OnlyCopy);
+            let asked = unsafe { SendMessageW(pin, WM_QUERYENDSESSION, WPARAM(0), LPARAM(0)) };
+            assert_eq!(asked.0, 1, "the session may end");
+            let deadline = crate::toast::session_deadline();
+            assert!(Some(deadline) > earlier, "a deadline of its own");
+            earlier = Some(deadline);
+            end_session_within(&staging, deadline);
+            assert_eq!(screenshots(&folder), done + 1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for pin in pins {
+            destroy(pin);
+        }
     }
 
     #[test]
