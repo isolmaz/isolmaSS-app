@@ -6,12 +6,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY,
-    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+    GetAsyncKeyState, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS, PostMessageW, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    CallNextHookEx, GetForegroundWindow, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS, PostMessageW,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
 };
 
 mod system;
@@ -256,10 +256,36 @@ fn hook_state() -> MutexGuard<'static, Option<HookState>> {
 static TARGET_VK: AtomicU32 = AtomicU32::new(0);
 static TARGET_MODS: AtomicU32 = AtomicU32::new(0);
 static SNAPSHOT_HANDLED: AtomicBool = AtomicBool::new(false);
-/// Whether the last press of Esc was taken, so that its release is taken too and no other
-/// window sees half a key press.
-static ESCAPE_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// The key pressed last, until it is released. Windows repeats only that key while it is held,
+/// so another press of it is auto-repeat.
+static HELD_KEY: AtomicU32 = AtomicU32::new(0);
+/// One bit for each virtual key whose press was taken for the editor or to cancel a capture.
+/// Its auto-repeat and release are taken too, so no other window sees half a key press.
+static CLAIMED_KEYS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static RECORDING_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// The word of [`CLAIMED_KEYS`] and the bit in it that belong to `vk`.
+fn claim_of(vk: u32) -> (&'static AtomicU32, u32) {
+    let keys = &CLAIMED_KEYS[vk as usize / 32 % CLAIMED_KEYS.len()];
+    (keys, 1 << (vk % 32))
+}
+
+/// Records that the press of `vk` is taken.
+fn claim(vk: u32) {
+    let (keys, bit) = claim_of(vk);
+    keys.fetch_or(bit, Ordering::SeqCst);
+}
+
+fn is_claimed(vk: u32) -> bool {
+    let (keys, bit) = claim_of(vk);
+    keys.load(Ordering::SeqCst) & bit != 0
+}
+
+/// Ends the claim on `vk`; returns whether there was one.
+fn end_claim(vk: u32) -> bool {
+    let (keys, bit) = claim_of(vk);
+    keys.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+}
 
 /// Names the window that is recording a new shortcut, or `None` when it stops.
 /// The running shortcut is registered with the system (and swallowed by the
@@ -293,6 +319,35 @@ static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_TEXT_EDITING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_IME_COMPOSING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_LOCAL_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// The window in front when the editor opened, 0 once another one has been. Windows can refuse
+/// to put the editor in front; until the user goes elsewhere the keys are still meant for it.
+static OVERLAY_OPENED_OVER: AtomicIsize = AtomicIsize::new(0);
+/// A Windows-key combination was pressed in the editor. The emoji panel and the clipboard
+/// history read the keyboard while the editor stays the foreground window.
+static WINDOWS_PANEL: AtomicBool = AtomicBool::new(false);
+
+/// Sends the keyboard to the editor window `overlay`, which opened with `foreground` in front.
+fn overlay_opened(overlay: HWND, foreground: HWND) {
+    OVERLAY_HWND.store(overlay.0 as isize, Ordering::SeqCst);
+    OVERLAY_OPENED_OVER.store(foreground.0 as isize, Ordering::SeqCst);
+    WINDOWS_PANEL.store(false, Ordering::SeqCst);
+    // The release of a key is lost on the lock screen or a UAC prompt; its next press must not
+    // count as auto-repeat. The capture shortcut may still be held for real.
+    if !SNAPSHOT_HANDLED.load(Ordering::SeqCst) {
+        HELD_KEY.store(0, Ordering::SeqCst);
+    }
+    OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// The editor became the active window: from here on only its own window gets the keys.
+pub fn overlay_activated() {
+    OVERLAY_OPENED_OVER.store(0, Ordering::SeqCst);
+}
+
+/// A key or a click reached the editor window itself, so no Windows panel is reading the keys.
+pub fn windows_panel_closed() {
+    WINDOWS_PANEL.store(false, Ordering::SeqCst);
+}
 
 /// Updates the overlay text editing state.
 pub fn set_overlay_text_editing(editing: bool) {
@@ -338,6 +393,12 @@ pub fn get_current_modifiers() -> u32 {
     modifiers_from(|key| (unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000) != 0)
 }
 
+/// The modifier keys as they were when the key message being handled was sent. They can have
+/// been released since.
+pub fn message_modifiers() -> u32 {
+    modifiers_from(|key| (unsafe { GetKeyState(key.0 as i32) } as u16 & 0x8000) != 0)
+}
+
 /// When a trigger key was pressed, from the `GetTickCount` time of its message.
 /// Delivering it to the capture thread takes a moment, so captures are timed from the
 /// key press itself; a tick further back than five seconds (a stale or wrapped one)
@@ -367,37 +428,67 @@ pub fn is_plain_escape(modifiers: u32) -> bool {
     modifiers & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_WIN.0) == 0
 }
 
-/// Whether the editor takes keys now; an open dialog or an IME composition keeps them.
-fn overlay_takes_keys() -> bool {
+/// Whether a key pressed with `foreground` in front is meant for the editor: it is in front
+/// itself, or Windows refused to put it there and the window it opened over still is.
+fn editor_in_front(foreground: HWND) -> bool {
+    let front = foreground.0 as isize;
+    if front == 0 {
+        return false;
+    }
+    if front == OVERLAY_HWND.load(Ordering::SeqCst)
+        || front == OVERLAY_OPENED_OVER.load(Ordering::SeqCst)
+    {
+        return true;
+    }
+    OVERLAY_OPENED_OVER.store(0, Ordering::SeqCst);
+    false
+}
+
+/// Whether the editor takes keys now; an open dialog, an IME composition or another window in
+/// front keeps them.
+fn overlay_takes_keys(foreground: HWND) -> bool {
     is_overlay_active()
         && !overlay_input_suspended()
         && !OVERLAY_IME_COMPOSING.load(Ordering::SeqCst)
+        && editor_in_front(foreground)
 }
 
-/// Takes a press of Esc for the editor or to cancel a capture that has not opened yet.
-/// Returns false when the key belongs to someone else.
-///
-/// In the editor, Esc from idle closes the overlay on the first press; during text editing it
-/// cancels the edit only, and with a shape or region selected it clears that selection.
-fn claim_escape(current_mods: u32) -> bool {
-    if !is_plain_escape(current_mods) {
+/// Whether the hook takes this key for the editor. While text is typed, and while a Windows
+/// panel may be open, only Ctrl shortcuts are taken: the other keys reach the editor window the
+/// ordinary way unless the IME or that panel uses them.
+fn editor_takes(vk: u32, current_mods: u32, foreground: HWND) -> bool {
+    if !overlay_takes_keys(foreground) {
         return false;
     }
-    if overlay_takes_keys() {
-        let overlay = HWND(OVERLAY_HWND.load(Ordering::SeqCst) as *mut _);
-        if !overlay.is_invalid() {
-            let _ = unsafe {
-                PostMessageW(
-                    overlay,
-                    WM_OVERLAY_KEYDOWN,
-                    WPARAM(VK_ESCAPE.0 as usize),
-                    LPARAM(0),
-                )
-            };
-        }
+    let text_editing = is_overlay_text_editing();
+    let ordinary = text_editing || WINDOWS_PANEL.load(Ordering::SeqCst);
+    (!ordinary || current_mods & MOD_CONTROL.0 != 0)
+        && crate::overlay::is_editor_shortcut(vk, current_mods, text_editing)
+}
+
+fn post_to_editor(vk: u32, current_mods: u32) {
+    let _ = unsafe {
+        PostMessageW(
+            HWND(OVERLAY_HWND.load(Ordering::SeqCst) as *mut _),
+            WM_OVERLAY_KEYDOWN,
+            WPARAM(vk as usize),
+            LPARAM(current_mods as isize),
+        )
+    };
+}
+
+/// Takes a new key press for the editor or, with Esc, to cancel a capture that has not opened
+/// yet. Returns false when the key belongs to someone else.
+fn take_press(vk: u32, current_mods: u32, foreground: HWND) -> bool {
+    if editor_takes(vk, current_mods, foreground) {
+        post_to_editor(vk, current_mods);
         return true;
     }
-    if !is_overlay_active() && crate::tray::capture_pending() {
+    if vk == VK_ESCAPE.0 as u32
+        && is_plain_escape(current_mods)
+        && !is_overlay_active()
+        && crate::tray::capture_pending()
+    {
         let _ = unsafe {
             PostMessageW(
                 crate::tray::window_handle(),
@@ -417,14 +508,16 @@ fn claim_escape(current_mods: u32) -> bool {
 /// - Dispatches the capture trigger event on initial keydown.
 /// - Also consumes keyup with LRESULT(1).
 ///
-/// When overlay is open (is_overlay_active):
-/// - Routes plain Esc, text editing input, and shortcuts to the overlay window, consuming them with LRESULT(1).
-/// - During an IME composition (`set_overlay_ime_composing`) none of that applies; the keys go to the IME.
+/// While the editor is open and `foreground` is its window:
+/// - Posts its shortcuts to the overlay window, consuming them with LRESULT(1). Held down, only
+///   the keys of `is_repeating_shortcut` are posted again.
+/// - Leaves text, the IME and the panels of Windows their keys; see `editor_takes`.
 pub unsafe fn process_keyboard_hook(
     ncode: i32,
     wparam: WPARAM,
     lparam: LPARAM,
     current_mods: u32,
+    foreground: HWND,
 ) -> LRESULT {
     if ncode < 0 || lparam.0 == 0 {
         return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
@@ -435,61 +528,48 @@ pub unsafe fn process_keyboard_hook(
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-    // Esc is never part of a capture shortcut, so it is settled here.
-    if kb.vkCode == VK_ESCAPE.0 as u32 {
-        let claimed = if is_down {
-            let claimed = claim_escape(current_mods);
-            ESCAPE_CLAIMED.store(claimed, Ordering::SeqCst);
-            claimed
-        } else {
-            is_up && ESCAPE_CLAIMED.swap(false, Ordering::SeqCst)
-        };
-        return if claimed {
-            LRESULT(1)
-        } else {
-            unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
-        };
-    }
-
     let target_vk = TARGET_VK.load(Ordering::Relaxed);
     let target_mods = TARGET_MODS.load(Ordering::Relaxed);
     let is_target = target_vk != 0 && kb.vkCode == target_vk;
 
-    // The editor can already be open when the capture shortcut is released. The release ends
-    // that press before the editor's shortcuts are considered; otherwise the next press would
-    // count as auto-repeat and start nothing.
-    if is_up && is_target && SNAPSHOT_HANDLED.swap(false, Ordering::SeqCst) {
-        return LRESULT(1);
-    }
-
-    // -------------------------------------------------------------------------
-    // Overlay Active Routing
-    // -------------------------------------------------------------------------
-    if overlay_takes_keys() {
-        let raw_hwnd = OVERLAY_HWND.load(Ordering::SeqCst);
-        let overlay_hwnd = HWND(raw_hwnd as *mut _);
-        let text_editing = is_overlay_text_editing();
-
-        // Let the focused UI thread translate text, including IME and surrogate pairs.
-        // Only commands are swallowed by the hook; they share the editor mapping.
-        let is_shortcut = crate::overlay::is_editor_shortcut(kb.vkCode, current_mods, text_editing);
-        if text_editing && !is_shortcut {
-            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+    if is_up {
+        let _ = HELD_KEY.compare_exchange(kb.vkCode, 0, Ordering::SeqCst, Ordering::SeqCst);
+        // The release goes where the press went, also when the editor opened or closed between
+        // them. It ends the press of the capture shortcut too; otherwise the next press would
+        // count as auto-repeat and start nothing.
+        let claimed = end_claim(kb.vkCode);
+        let captured = is_target && SNAPSHOT_HANDLED.swap(false, Ordering::SeqCst);
+        if claimed || captured {
+            return LRESULT(1);
         }
-
-        if is_shortcut {
-            if is_down && !overlay_hwnd.is_invalid() {
-                let _ = unsafe {
-                    PostMessageW(
-                        overlay_hwnd,
-                        WM_OVERLAY_KEYDOWN,
-                        WPARAM(kb.vkCode as usize),
-                        LPARAM(current_mods as isize),
-                    )
-                };
+    } else if is_down && HELD_KEY.swap(kb.vkCode, Ordering::SeqCst) == kb.vkCode {
+        if is_claimed(kb.vkCode) {
+            if crate::overlay::is_repeating_shortcut(kb.vkCode, current_mods)
+                && editor_takes(kb.vkCode, current_mods, foreground)
+            {
+                post_to_editor(kb.vkCode, current_mods);
             }
             return LRESULT(1);
         }
+        // Still the press that started the capture, whichever modifiers are held by now.
+        if is_target && SNAPSHOT_HANDLED.load(Ordering::SeqCst) {
+            return LRESULT(1);
+        }
+    } else if is_down {
+        // A claim whose release was lost ends with the next press.
+        end_claim(kb.vkCode);
+        if take_press(kb.vkCode, current_mods, foreground) {
+            claim(kb.vkCode);
+            return LRESULT(1);
+        }
+        if current_mods & MOD_WIN.0 != 0 && overlay_takes_keys(foreground) {
+            WINDOWS_PANEL.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // Typed text goes to the focused window, which translates it, surrogate pairs included.
+    if is_overlay_text_editing() && overlay_takes_keys(foreground) {
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     }
 
     // -------------------------------------------------------------------------
@@ -545,7 +625,8 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let mods = get_current_modifiers();
-    unsafe { process_keyboard_hook(ncode, wparam, lparam, mods) }
+    let foreground = unsafe { GetForegroundWindow() };
+    unsafe { process_keyboard_hook(ncode, wparam, lparam, mods, foreground) }
 }
 
 /// Helper to create a synthetic KBDLLHOOKSTRUCT for testing hook callback logic.
@@ -576,97 +657,28 @@ mod tests {
     use crate::tray::TEST_STATE as HOOK_TEST_LOCK;
 
     #[test]
-    fn test_overlay_keyboard_routing_in_hook() {
-        let _serial = lock(&HOOK_TEST_LOCK);
-        let kb_esc = create_test_kbdllhookstruct(VK_ESCAPE.0 as u32);
-        let lparam_esc = LPARAM(&kb_esc as *const _ as isize);
-        let wparam_down = WPARAM(WM_KEYDOWN as usize);
-
-        // 1. Overlay NOT active: Esc passes through
-        OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
-        let res1 = unsafe { process_keyboard_hook(0, wparam_down, lparam_esc, 0) };
-        assert_ne!(
-            res1,
-            LRESULT(1),
-            "Esc should pass through when overlay inactive"
-        );
-
-        // 2. Overlay active: Esc is consumed with LRESULT(1)
-        OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
-        let res2 = unsafe { process_keyboard_hook(0, wparam_down, lparam_esc, 0) };
-        assert_eq!(
-            res2,
-            LRESULT(1),
-            "Esc should be consumed with LRESULT(1) when overlay active"
-        );
-
-        // 3. Overlay active, text editing mode: keystroke is consumed
-        set_overlay_text_editing(true);
-        let kb_a = create_test_kbdllhookstruct(0x41); // 'A' key
-        let lparam_a = LPARAM(&kb_a as *const _ as isize);
-        let res3 = unsafe { process_keyboard_hook(0, wparam_down, lparam_a, 0) };
-        assert_ne!(
-            res3,
-            LRESULT(1),
-            "Characters must reach the UI thread for native Unicode and IME translation"
-        );
-
-        // 4. Overlay active, not text editing: shortcuts are consumed
-        set_overlay_text_editing(false);
-        let kb_r = create_test_kbdllhookstruct(0x52); // 'R' key (Rectangle tool)
-        let lparam_r = LPARAM(&kb_r as *const _ as isize);
-        let res4 = unsafe { process_keyboard_hook(0, wparam_down, lparam_r, 0) };
-        assert_eq!(
-            res4,
-            LRESULT(1),
-            "Shortcut 'R' should be consumed when overlay active"
-        );
-
-        let kb_c = create_test_kbdllhookstruct(0x43); // 'C' key
-        let lparam_c = LPARAM(&kb_c as *const _ as isize);
-        let res5 = unsafe { process_keyboard_hook(0, wparam_down, lparam_c, MOD_CONTROL.0) };
-        assert_eq!(
-            res5,
-            LRESULT(1),
-            "Shortcut Ctrl+C should be consumed when overlay active"
-        );
-
-        // 5. IME composition: editor keys must reach the IME, not be swallowed
+    fn an_ime_composition_keeps_every_key() {
+        let hook = HookTest::start();
+        let window = TestWindow::new();
+        hook.open_editor(&window);
         set_overlay_text_editing(true);
         set_overlay_ime_composing(true);
         // Esc, Enter, Backspace, Left, Delete, End
-        for vk in [VK_ESCAPE.0 as u32, 0x0D, 0x08, 0x25, 0x2E, 0x23] {
-            let kb = create_test_kbdllhookstruct(vk);
-            let lparam = LPARAM(&kb as *const _ as isize);
-            let res = unsafe { process_keyboard_hook(0, wparam_down, lparam, 0) };
-            assert_ne!(res, LRESULT(1), "vk {vk:#x} must pass to the IME");
+        for vk in [ESCAPE, ENTER, 0x08, 0x25, 0x2E, 0x23] {
+            assert!(!hook.taken(vk, 0), "vk {vk:#x} must pass to the IME");
         }
-        let kb_ctrl_z = create_test_kbdllhookstruct(0x5A);
-        let lparam_ctrl_z = LPARAM(&kb_ctrl_z as *const _ as isize);
-        let res_ctrl_z =
-            unsafe { process_keyboard_hook(0, wparam_down, lparam_ctrl_z, MOD_CONTROL.0) };
-        assert_ne!(res_ctrl_z, LRESULT(1), "Ctrl+Z must pass to the IME");
+        assert!(!hook.taken(Z, MOD_CONTROL.0), "Ctrl+Z must pass to the IME");
 
-        // 6. Composition over: the same keys are swallowed for the editor again
+        // Composition over: the shortcuts are the editor's again.
         set_overlay_ime_composing(false);
-        let kb_enter = create_test_kbdllhookstruct(0x0D);
-        let lparam_enter = LPARAM(&kb_enter as *const _ as isize);
-        let res_enter = unsafe { process_keyboard_hook(0, wparam_down, lparam_enter, 0) };
-        assert_eq!(
-            res_enter,
-            LRESULT(1),
-            "Enter is an editor key outside composition"
-        );
+        assert!(hook.taken(Z, MOD_CONTROL.0));
 
-        // Leaving the overlay resets a composition that never reported its end
+        // Leaving the overlay resets a composition that never reported its end.
         set_overlay_ime_composing(true);
         unregister_overlay();
         assert!(!OVERLAY_IME_COMPOSING.load(Ordering::SeqCst));
-
-        // Cleanup
-        OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
-        set_overlay_text_editing(false);
     }
+
     #[test]
     fn running_shortcut_is_handed_to_the_recording_window() {
         let _serial = lock(&HOOK_TEST_LOCK);
@@ -710,14 +722,16 @@ mod tests {
             found.then_some(msg)
         };
 
+        let send = |message: u32| unsafe {
+            process_keyboard_hook(0, WPARAM(message as usize), lparam, mods, HWND::default())
+        };
+
         set_recording_window(Some(window));
-        let pressed =
-            unsafe { process_keyboard_hook(0, WPARAM(WM_KEYDOWN as usize), lparam, mods) };
+        let pressed = send(WM_KEYDOWN);
         let handed_over = take_message();
-        let repeated =
-            unsafe { process_keyboard_hook(0, WPARAM(WM_KEYDOWN as usize), lparam, mods) };
+        let repeated = send(WM_KEYDOWN);
         let repeat_handed_over = take_message();
-        let released = unsafe { process_keyboard_hook(0, WPARAM(WM_KEYUP as usize), lparam, mods) };
+        let released = send(WM_KEYUP);
         set_recording_window(None);
 
         TARGET_VK.store(0, Ordering::SeqCst);
@@ -785,7 +799,12 @@ mod tests {
             TARGET_VK.store(0, Ordering::SeqCst);
             TARGET_MODS.store(0, Ordering::SeqCst);
             SNAPSHOT_HANDLED.store(false, Ordering::SeqCst);
-            ESCAPE_CLAIMED.store(false, Ordering::SeqCst);
+            HELD_KEY.store(0, Ordering::SeqCst);
+            for keys in &CLAIMED_KEYS {
+                keys.store(0, Ordering::SeqCst);
+            }
+            OVERLAY_OPENED_OVER.store(0, Ordering::SeqCst);
+            WINDOWS_PANEL.store(false, Ordering::SeqCst);
             RECORDING_WINDOW.store(0, Ordering::SeqCst);
             HOOK_STATE.clear_poison();
             *hook_state() = None;
@@ -802,8 +821,20 @@ mod tests {
             received
         }
 
-        /// What the hook answers for one key message with the given modifiers held.
+        /// The editor opens as `window` and is in front.
+        fn open_editor(&self, window: &TestWindow) {
+            overlay_opened(window.0, window.0);
+        }
+
+        /// What the hook answers for one key message with the given modifiers held while the
+        /// editor, if it is open, is in front.
         fn send(&self, vk: u32, message: u32, mods: u32) -> LRESULT {
+            let overlay = HWND(OVERLAY_HWND.load(Ordering::SeqCst) as *mut _);
+            self.send_from(vk, message, mods, overlay)
+        }
+
+        /// The same with `foreground` in front.
+        fn send_from(&self, vk: u32, message: u32, mods: u32, foreground: HWND) -> LRESULT {
             let kb = create_test_kbdllhookstruct(vk);
             unsafe {
                 process_keyboard_hook(
@@ -811,8 +842,17 @@ mod tests {
                     WPARAM(message as usize),
                     LPARAM(&kb as *const _ as isize),
                     mods,
+                    foreground,
                 )
             }
+        }
+
+        /// Presses and releases a key; whether the hook took it. Press and release always go
+        /// the same way.
+        fn taken(&self, vk: u32, mods: u32) -> bool {
+            let down = self.send(vk, WM_KEYDOWN, mods);
+            assert_eq!(self.send(vk, WM_KEYUP, mods), down, "vk {vk:#x}");
+            down == LRESULT(1)
         }
     }
 
@@ -822,7 +862,12 @@ mod tests {
         }
     }
 
+    const ENTER: u32 = 0x0D;
     const ESCAPE: u32 = 0x1B;
+    const LEFT: u32 = 0x25;
+    const S: u32 = 0x53;
+    const U: u32 = 0x55;
+    const Z: u32 = 0x5A;
     const F9: u32 = 0x78;
 
     /// A message-only window that receives what the hook posts.
@@ -884,11 +929,11 @@ mod tests {
         let down = WPARAM(WM_KEYDOWN as usize);
         // A negative code means "do not process"; a null pointer has no key to read.
         assert_ne!(
-            unsafe { process_keyboard_hook(-1, down, lparam, 0) },
+            unsafe { process_keyboard_hook(-1, down, lparam, 0, HWND::default()) },
             LRESULT(1)
         );
         assert_ne!(
-            unsafe { process_keyboard_hook(0, down, LPARAM(0), 0) },
+            unsafe { process_keyboard_hook(0, down, LPARAM(0), 0, HWND::default()) },
             LRESULT(1)
         );
         assert_ne!(
@@ -953,8 +998,12 @@ mod tests {
             MOD_WIN.0,
         ];
 
-        OVERLAY_HWND.store(window.0.0 as isize, Ordering::SeqCst);
-        OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+        hook.open_editor(&window);
+        assert!(
+            hook.taken(ESCAPE, MOD_SHIFT.0),
+            "Shift alone keeps Esc with the editor"
+        );
+        assert!(window.take(WM_OVERLAY_KEYDOWN).is_some());
         for mods in modified {
             assert_ne!(hook.send(ESCAPE, WM_KEYDOWN, mods), LRESULT(1), "{mods:#x}");
             // The modifiers are often released first.
@@ -964,19 +1013,13 @@ mod tests {
             window.take(WM_OVERLAY_KEYDOWN).is_none(),
             "the editor sees no Esc"
         );
-        assert_eq!(
-            hook.send(ESCAPE, WM_KEYDOWN, MOD_SHIFT.0),
-            LRESULT(1),
-            "Shift alone keeps Esc with the editor"
-        );
-        assert!(window.take(WM_OVERLAY_KEYDOWN).is_some());
         OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
 
         crate::tray::queue_capture(Instant::now());
         assert!(crate::tray::capture_pending());
         while take_message(HWND::default(), crate::tray::WM_CANCEL_CAPTURE).is_some() {}
         for mods in modified {
-            assert_ne!(hook.send(ESCAPE, WM_KEYDOWN, mods), LRESULT(1), "{mods:#x}");
+            assert!(!hook.taken(ESCAPE, mods), "{mods:#x}");
         }
         assert!(
             take_message(HWND::default(), crate::tray::WM_CANCEL_CAPTURE).is_none(),
@@ -987,28 +1030,41 @@ mod tests {
     #[test]
     fn the_release_of_esc_goes_where_its_press_went() {
         let hook = HookTest::start();
-        OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+        let window = TestWindow::new();
+        let below = TestWindow::new();
+        hook.open_editor(&window);
         assert_eq!(hook.send(ESCAPE, WM_KEYDOWN, 0), LRESULT(1));
-        // This Esc closed the editor before it was released.
+        // This Esc closed the editor. Held on, it must not close a dialog in the window below.
         OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
-        assert_eq!(hook.send(ESCAPE, WM_KEYUP, 0), LRESULT(1));
+        let send_below = |message| hook.send_from(ESCAPE, message, 0, below.0);
+        assert_eq!(send_below(WM_KEYDOWN), LRESULT(1));
+        assert_eq!(send_below(WM_KEYUP), LRESULT(1));
         assert_ne!(
-            hook.send(ESCAPE, WM_KEYUP, 0),
+            send_below(WM_KEYUP),
             LRESULT(1),
             "only one release belongs to the press"
         );
+        assert_ne!(
+            send_below(WM_KEYDOWN),
+            LRESULT(1),
+            "the next press is not the editor's"
+        );
+        assert_ne!(send_below(WM_KEYUP), LRESULT(1));
 
-        // Held on, its auto-repeat reaches the window below, which then needs the release.
-        OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
-        assert_eq!(hook.send(ESCAPE, WM_KEYDOWN, 0), LRESULT(1));
-        OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+        // In a text box Esc goes to the window itself. Held on after it closed the box, it is
+        // not a new press that would close the editor as well.
+        while window.take(WM_OVERLAY_KEYDOWN).is_some() {}
+        hook.open_editor(&window);
+        set_overlay_text_editing(true);
+        assert_ne!(hook.send(ESCAPE, WM_KEYDOWN, 0), LRESULT(1));
+        set_overlay_text_editing(false);
         assert_ne!(hook.send(ESCAPE, WM_KEYDOWN, 0), LRESULT(1));
         assert_ne!(hook.send(ESCAPE, WM_KEYUP, 0), LRESULT(1));
+        assert!(window.take(WM_OVERLAY_KEYDOWN).is_none());
     }
 
     #[test]
     fn a_shortcut_released_in_the_editor_works_on_the_next_press() {
-        const S: u32 = 0x53;
         let hook = HookTest::start();
         let received = hook.listen();
         let window = TestWindow::new();
@@ -1019,8 +1075,12 @@ mod tests {
 
         assert_eq!(hook.send(S, WM_KEYDOWN, mods), LRESULT(1));
         assert!(received.try_recv().is_ok(), "the first press captures");
-        OVERLAY_HWND.store(window.0.0 as isize, Ordering::SeqCst);
-        OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+        hook.open_editor(&window);
+        // Still held, also with Shift released first, it is not the editor's Save.
+        for held in [mods, MOD_CONTROL.0] {
+            assert_eq!(hook.send(S, WM_KEYDOWN, held), LRESULT(1));
+        }
+        assert!(window.take(WM_OVERLAY_KEYDOWN).is_none());
         assert_eq!(
             hook.send(S, WM_KEYUP, mods),
             LRESULT(1),
@@ -1042,8 +1102,7 @@ mod tests {
     fn overlay_commands_are_posted_to_the_overlay_window() {
         let hook = HookTest::start();
         let window = TestWindow::new();
-        OVERLAY_HWND.store(window.0.0 as isize, Ordering::SeqCst);
-        OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+        hook.open_editor(&window);
 
         assert_eq!(hook.send(ESCAPE, WM_KEYDOWN, 0), LRESULT(1));
         let escape = window
@@ -1074,16 +1133,138 @@ mod tests {
         assert_eq!(hook.send(0x52, WM_KEYUP, 0), LRESULT(1));
         assert!(window.take(WM_OVERLAY_KEYDOWN).is_none());
 
-        // While text is typed only commands are taken; characters go to the focused window.
+        // While text is typed only Ctrl shortcuts are taken; characters and editing keys go to
+        // the focused window, where the emoji panel or the clipboard history can use them.
         set_overlay_text_editing(true);
         assert!(is_overlay_text_editing());
-        assert_ne!(hook.send(0x52, WM_KEYDOWN, 0), LRESULT(1));
+        for vk in [0x52, 0x08, ENTER, ESCAPE, LEFT] {
+            assert!(!hook.taken(vk, 0), "vk {vk:#x}");
+        }
         assert!(window.take(WM_OVERLAY_KEYDOWN).is_none());
-        assert_eq!(
-            hook.send(0x08, WM_KEYDOWN, 0),
-            LRESULT(1),
-            "Backspace edits"
+        assert!(hook.taken(Z, MOD_CONTROL.0));
+        assert!(window.take(WM_OVERLAY_KEYDOWN).is_some());
+    }
+
+    #[test]
+    fn keys_pressed_in_another_window_stay_there() {
+        let hook = HookTest::start();
+        let editor = TestWindow::new();
+        let search = TestWindow::new();
+        hook.open_editor(&editor);
+        // Start search or a program that came to the front over the open editor.
+        for (vk, mods) in [
+            (0x52, 0),
+            (ENTER, 0),
+            (LEFT, 0),
+            (ESCAPE, 0),
+            (S, MOD_CONTROL.0),
+        ] {
+            for message in [WM_KEYDOWN, WM_KEYUP] {
+                for front in [search.0, HWND::default()] {
+                    assert_ne!(
+                        hook.send_from(vk, message, mods, front),
+                        LRESULT(1),
+                        "vk {vk:#x}"
+                    );
+                }
+            }
+        }
+        assert!(editor.take(WM_OVERLAY_KEYDOWN).is_none());
+        assert!(
+            hook.taken(0x52, 0),
+            "back in front, the editor has its keys"
         );
+        assert!(editor.take(WM_OVERLAY_KEYDOWN).is_some());
+    }
+
+    #[test]
+    fn shortcuts_work_when_windows_keeps_the_editor_in_the_background() {
+        let hook = HookTest::start();
+        let editor = TestWindow::new();
+        let program = TestWindow::new();
+        let other = TestWindow::new();
+        let press = |front: &TestWindow| {
+            let taken = hook.send_from(0x52, WM_KEYDOWN, 0, front.0) == LRESULT(1);
+            hook.send_from(0x52, WM_KEYUP, 0, front.0);
+            taken
+        };
+        overlay_opened(editor.0, program.0);
+        assert!(press(&program), "the editor opened over this program");
+        // Once the user has been elsewhere, that program gets its keys again.
+        assert!(!press(&other));
+        assert!(!press(&program));
+        assert!(press(&editor));
+
+        overlay_opened(editor.0, program.0);
+        overlay_activated();
+        assert!(!press(&program), "the editor had been in front");
+    }
+
+    #[test]
+    fn a_panel_opened_with_the_windows_key_gets_the_plain_keys() {
+        const V: u32 = 0x56;
+        let hook = HookTest::start();
+        let editor = TestWindow::new();
+        hook.open_editor(&editor);
+        // Win+V opens the clipboard history over the editor.
+        assert!(!hook.taken(V, MOD_WIN.0));
+        for vk in [LEFT, ENTER, ESCAPE] {
+            assert!(!hook.taken(vk, 0), "vk {vk:#x}");
+        }
+        assert!(hook.taken(Z, MOD_CONTROL.0), "Ctrl shortcuts stay");
+        while editor.take(WM_OVERLAY_KEYDOWN).is_some() {}
+
+        // A key that arrived at the editor itself shows that no panel took it.
+        windows_panel_closed();
+        assert!(hook.taken(ENTER, 0));
+        assert!(editor.take(WM_OVERLAY_KEYDOWN).is_some());
+
+        // The same combination in another window says nothing about the editor.
+        let program = TestWindow::new();
+        hook.send_from(V, WM_KEYDOWN, MOD_WIN.0, program.0);
+        hook.send_from(V, WM_KEYUP, MOD_WIN.0, program.0);
+        assert!(hook.taken(ENTER, 0));
+    }
+
+    #[test]
+    fn a_held_key_runs_its_command_once_unless_it_moves_or_edits() {
+        let hook = HookTest::start();
+        let window = TestWindow::new();
+        hook.open_editor(&window);
+        let ctrl = MOD_CONTROL.0;
+        let posted = |vk: u32, mods: u32| {
+            for _ in 0..3 {
+                assert_eq!(hook.send(vk, WM_KEYDOWN, mods), LRESULT(1), "vk {vk:#x}");
+            }
+            assert_eq!(hook.send(vk, WM_KEYUP, mods), LRESULT(1), "vk {vk:#x}");
+            std::iter::from_fn(|| window.take(WM_OVERLAY_KEYDOWN)).count()
+        };
+        for (vk, mods) in [(ENTER, 0), (ESCAPE, 0), (U, ctrl), (S, ctrl), (0x54, ctrl)] {
+            assert_eq!(posted(vk, mods), 1, "vk {vk:#x}");
+            assert_eq!(posted(vk, mods), 1, "vk {vk:#x} pressed again");
+        }
+        for (vk, mods) in [(LEFT, 0), (0x08, 0), (0x2E, 0), (Z, ctrl), (0x59, ctrl)] {
+            assert_eq!(posted(vk, mods), 3, "vk {vk:#x}");
+        }
+
+        // The user goes to another window with the key still down.
+        assert_eq!(hook.send(LEFT, WM_KEYDOWN, 0), LRESULT(1));
+        assert!(window.take(WM_OVERLAY_KEYDOWN).is_some());
+        let other = TestWindow::new();
+        for message in [WM_KEYDOWN, WM_KEYUP] {
+            assert_eq!(hook.send_from(LEFT, message, 0, other.0), LRESULT(1));
+        }
+        assert!(window.take(WM_OVERLAY_KEYDOWN).is_none());
+    }
+
+    #[test]
+    fn a_release_lost_before_the_editor_opened_does_not_cost_a_press() {
+        let hook = HookTest::start();
+        let window = TestWindow::new();
+        // Enter confirmed a UAC prompt, where no hook sees its release.
+        HELD_KEY.store(ENTER, Ordering::SeqCst);
+        hook.open_editor(&window);
+        assert!(hook.taken(ENTER, 0));
         assert!(window.take(WM_OVERLAY_KEYDOWN).is_some());
     }
 
@@ -1091,20 +1272,15 @@ mod tests {
     fn suspended_overlay_input_lets_keys_through() {
         let hook = HookTest::start();
         let window = TestWindow::new();
-        OVERLAY_HWND.store(window.0.0 as isize, Ordering::SeqCst);
-        OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+        hook.open_editor(&window);
         assert!(is_overlay_active());
 
         assert!(!overlay_input_suspended());
         let outer = OverlayInputSuspension::new();
         let inner = OverlayInputSuspension::new();
         assert!(overlay_input_suspended());
-        assert_ne!(
-            hook.send(ESCAPE, WM_KEYDOWN, 0),
-            LRESULT(1),
-            "a dialog owns the keyboard"
-        );
-        assert_ne!(hook.send(0x52, WM_KEYDOWN, 0), LRESULT(1));
+        assert!(!hook.taken(ESCAPE, 0), "a dialog owns the keyboard");
+        assert!(!hook.taken(0x52, 0));
         assert!(window.take(WM_OVERLAY_KEYDOWN).is_none());
         drop(inner);
         assert!(
@@ -1240,6 +1416,7 @@ mod tests {
                 WPARAM(WM_KEYDOWN as usize),
                 LPARAM(&kb as *const _ as isize),
                 mods,
+                HWND::default(),
             )
         };
         assert_eq!(result, LRESULT(1));
@@ -1306,6 +1483,20 @@ mod tests {
             live & !(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_ALT.0 | MOD_WIN.0),
             0
         );
+    }
+
+    #[test]
+    fn message_modifiers_are_those_of_the_message() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+        // The state belongs to this thread; the real keyboard is not touched.
+        let mut before = [0u8; 256];
+        unsafe { GetKeyboardState(&mut before) }.expect("the thread's key state");
+        let mut held = [0u8; 256];
+        held[VK_SHIFT.0 as usize] = 0x80;
+        unsafe { SetKeyboardState(&held) }.expect("a key state for this thread");
+        let modifiers = message_modifiers();
+        unsafe { SetKeyboardState(&before) }.expect("the previous key state");
+        assert_eq!(modifiers, MOD_SHIFT.0);
     }
 
     #[test]

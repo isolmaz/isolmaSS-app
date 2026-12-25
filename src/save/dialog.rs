@@ -1,13 +1,21 @@
 //! The Save As dialog: a modal shell dialog that only a person at a desktop can answer.
-use super::generate_screenshot_filename_for;
+use super::{Destination, generate_screenshot_filename_for};
 use crate::settings::SaveFormat;
 use std::path::PathBuf;
 use windows::core::PCWSTR;
 
+/// The file types on offer, in the order of the dialog's list.
+const TYPES: [(SaveFormat, &str, PCWSTR); 2] = [
+    (SaveFormat::Png, "PNG", windows::core::w!("*.png")),
+    (SaveFormat::Jpeg, "JPEG", windows::core::w!("*.jpg;*.jpeg")),
+];
+
+/// Asks where to save, with `format` as the file type to start from. Returns the file and the
+/// format to write, `None` when the user cancels.
 pub fn choose_output_path(
     owner: windows::Win32::Foundation::HWND,
     format: SaveFormat,
-) -> windows::core::Result<Option<PathBuf>> {
+) -> windows::core::Result<Option<(Destination, SaveFormat)>> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
@@ -21,15 +29,17 @@ pub fn choose_output_path(
         .chain(Some(0))
         .collect();
     let extension: Vec<u16> = format.extension().encode_utf16().chain(Some(0)).collect();
-    let filter: Vec<u16> = format!("*.{}\0", format.extension())
-        .encode_utf16()
-        .collect();
-    let description: Vec<u16> = format!(
-        "{}\0",
-        crate::i18n::tf("{} image", &[&format.extension().to_uppercase()])
-    )
-    .encode_utf16()
-    .collect();
+    let names = TYPES
+        .map(|(_, name, _)| windows::core::HSTRING::from(crate::i18n::tf("{} image", &[&name])));
+    let types = [0, 1].map(|index: usize| COMDLG_FILTERSPEC {
+        pszName: PCWSTR(names[index].as_ptr()),
+        pszSpec: TYPES[index].2,
+    });
+    // The dialog counts from one.
+    let first = TYPES
+        .iter()
+        .position(|&(offered, ..)| offered == format)
+        .map_or(1, |index| index as u32 + 1);
     unsafe {
         dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
         dialog.SetTitle(&windows::core::HSTRING::from(crate::i18n::t(
@@ -37,10 +47,8 @@ pub fn choose_output_path(
         )))?;
         dialog.SetFileName(PCWSTR(name.as_ptr()))?;
         dialog.SetDefaultExtension(PCWSTR(extension.as_ptr()))?;
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: PCWSTR(description.as_ptr()),
-            pszSpec: PCWSTR(filter.as_ptr()),
-        }])?;
+        dialog.SetFileTypes(&types)?;
+        dialog.SetFileTypeIndex(first)?;
     }
     if let Err(error) = unsafe { dialog.Show(owner) } {
         if error.code() == windows::core::HRESULT::from_win32(1223) {
@@ -53,5 +61,9 @@ pub fn choose_output_path(
     unsafe {
         CoTaskMemFree(Some(raw.0.cast()));
     }
-    Ok(Some(PathBuf::from(path?)))
+    let selected = unsafe { dialog.GetFileTypeIndex()? } as usize;
+    let selected = TYPES
+        .get(selected.wrapping_sub(1))
+        .map_or(format, |&(offered, ..)| offered);
+    Ok(Some(Destination::resolve(PathBuf::from(path?), selected)))
 }

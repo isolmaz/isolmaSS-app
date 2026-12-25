@@ -409,7 +409,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
     let mut scheduled: Option<(Instant, bool)> = None;
     let mut msg = MSG::default();
     let mut running = true;
-    // Quit asked while an upload is in flight; the loop ends once the upload card is done.
+    // Quit asked while an upload or a save is running; the loop ends once it is done.
     let mut exit_requested = false;
     while running {
         let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
@@ -429,6 +429,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                 let _ = KillTimer(tray::window_handle(), CAPTURE_TIMER);
             }
             if let Some((triggered, last_region)) = scheduled.take() {
+                tray::end_countdown();
                 capture(triggered, last_region);
                 reload = true;
             }
@@ -467,13 +468,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                                 crate::i18n::t("Could not start the capture timer."),
                             );
                         } else {
-                            tray::show_notification(
-                                crate::i18n::t("Capture timer"),
-                                &i18n::tf(
-                                    "Capturing in {} s. Press Esc to cancel.",
-                                    &[&(settings.capture_delay_ms as f64 / 1000.0)],
-                                ),
-                            );
+                            tray::announce_countdown(settings.capture_delay_ms);
                         }
                     } else {
                         capture(triggered, last_region);
@@ -485,6 +480,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                         let _ = KillTimer(tray::window_handle(), CAPTURE_TIMER);
                     }
                     scheduled = None;
+                    tray::end_countdown();
                     tray::capture_finished();
                 }
                 TrayCommand::Settings => {
@@ -492,6 +488,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                         let _ = KillTimer(tray::window_handle(), CAPTURE_TIMER);
                     }
                     scheduled = None;
+                    tray::end_countdown();
                     tray::capture_finished();
                     match show_settings_dialog(&settings, Some(tray::window_handle())) {
                         Ok(Some(latest)) => apply_settings(&mut settings, latest, &mut runtime),
@@ -559,12 +556,17 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                         let _ = KillTimer(tray::window_handle(), CAPTURE_TIMER);
                     }
                     scheduled = None;
+                    tray::end_countdown();
                     tray::capture_finished();
                     exit_requested = true;
                 }
             }
         }
-        if exit_requested && !toast::upload_in_flight() {
+        // A save that failed left the only copy of its image in a pin, which quitting would close.
+        if exit_requested && pin::take_failed_save() {
+            exit_requested = false;
+        }
+        if exit_requested && !toast::upload_in_flight() && !pin::saving() {
             running = false;
         }
         if reload {

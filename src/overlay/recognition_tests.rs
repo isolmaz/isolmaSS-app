@@ -536,6 +536,7 @@ fn request_exports(state: &mut OverlayState, window: &TestWindow, mut check: imp
     for action in [
         ToolbarAction::Copy,
         ToolbarAction::Save,
+        ToolbarAction::SaveAs,
         ToolbarAction::Upload,
         ToolbarAction::Pin,
     ] {
@@ -577,6 +578,7 @@ fn nothing_is_exported_while_a_redaction_is_running() {
     release.send(()).unwrap();
     settle(&mut state, &window);
     press(&mut state, &window, 's', CTRL);
+    finish_saves();
     assert_eq!(
         folder.entries().len(),
         1,

@@ -186,6 +186,18 @@ pub(super) fn take_action_error() -> Option<(String, String)> {
     ACTION_ERROR.with(|pending| pending.borrow_mut().take())
 }
 
+/// Runs the message loop until the saves the editor started have ended and were reported.
+pub(super) fn finish_saves() {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW};
+    let mut msg = MSG::default();
+    while crate::pin::saving() {
+        unsafe {
+            assert!(GetMessageW(&mut msg, None, 0, 0).0 > 0, "a save reports");
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 /// A fresh temporary folder, removed with its contents on drop.
 pub(super) struct TempDir(pub(super) std::path::PathBuf);
 

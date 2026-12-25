@@ -170,11 +170,15 @@ impl OverlayState {
             .is_some_and(|job| job.intent == Intent::RedactSensitive)
     }
 
-    /// Whether Copy, Save, Save as, Upload and Pin have to be refused because an automatic
-    /// redaction is still running: the image would leave without its boxes. A notice says so.
+    /// Whether Copy, Save, Save as, Upload and Pin have to be refused. An editor that has handed
+    /// its image over and is closing does not hand it over again. While an automatic redaction
+    /// is still running, the image would leave without its boxes; a notice says so.
     /// A worker that has ended cannot refuse them forever, even if its message was lost: its
     /// result is applied here, and once the user has seen it the next export goes through.
     pub(super) fn export_blocked(&mut self, hwnd: HWND) -> bool {
+        if self.closing {
+            return true;
+        }
         if !self.is_redacting() {
             return false;
         }

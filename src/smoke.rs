@@ -3,7 +3,7 @@ use crate::annotation::{
     snap_square,
 };
 use crate::capture::{CaptureBuffer, Rect};
-use crate::clipboard::{copy_dib_to_clipboard, flatten_selection_to_dib};
+use crate::clipboard::copy_image;
 use crate::hotkey::{self, HotkeyConfig, start_hotkey_listener};
 use crate::save::{default_save_directory, generate_screenshot_filename, save_buffer_to_png};
 use crate::settings::{PRESET_COLORS, Settings};
@@ -263,7 +263,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     // Single-Click Window Snap (EnumWindows + DWM)
     // ------------------------------------------------------------
     println!("\nTesting Single-Click Window Snap (EnumWindows + DWM Extended Frame Bounds)...");
-    let windows = get_visible_windows(None);
+    let windows = get_visible_windows();
     assert!(!windows.is_empty());
     for (i, win) in windows.iter().take(5).enumerate() {
         println!(
@@ -280,7 +280,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     let first_win = &windows[0];
     let center_x = (first_win.bounds.left + first_win.bounds.right) / 2;
     let center_y = (first_win.bounds.top + first_win.bounds.bottom) / 2;
-    let hit = find_window_at_point((center_x, center_y), None);
+    let hit = find_window_at_point((center_x, center_y));
     assert!(hit.is_some());
     println!("  -> PASSED");
 
@@ -470,13 +470,6 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     // Copy to Clipboard (DIB Flattening)
     // ------------------------------------------------------------
     println!("\nTesting Copy to Clipboard & Standalone DIB Generation...");
-    let sample_dib = flatten_selection_to_dib(
-        &capture.original,
-        capture.width,
-        capture.height,
-        &Rect::new(100, 100, 400, 300),
-    )?;
-    assert!(sample_dib.len() > 40);
     // A competing clipboard owner must fail without retaining each allocated DIB.
     let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -494,7 +487,8 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
         owner.join().map_err(|_| "Clipboard holder failed")?;
         return Err("Clipboard is busy; retry the smoke check.".into());
     }
-    let large_dib = vec![0u8; 8 * 1024 * 1024];
+    let large = Rect::new(0, 0, 2048, 1024);
+    let large_pixels = vec![0u8; 2048 * 1024 * 4];
     let mut before = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX::default();
     unsafe {
         GetProcessMemoryInfo(
@@ -505,7 +499,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     let failed = (0..32)
-        .filter(|_| copy_dib_to_clipboard(None, &large_dib).is_err())
+        .filter(|_| copy_image(None, &large_pixels, 2048, 1024, &large).is_err())
         .count();
     release_tx.send(())?;
     owner.join().map_err(|_| "Clipboard holder failed")?;
@@ -523,8 +517,14 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
         after.PrivateUsage.saturating_sub(before.PrivateUsage) < 24 * 1024 * 1024,
         "Failed copies retained image-sized allocations"
     );
-    drop(large_dib);
-    copy_dib_to_clipboard(None, &sample_dib)?;
+    drop(large_pixels);
+    copy_image(
+        None,
+        &capture.original,
+        capture.width,
+        capture.height,
+        &Rect::new(100, 100, 400, 300),
+    )?;
     println!("  - Standalone 32-bit DIB copied to Windows Clipboard.");
     println!("  -> PASSED");
 
@@ -570,23 +570,11 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     {
-        #[link(name = "gdiplus")]
-        unsafe extern "system" {
-            fn GdipLoadImageFromFile(
-                path: windows::core::PCWSTR,
-                image: *mut *mut std::ffi::c_void,
-            ) -> i32;
-            fn GdipBitmapGetPixel(
-                image: *mut std::ffi::c_void,
-                x: i32,
-                y: i32,
-                color: *mut u32,
-            ) -> i32;
-            fn GdipGetImageWidth(image: *mut std::ffi::c_void, width: *mut u32) -> i32;
-            fn GdipGetImageHeight(image: *mut std::ffi::c_void, height: *mut u32) -> i32;
-        }
         use std::os::windows::ffi::OsStrExt;
-        let _token = crate::save::GdiPlusToken::start()?;
+        use windows::Win32::Graphics::GdiPlus::{
+            GdipBitmapGetPixel, GdipCreateBitmapFromFile, GdipGetImageHeight, GdipGetImageWidth, Ok,
+        };
+        assert!(crate::drawing::gdiplus_ready(), "GDI+ starts");
         let filename: Vec<u16> = saved_path
             .as_os_str()
             .encode_wide()
@@ -594,21 +582,21 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         let mut raw = std::ptr::null_mut();
         assert_eq!(
-            unsafe { GdipLoadImageFromFile(windows::core::PCWSTR(filename.as_ptr()), &mut raw) },
-            0
+            unsafe { GdipCreateBitmapFromFile(windows::core::PCWSTR(filename.as_ptr()), &mut raw) },
+            Ok
         );
         let bitmap = crate::save::GdiPlusBitmap(raw);
         let mut width = 0;
         let mut height = 0;
-        assert_eq!(unsafe { GdipGetImageWidth(bitmap.0, &mut width) }, 0);
-        assert_eq!(unsafe { GdipGetImageHeight(bitmap.0, &mut height) }, 0);
+        assert_eq!(unsafe { GdipGetImageWidth(raw.cast(), &mut width) }, Ok);
+        assert_eq!(unsafe { GdipGetImageHeight(raw.cast(), &mut height) }, Ok);
         assert_eq!((width, height), (300, 200));
         for y in 0..200 {
             for x in 0..300 {
                 let mut actual = 0;
                 assert_eq!(
                     unsafe { GdipBitmapGetPixel(bitmap.0, x, y, &mut actual) },
-                    0
+                    Ok
                 );
                 let offset = ((y + 50) * capture.width + x + 50) as usize * 4;
                 let rgb = &capture.original[offset..offset + 3];
@@ -809,7 +797,9 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     // ------------------------------------------------------------
     println!("\nTesting Overlay Keyboard Routing, Esc Flow & Text Tool...");
 
-    // 1. Hook routing when overlay is active
+    // 1. Hook routing when overlay is active. No window has this handle; the hook only compares
+    // it with the one in front.
+    let editor = windows::Win32::Foundation::HWND(std::ptr::dangling_mut());
     let kb_esc = hotkey::create_test_kbdllhookstruct(
         windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as u32,
     );
@@ -820,7 +810,8 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
 
     // When overlay inactive: Esc passes through
     hotkey::unregister_overlay();
-    let res_inactive = unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_esc, 0) };
+    let res_inactive =
+        unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_esc, 0, editor) };
     assert_ne!(
         res_inactive,
         windows::Win32::Foundation::LRESULT(1),
@@ -828,8 +819,9 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // When overlay active: Esc is consumed with LRESULT(1)
-    hotkey::register_overlay(windows::Win32::Foundation::HWND::default())?;
-    let res_active = unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_esc, 0) };
+    hotkey::register_overlay(editor)?;
+    let res_active =
+        unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_esc, 0, editor) };
     assert_eq!(
         res_active,
         windows::Win32::Foundation::LRESULT(1),
@@ -840,7 +832,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     hotkey::set_overlay_text_editing(true);
     let kb_char = hotkey::create_test_kbdllhookstruct(0x41); // 'A'
     let lparam_char = windows::Win32::Foundation::LPARAM(&kb_char as *const _ as isize);
-    let res_edit = unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_char, 0) };
+    let res_edit = unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_char, 0, editor) };
     assert_ne!(
         res_edit,
         windows::Win32::Foundation::LRESULT(1),
@@ -851,7 +843,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     hotkey::set_overlay_text_editing(false);
     let kb_tool = hotkey::create_test_kbdllhookstruct(0x52); // 'R' (Rectangle)
     let lparam_tool = windows::Win32::Foundation::LPARAM(&kb_tool as *const _ as isize);
-    let res_tool = unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_tool, 0) };
+    let res_tool = unsafe { hotkey::process_keyboard_hook(0, wparam_down, lparam_tool, 0, editor) };
     assert_eq!(
         res_tool,
         windows::Win32::Foundation::LRESULT(1),
@@ -866,6 +858,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
             wparam_down,
             lparam_ctrl_c,
             windows::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL.0,
+            editor,
         )
     };
     assert_eq!(

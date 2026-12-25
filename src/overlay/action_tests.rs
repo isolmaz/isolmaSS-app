@@ -272,8 +272,9 @@ fn the_save_button_writes_the_selection_and_closes_when_asked_to() {
         &window,
         ToolbarItem::Action(ToolbarAction::Save),
     );
+    assert!(!window.exists(), "the editor does not wait for the file");
+    finish_saves();
     assert_eq!(folder.entries().len(), 1);
-    assert!(!window.exists());
 }
 
 #[test]
@@ -287,6 +288,7 @@ fn the_save_button_can_keep_the_editor_open() {
         &window,
         ToolbarItem::Action(ToolbarAction::Save),
     );
+    finish_saves();
     assert_eq!(folder.entries().len(), 1);
     assert!(window.exists());
     assert!(state.scene_dirty);
@@ -305,9 +307,11 @@ fn the_save_button_reports_a_failed_save() {
         &window,
         ToolbarItem::Action(ToolbarAction::Save),
     );
+    finish_saves();
     let (title, _) = take_action_error().expect("the failure is reported");
     assert_eq!(title, crate::i18n::t("Save failed"));
     assert!(window.take(WM_EDITOR_ERROR).is_some());
+    assert!(window.exists(), "the editor still has the image");
 }
 
 #[test]
@@ -400,22 +404,40 @@ fn exports_need_a_selection() {
         state.copy_selection_to_clipboard(window.0),
         Err(expected.to_string())
     );
-    assert_eq!(state.save_selection_to_file(), Err(expected.to_string()));
+    assert_eq!(state.start_save(window.0, None), Err(expected.to_string()));
     assert_eq!(state.upload_selection(window.0), Err(expected.to_string()));
     assert!(!state.committed_result);
 }
 
 #[test]
 fn saving_writes_the_exported_selection_as_a_png() {
+    let _ = take_action_error();
+    let window = TestWindow::new();
     let folder = TempDir::new("export-save");
     let mut state = export_state(&folder);
-    let path = state.save_selection_to_file().expect("the file is saved");
-    assert_eq!(path.parent(), Some(folder.0.as_path()));
-    let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(state.start_save(window.0, None), Ok(()));
     assert!(state.committed_result);
     // The editor scene is back in the buffer for the next frame.
     assert!(state.toolbar.is_some());
+    finish_saves();
+    let files = folder.entries();
+    assert_eq!(files.len(), 1);
+    let bytes = std::fs::read(&files[0]).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(take_action_error().is_none());
+}
+
+#[test]
+fn a_file_chosen_in_save_as_gets_the_format_chosen_there() {
+    let window = TestWindow::new();
+    let folder = TempDir::new("export-save-as");
+    let mut state = export_state(&folder);
+    let chosen = folder.0.join("chosen.jpg");
+    let destination = Destination::Chosen(chosen.clone());
+    state.save_selection(window.0, Some((destination, SaveFormat::Jpeg)));
+    finish_saves();
+    assert_eq!(folder.entries(), std::slice::from_ref(&chosen));
+    assert_eq!(std::fs::read(&chosen).unwrap()[..3], [0xff, 0xd8, 0xff]);
 }
 
 #[test]
@@ -462,6 +484,35 @@ fn finishing_an_upload_closes_the_editor_window() {
     assert_eq!(state.finish_upload(window.0), Ok(()));
     assert!(state.committed_result);
     assert!(window.take(WM_CLOSE).is_some());
+}
+
+#[test]
+fn an_editor_that_is_closing_hands_its_image_over_only_once() {
+    let window = TestWindow::new();
+    let folder = TempDir::new("export-closing");
+    let mut state = export_state(&folder);
+    assert_eq!(state.finish_upload(window.0), Ok(()));
+    assert!(window.take(WM_CLOSE).is_some());
+    for action in [
+        ToolbarAction::Copy,
+        ToolbarAction::Save,
+        ToolbarAction::SaveAs,
+        ToolbarAction::Upload,
+        ToolbarAction::Pin,
+    ] {
+        activate(&mut state, &window, ToolbarItem::Action(action));
+    }
+    for message in [
+        WM_CLOSE,
+        WM_EDITOR_SAVE_AS,
+        WM_EDITOR_CLOUD_SETUP,
+        WM_EDITOR_PIN,
+    ] {
+        assert!(!window.has(message), "message {message:#x}");
+    }
+    assert!(!crate::pin::saving());
+    assert!(folder.entries().is_empty());
+    assert_eq!(state.notice, None, "there is nothing to tell the user");
 }
 
 #[test]
@@ -513,8 +564,8 @@ fn the_command_menu_lists_every_tool_even_when_the_strip_is_collapsed() {
     let menu = state.command_menu_buttons().expect("a toolbar is laid out");
     assert_eq!(
         menu.len(),
-        shown.len() + MORE_TOOLS.len() + 1 + 2,
-        "the hidden tools, Pin and the two text recognition commands"
+        shown.len() + MORE_TOOLS.len() + 5,
+        "the hidden tools and the five commands without a button"
     );
     let items: Vec<ToolbarItem> = menu.iter().map(|b| b.item).collect();
     let undo = items
@@ -553,12 +604,12 @@ fn an_expanded_strip_needs_no_extra_tool_entries() {
     state.tools_expanded = true;
     state.composite_scene();
     let shown = state.toolbar.as_ref().unwrap().buttons.len();
-    // Only Pin and the two text recognition commands are added.
-    assert_eq!(state.command_menu_buttons().unwrap().len(), shown + 1 + 2);
+    // Only the five commands without a button are added.
+    assert_eq!(state.command_menu_buttons().unwrap().len(), shown + 5);
 }
 
 #[test]
-fn the_command_menu_offers_pin_and_the_text_recognition_commands_right_after_upload() {
+fn the_command_menu_offers_every_command_without_a_button_next_to_its_kin() {
     let state = state_with_toolbar();
     let items: Vec<ToolbarItem> = state
         .command_menu_buttons()
@@ -566,23 +617,31 @@ fn the_command_menu_offers_pin_and_the_text_recognition_commands_right_after_upl
         .iter()
         .map(|button| button.item)
         .collect();
-    let upload = items
+    let save = items
         .iter()
-        .position(|item| *item == ToolbarItem::Action(ToolbarAction::Upload))
+        .position(|item| *item == ToolbarItem::Action(ToolbarAction::Save))
         .unwrap();
     assert_eq!(
-        &items[upload + 1..upload + 5],
+        &items[save..],
         &[
+            ToolbarItem::Action(ToolbarAction::Save),
+            ToolbarItem::Action(ToolbarAction::SaveAs),
+            ToolbarItem::Action(ToolbarAction::Copy),
+            ToolbarItem::Action(ToolbarAction::Upload),
             ToolbarItem::Action(ToolbarAction::Pin),
             ToolbarItem::Action(ToolbarAction::CopyText),
             ToolbarItem::Action(ToolbarAction::RedactSensitive),
+            ToolbarItem::Action(ToolbarAction::SelectMonitor),
             ToolbarItem::Action(ToolbarAction::Settings),
+            ToolbarItem::Action(ToolbarAction::Cancel),
         ]
     );
     for command in [
+        ToolbarAction::SaveAs,
         ToolbarAction::Pin,
         ToolbarAction::CopyText,
         ToolbarAction::RedactSensitive,
+        ToolbarAction::SelectMonitor,
     ] {
         let item = ToolbarItem::Action(command);
         assert_eq!(items.iter().filter(|listed| **listed == item).count(), 1);
@@ -604,6 +663,23 @@ fn choosing_pin_in_the_command_menu_asks_for_a_pin_instead_of_clicking() {
         !window.has(WM_LBUTTONDOWN),
         "no click is replayed at the menu entry's empty rectangle"
     );
+}
+
+#[test]
+fn save_as_and_the_whole_monitor_work_from_the_command_menu() {
+    let window = TestWindow::new();
+    let mut state = state_with_toolbar();
+    let buttons = state.command_menu_buttons().unwrap();
+    let mut choose = |action| {
+        let item = ToolbarItem::Action(action);
+        state.apply_command_menu_choice(window.0, &buttons, Ok(Some(item)));
+    };
+    choose(ToolbarAction::SaveAs);
+    assert!(window.take(WM_EDITOR_SAVE_AS).is_some());
+    choose(ToolbarAction::SelectMonitor);
+    assert!(!window.has(WM_LBUTTONDOWN), "neither has a button to click");
+    assert_eq!(state.committed_selection(), Some(Rect::new(0, 0, 640, 480)));
+    assert!(state.can_undo());
 }
 
 #[test]
@@ -906,7 +982,7 @@ fn every_export_remembers_its_region_in_screen_coordinates() {
         Rc::get_mut(&mut state.capture).expect("unshared capture").x = 40;
         let outcome = match export {
             0 => state.copy_selection_to_clipboard(window.0),
-            1 => state.save_selection_to_file().map(|_| ()),
+            1 => state.start_save(window.0, None),
             _ => state.finish_upload(window.0),
         };
         assert_eq!(outcome, Ok(()), "export {export}");
@@ -917,6 +993,7 @@ fn every_export_remembers_its_region_in_screen_coordinates() {
         );
         assert!(state.committed_result);
     }
+    finish_saves();
 }
 
 #[test]

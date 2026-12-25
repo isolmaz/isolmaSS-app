@@ -3,16 +3,16 @@ use crate::annotation::{
     MergeKey, ToolKind, render_pen_preview, snap_angle_45, snap_square,
 };
 use crate::capture::{CaptureBuffer, Rect, SelectionHitZone};
-use crate::clipboard::{copy_dib_to_clipboard, flatten_selection_to_dib};
+use crate::clipboard::copy_image;
 use crate::hotkey::{
     WM_OVERLAY_CHAR, WM_OVERLAY_KEYDOWN, register_overlay, set_overlay_ime_composing,
     set_overlay_text_editing, unregister_overlay,
 };
 use crate::ocr::Intent;
-use crate::save::save_screenshot;
-use crate::settings::{Settings, show_settings_dialog};
+use crate::save::Destination;
+use crate::settings::{SaveFormat, Settings, show_settings_dialog};
 use crate::toolbar::{MORE_TOOLS, Toolbar, ToolbarAction, ToolbarItem};
-use crate::window_snap::{WindowInfo, find_window_in_list, get_visible_windows};
+use crate::window_snap::{WindowInfo, get_visible_windows, snap_area};
 use std::ffi::c_void;
 use std::rc::Rc;
 use windows::Win32::Foundation::{
@@ -28,22 +28,23 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_CONTROL, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_ESCAPE, VK_OEM_COMMA, VK_RETURN, VK_SHIFT, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_OEM_COMMA, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCaretBlinkTime,
     GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LWA_ALPHA, LoadCursorW,
-    MA_ACTIVATE, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_SHOW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow, WM_CAPTURECHANGED,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    MA_ACTIVATE, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_SHOW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
+mod mouse;
 mod recognition;
 mod render;
 mod session;
@@ -84,6 +85,13 @@ const WM_EDITOR_ERROR: u32 = 0x8000 + 302;
 const WM_EDITOR_SAVE_AS: u32 = 0x8000 + 303;
 const WM_EDITOR_PICK_COLOR: u32 = 0x8000 + 304;
 const WM_EDITOR_CLOUD_SETUP: u32 = 0x8000 + 305;
+/// Opens the command menu. It is posted because the menu runs a message loop of its own, which
+/// must not start while a handler has the state borrowed.
+const WM_EDITOR_MENU: u32 = 0x8000 + 306;
+/// The editor became the active window (`wParam` 1) or stopped being it (0).
+const WM_EDITOR_ACTIVATED: u32 = 0x8000 + 307;
+/// The displays changed; posted, so that Windows has moved the windows before it is handled.
+const WM_EDITOR_DISPLAYS: u32 = 0x8000 + 308;
 const WM_EDITOR_PIN: u32 = 0x8000 + 330;
 /// Posted by the text recognition worker: `lParam` is the id of the finished job.
 const WM_EDITOR_RECOGNIZED: u32 = 0x8000 + 360;
@@ -107,6 +115,44 @@ fn release_mouse() {
             let _ = ReleaseCapture();
         }
     }
+}
+
+/// Whether a dialog on top of the editor keeps `message` from it: input, and what a key or a
+/// click before the dialog still asks for. Cloudflare setup goes through, because an upload
+/// waits for it.
+fn is_kept_from_editor(message: u32) -> bool {
+    matches!(
+        message,
+        WM_OVERLAY_KEYDOWN
+            | WM_OVERLAY_CHAR
+            | WM_CHAR
+            | WM_KEYDOWN
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_MOUSEMOVE
+            | WM_MOUSEWHEEL
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONUP
+            | WM_TIMER
+            | WM_EDITOR_SETTINGS
+            | WM_EDITOR_PICK_COLOR
+            | WM_EDITOR_SAVE_AS
+            | WM_EDITOR_MENU
+            | WM_EDITOR_PIN
+    )
+}
+
+/// Queues one of the `WM_EDITOR_*` requests that need no further data.
+fn post_request(hwnd: HWND, message: u32) {
+    unsafe {
+        let _ = PostMessageW(hwnd, message, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// The pointer's screen position; a point outside every monitor when Windows cannot tell.
+fn pointer_on_screen() -> (i32, i32) {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    unsafe { GetCursorPos(&mut point) }.map_or((i32::MIN, i32::MIN), |()| (point.x, point.y))
 }
 
 pub fn tool_for_key(vk: u32) -> Option<ToolKind> {
@@ -151,6 +197,13 @@ pub fn is_editor_shortcut(vk: u32, modifiers: u32, editing: bool) -> bool {
     } else {
         matches!(vk, 8 | 13 | 27 | 35..=40 | 46) || !editing && tool_for_key(vk).is_some()
     }
+}
+
+/// Whether holding this shortcut down repeats it: the arrows, Backspace, Delete, undo and redo.
+/// Everything else runs once per press, so a held key neither uploads twice nor closes the
+/// editor right after committing a text.
+pub fn is_repeating_shortcut(vk: u32, modifiers: u32) -> bool {
+    matches!(vk, 8 | 37..=40 | 46) || modifiers & MOD_CONTROL.0 != 0 && matches!(vk, 0x59 | 0x5a)
 }
 
 fn rects_intersect(a: &Rect, b: &Rect) -> bool {
@@ -542,23 +595,28 @@ fn selection_work_viewport(capture: &CaptureBuffer, selection: Rect) -> Rect {
     monitor_work_viewport(monitor, capture)
 }
 
-/// Work area of `monitor` in capture coordinates, the whole capture when Windows cannot
-/// report it.
+/// Work area of `monitor` in capture coordinates; the whole capture when Windows cannot report
+/// it or when the monitor was attached after the capture and lies outside of it.
 fn monitor_work_viewport(monitor: HMONITOR, capture: &CaptureBuffer) -> Rect {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
-        Rect::new(
-            info.rcWork.left - capture.x,
-            info.rcWork.top - capture.y,
-            info.rcWork.right - capture.x,
-            info.rcWork.bottom - capture.y,
-        )
-        .clamp(capture.width, capture.height)
-    } else {
+    // Left empty when the call fails.
+    unsafe {
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    let work = Rect::new(
+        info.rcWork.left - capture.x,
+        info.rcWork.top - capture.y,
+        info.rcWork.right - capture.x,
+        info.rcWork.bottom - capture.y,
+    )
+    .clamp(capture.width, capture.height);
+    if work.is_empty() {
         Rect::new(0, 0, capture.width, capture.height)
+    } else {
+        work
     }
 }
 
@@ -731,11 +789,21 @@ fn fade_alpha(elapsed_ms: u32) -> u8 {
     (1.0 + 254.0 * eased).round() as u8
 }
 
-/// Stops the caret timer and hands the keyboard back to shortcuts and the IME.
+/// Hands the keyboard to a text box that opens: the caret blinks and the IME works.
+fn start_text_input(hwnd: HWND) {
+    text::enable_ime(hwnd, true);
+    set_overlay_text_editing(true);
+    start_caret_timer(hwnd);
+}
+
+/// Stops the caret timer and hands the keyboard back to shortcuts. The IME is off outside text
+/// boxes; whatever it was still composing is dropped.
 fn stop_text_input(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(hwnd, CARET_TIMER);
     }
+    text::take_composition(hwnd);
+    text::enable_ime(hwnd, false);
     set_overlay_text_editing(false);
     set_overlay_ime_composing(false);
 }
@@ -796,6 +864,8 @@ pub struct OverlayState {
     bits_ptr: *mut u8,
 
     committed_result: bool,
+    /// The image was handed to its upload card or pin and the window is about to close.
+    closing: bool,
     setup_pending: bool,
     scene_dirty: bool,
     base_cache: Vec<u8>,
@@ -909,9 +979,9 @@ impl OverlayState {
     }
 
     /// Moves or resizes the pressed object for the pointer at `pt`; history gets one command
-    /// on release. Returns the area to redraw, `None` while the press is still a click.
-    fn drag_object(&mut self, pt: (i32, i32)) -> Option<Rect> {
-        let drag = self.dragging_object.as_ref()?;
+    /// on release. `None` while the press is still a click.
+    fn drag_object(&mut self, pt: (i32, i32)) -> Option<()> {
+        let drag = self.dragging_object.as_mut()?;
         if !drag.moved && !exceeds_drag_threshold(drag.last_pos, pt, drag_threshold(self.dpi)) {
             return None;
         }
@@ -920,7 +990,6 @@ impl OverlayState {
             .objects
             .iter_mut()
             .find(|object| object.id == drag.id)?;
-        let before = object.bounds();
         match drag.action {
             DragObjectAction::Move => {
                 let bounds = object.geometry_bounds();
@@ -950,11 +1019,9 @@ impl OverlayState {
                 object.resize_from(&drag.original_kind, handle, cursor, limit);
             }
         }
-        let dirty = before.union(&object.bounds()).inflate(8, 8);
-        let drag = self.dragging_object.as_mut()?;
         drag.last_pos = pt;
         drag.moved = true;
-        Some(dirty)
+        Some(())
     }
 
     /// Makes `tool` the active tool. The colour picker remembers the tool it interrupted;
@@ -1236,6 +1303,7 @@ impl OverlayState {
             old_bmp: HGDIOBJ::default(),
             bits_ptr: std::ptr::null_mut(),
             committed_result: false,
+            closing: false,
             setup_pending: false,
             scene_dirty: false,
             base_cache: Vec::new(),
@@ -1320,8 +1388,10 @@ impl OverlayState {
             || self.thickness_drag.is_some()
     }
 
+    /// Ends typing and keeps the text, including what the IME is still composing.
     fn commit_text(&mut self, hwnd: HWND) {
-        if let Some(edit) = self.text_edit.take() {
+        if let Some(mut edit) = self.text_edit.take() {
+            edit.insert_text(&text::take_composition(hwnd));
             stop_text_input(hwnd);
             let text = edit.text.clone();
             if text.trim().is_empty() {
@@ -1411,6 +1481,7 @@ impl OverlayState {
             ToolbarItem::Action(
                 ToolbarAction::Copy
                     | ToolbarAction::Save
+                    | ToolbarAction::SaveAs
                     | ToolbarAction::Upload
                     | ToolbarAction::Pin
             )
@@ -1436,33 +1507,12 @@ impl OverlayState {
                 self.redo();
                 self.redraw(hwnd);
             }
-            ToolbarItem::Action(ToolbarAction::Save) => match self.save_selection_to_file() {
-                Ok(path) => {
-                    if self.settings.notify_after_save {
-                        crate::tray::show_saved_notification(&path);
-                    }
-                    if self.settings.close_after_action {
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                    } else {
-                        self.redraw(hwnd);
-                    }
-                }
-                Err(error) => Self::show_action_error(hwnd, crate::i18n::t("Save failed"), &error),
-            },
-            ToolbarItem::Action(ToolbarAction::Copy) => {
-                match self.copy_selection_to_clipboard(hwnd) {
-                    Ok(()) => {
-                        if self.settings.close_after_action {
-                            let _ = unsafe { DestroyWindow(hwnd) };
-                        } else {
-                            self.redraw(hwnd);
-                        }
-                    }
-                    Err(error) => {
-                        Self::show_action_error(hwnd, crate::i18n::t("Copy failed"), &error)
-                    }
-                }
+            ToolbarItem::Action(ToolbarAction::Save) => self.save_selection(hwnd, None),
+            ToolbarItem::Action(ToolbarAction::SaveAs) => post_request(hwnd, WM_EDITOR_SAVE_AS),
+            ToolbarItem::Action(ToolbarAction::SelectMonitor) => {
+                self.select_whole_monitor(hwnd, pointer_on_screen());
             }
+            ToolbarItem::Action(ToolbarAction::Copy) => self.copy_selection(hwnd),
             ToolbarItem::Action(ToolbarAction::Upload) => {
                 if let Err(error) = self.upload_selection(hwnd) {
                     Self::show_action_error(hwnd, crate::i18n::t("Upload failed"), &error);
@@ -1475,26 +1525,12 @@ impl OverlayState {
             ToolbarItem::Action(ToolbarAction::RedactSensitive) => {
                 self.start_recognition(hwnd, Intent::RedactSensitive)
             }
-            ToolbarItem::Action(ToolbarAction::Settings) => unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_EDITOR_SETTINGS,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            },
+            ToolbarItem::Action(ToolbarAction::Settings) => post_request(hwnd, WM_EDITOR_SETTINGS),
             ToolbarItem::Action(ToolbarAction::Cancel) => {
                 self.discard_session();
                 self.redraw(hwnd);
             }
-            ToolbarItem::Color => unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_EDITOR_PICK_COLOR,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            },
+            ToolbarItem::Color => post_request(hwnd, WM_EDITOR_PICK_COLOR),
             ToolbarItem::TextBackground => {
                 self.toggle_text_background();
                 self.redraw(hwnd);
@@ -1559,8 +1595,7 @@ impl OverlayState {
             edit.move_to(at, false);
         }
         self.text_edit = Some(edit);
-        start_caret_timer(hwnd);
-        set_overlay_text_editing(true);
+        start_text_input(hwnd);
         self.selected_id = None;
         self.redraw(hwnd);
         true
@@ -1582,11 +1617,74 @@ impl OverlayState {
         }
     }
 
+    /// A key message that reached the window itself because the keyboard hook left it alone: the
+    /// keys of a text box, F10, and everything while a Windows panel may be open. `repeat` is
+    /// auto-repeat. False when the key belongs to Windows.
+    fn handle_window_key(&mut self, hwnd: HWND, vk: usize, mods: u32, repeat: bool) -> bool {
+        // Win+Esc closes Magnifier.
+        if vk == VK_ESCAPE.0 as usize && !crate::hotkey::is_plain_escape(mods) {
+            return false;
+        }
+        let typing = self.text_edit.is_some() || self.thickness_input.is_some();
+        if is_editor_shortcut(vk as u32, mods, typing) {
+            crate::hotkey::windows_panel_closed();
+        }
+        if !repeat || is_repeating_shortcut(vk as u32, mods) {
+            self.handle_key_down(hwnd, vk, mods as isize);
+        }
+        true
+    }
+
+    /// Esc and the right mouse button: leaves the innermost thing that is open, at last the
+    /// editor.
+    fn step_back(&mut self, hwnd: HWND) {
+        let action = self.handle_escape_action();
+        if action == EscapeAction::CloseOverlay {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return;
+        }
+        if action == EscapeAction::CancelledTextEdit {
+            stop_text_input(hwnd);
+        }
+        self.redraw(hwnd);
+    }
+
+    /// The caret only shows where typed text arrives, so it stops when another window becomes
+    /// the active one.
+    fn window_activated(&mut self, hwnd: HWND, active: bool) {
+        if let Some(edit) = &mut self.text_edit {
+            edit.caret_visible = active;
+            if active {
+                start_caret_timer(hwnd);
+            } else {
+                set_caret_timer(hwnd, None);
+            }
+            self.redraw_chrome(hwnd);
+        }
+    }
+
+    /// The displays changed while the editor is open. The window was put back over the area it
+    /// was captured from, so the image, the region and the annotations stay as they are; the
+    /// toolbar goes to a display that is still there.
+    fn displays_changed(&mut self, hwnd: HWND) {
+        self.redraw(hwnd);
+        let text = crate::i18n::t("The displays changed. The screenshot stays as it was taken.");
+        self.show_notice(hwnd, text.to_owned());
+    }
+
     fn handle_key_down(&mut self, hwnd: HWND, vk: usize, mods: isize) -> LRESULT {
         // A gesture goes on from the state it started in; an edit underneath it would leave
         // objects and history apart. Only Esc gets through, which cancels the gesture.
         if vk != VK_ESCAPE.0 as usize && self.has_active_gesture() {
             return LRESULT(0);
+        }
+        // A Ctrl shortcut closes the width wheel and then does what it always does.
+        if mods & MOD_CONTROL.0 as isize != 0
+            && is_editor_shortcut(vk as u32, mods as u32, false)
+            && self.thickness_input.take().is_some()
+        {
+            set_overlay_text_editing(false);
+            self.redraw_chrome(hwnd);
         }
         if let Some(digits) = &mut self.thickness_input {
             match vk {
@@ -1620,14 +1718,14 @@ impl OverlayState {
             self.redraw(hwnd);
             return LRESULT(0);
         }
-        // F10 / Apps: expose every toolbar command as a native popup menu for
-        // keyboard and screen-reader access. The chosen command is replayed
-        // through the ordinary click path so behavior stays identical.
+        // F10 / Apps: expose every command as a native popup menu for keyboard and
+        // screen-reader access.
         if matches!(vk, 0x79 | 0x5d)
             && self.mode == OverlayMode::SelectionActive
             && self.text_edit.is_none()
+            && self.toolbar.is_some()
         {
-            self.open_command_menu(hwnd);
+            post_request(hwnd, WM_EDITOR_MENU);
             return LRESULT(0);
         }
         if !is_editor_shortcut(vk as u32, mods as u32, self.text_edit.is_some()) {
@@ -1635,45 +1733,25 @@ impl OverlayState {
         }
         let ctrl_down = (mods & MOD_CONTROL.0 as isize) != 0
             || ((unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0);
+        let shift = mods as u32 & windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT.0 != 0;
 
         // 1. Hierarchical Escape flow (production method used directly)
         if vk == VK_ESCAPE.0 as usize {
-            match self.handle_escape_action() {
-                EscapeAction::CancelledTextEdit => {
-                    stop_text_input(hwnd);
-                    self.redraw(hwnd);
-                }
-                EscapeAction::CancelledGesture
-                | EscapeAction::CancelledThicknessEdit
-                | EscapeAction::DeselectedObject(_)
-                | EscapeAction::CancelledSelection => {
-                    self.redraw(hwnd);
-                }
-                EscapeAction::CloseOverlay => {
-                    let _ = unsafe { DestroyWindow(hwnd) };
-                }
-            }
+            self.step_back(hwnd);
             return LRESULT(0);
         }
 
         // Settings is also available while text is being edited. Dispatch after
         // releasing this borrow, and keep the current text edit intact.
         if ctrl_down && vk == VK_OEM_COMMA.0 as usize {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_EDITOR_SETTINGS,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+            post_request(hwnd, WM_EDITOR_SETTINGS);
             return LRESULT(0);
         }
 
         // Text recognition: Ctrl+Shift+C copies the selection's text, Ctrl+Shift+R covers its
         // e-mail addresses and phone numbers. Both work while a text box is open.
         if ctrl_down
-            && mods as u32 & windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT.0 != 0
+            && shift
             && let Some(intent) = Intent::for_key(vk)
         {
             self.start_recognition(hwnd, intent);
@@ -1683,7 +1761,6 @@ impl OverlayState {
         // 2. Text editing owns keys, except copy: commit first so the flattened
         // screenshot contains the final text and never includes editor affordances.
         if self.text_edit.is_some() {
-            let shift = mods as u32 & windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT.0 != 0;
             if ctrl_down && matches!(vk as u8, b'C' | b'S' | b'T' | b'U') {
                 self.commit_text(hwnd);
             } else if vk == VK_RETURN.0 as usize && !shift {
@@ -1747,10 +1824,11 @@ impl OverlayState {
                                 }
                             }
                         }
-                        0x5a if ctrl_down => edit.undo(),
-                        // Ctrl+Y; every other key that reaches a text box is handled above.
+                        0x5a if ctrl_down && !shift => edit.undo(),
+                        // Ctrl+Y and Ctrl+Shift+Z; every other key that reaches a text box is
+                        // handled above.
                         _ => {
-                            if ctrl_down && vk == 0x59 {
+                            if ctrl_down && matches!(vk, 0x59 | 0x5a) {
                                 edit.redo();
                             }
                         }
@@ -1772,10 +1850,7 @@ impl OverlayState {
         // Select the whole monitor under the pointer: Ctrl+A. While a text box is open the
         // key selects its text instead (handled above).
         if ctrl_down && vk == 'A' as usize {
-            let mut point = windows::Win32::Foundation::POINT::default();
-            let cursor = unsafe { GetCursorPos(&mut point) }
-                .map_or((i32::MIN, i32::MIN), |()| (point.x, point.y));
-            self.select_whole_monitor(hwnd, cursor);
+            self.select_whole_monitor(hwnd, pointer_on_screen());
             return LRESULT(0);
         }
 
@@ -1788,31 +1863,12 @@ impl OverlayState {
             return LRESULT(0);
         }
 
-        // 3. Save shortcut: Ctrl+S
+        // 3. Save shortcuts: Ctrl+S, Ctrl+Shift+S for Save as
         if self.mode == OverlayMode::SelectionActive && ctrl_down && vk == 'S' as usize {
-            if mods as u32 & windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT.0 != 0 {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        hwnd,
-                        WM_EDITOR_SAVE_AS,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-                return LRESULT(0);
-            }
-            match self.save_selection_to_file() {
-                Ok(path) => {
-                    if self.settings.notify_after_save {
-                        crate::tray::show_saved_notification(&path);
-                    }
-                    if self.settings.close_after_action {
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                    } else {
-                        self.redraw(hwnd);
-                    }
-                }
-                Err(error) => Self::show_action_error(hwnd, crate::i18n::t("Save failed"), &error),
+            if shift {
+                post_request(hwnd, WM_EDITOR_SAVE_AS);
+            } else {
+                self.save_selection(hwnd, None);
             }
             return LRESULT(0);
         }
@@ -1833,28 +1889,19 @@ impl OverlayState {
         if self.mode == OverlayMode::SelectionActive
             && ((ctrl_down && vk == 'C' as usize) || vk == VK_RETURN.0 as usize)
         {
-            match self.copy_selection_to_clipboard(hwnd) {
-                Ok(()) => {
-                    if self.settings.close_after_action {
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                    } else {
-                        self.redraw(hwnd);
-                    }
-                }
-                Err(error) => Self::show_action_error(hwnd, crate::i18n::t("Copy failed"), &error),
-            }
+            self.copy_selection(hwnd);
             return LRESULT(0);
         }
 
         // 6. Undo: Ctrl+Z
-        if ctrl_down && vk == 'Z' as usize {
+        if ctrl_down && vk == 'Z' as usize && !shift {
             self.undo();
             self.redraw(hwnd);
             return LRESULT(0);
         }
 
-        // 7. Redo: Ctrl+Y
-        if ctrl_down && vk == 'Y' as usize {
+        // 7. Redo: Ctrl+Y, Ctrl+Shift+Z
+        if ctrl_down && matches!(vk as u8, b'Y' | b'Z') {
             self.redo();
             self.redraw(hwnd);
             return LRESULT(0);
@@ -1881,12 +1928,7 @@ impl OverlayState {
             self.redraw(hwnd);
         }
         if (37..=40).contains(&vk) && self.mode == OverlayMode::SelectionActive {
-            let amount =
-                if mods as u32 & windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT.0 != 0 {
-                    10
-                } else {
-                    1
-                };
+            let amount = if shift { 10 } else { 1 };
             let (dx, dy) = match vk {
                 37 => (-amount, 0),
                 38 => (0, -amount),
@@ -1952,8 +1994,8 @@ impl OverlayState {
     }
 
     /// Every command for the F10 menu: the buttons on screen, the tools the collapsed tool
-    /// strip hides, Pin to screen and the text recognition commands, which have no button.
-    /// `None` until a frame has laid the toolbar out.
+    /// strip hides and the commands that have no button. `None` until a frame has laid the
+    /// toolbar out.
     fn command_menu_buttons(&self) -> Option<Vec<crate::toolbar::ToolbarButton>> {
         let mut buttons = self.toolbar.as_ref()?.buttons.clone();
         for tool in MORE_TOOLS {
@@ -1974,22 +2016,20 @@ impl OverlayState {
                 );
             }
         }
-        // Pinning and the text recognition commands have no toolbar button; the menu and
-        // their shortcuts reach them. They follow Upload in this order.
-        let after_upload = buttons
-            .iter()
-            .position(|button| button.item == ToolbarItem::Action(ToolbarAction::Upload))
-            .map_or(buttons.len(), |index| index + 1);
-        for (offset, action) in [
-            ToolbarAction::Pin,
-            ToolbarAction::CopyText,
-            ToolbarAction::RedactSensitive,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        // Each command follows the one it belongs to.
+        for (before, action) in [
+            (ToolbarAction::Save, ToolbarAction::SaveAs),
+            (ToolbarAction::Upload, ToolbarAction::Pin),
+            (ToolbarAction::Pin, ToolbarAction::CopyText),
+            (ToolbarAction::CopyText, ToolbarAction::RedactSensitive),
+            (ToolbarAction::RedactSensitive, ToolbarAction::SelectMonitor),
+        ] {
+            let at = buttons
+                .iter()
+                .position(|button| button.item == ToolbarItem::Action(before))
+                .map_or(buttons.len(), |index| index + 1);
             buttons.insert(
-                after_upload + offset,
+                at,
                 crate::toolbar::ToolbarButton {
                     item: ToolbarItem::Action(action),
                     rect: Rect::default(),
@@ -2015,9 +2055,9 @@ impl OverlayState {
         })
     }
 
-    /// Applies what the command menu returned. A tool, Pin to screen and the text
-    /// recognition commands take effect directly; any other command is replayed as a click
-    /// on its toolbar button so behavior stays identical.
+    /// Applies what the command menu returned. A tool and the commands without a button take
+    /// effect directly; any other command is replayed as a click on its toolbar button so
+    /// behavior stays identical.
     fn apply_command_menu_choice(
         &mut self,
         hwnd: HWND,
@@ -2030,10 +2070,14 @@ impl OverlayState {
                 self.redraw(hwnd);
             }
             // No button to click: the menu is the only place that lists these.
-            Ok(Some(ToolbarItem::Action(ToolbarAction::Pin))) => self.request_pin(hwnd),
             Ok(Some(
-                item
-                @ ToolbarItem::Action(ToolbarAction::CopyText | ToolbarAction::RedactSensitive),
+                item @ ToolbarItem::Action(
+                    ToolbarAction::SaveAs
+                    | ToolbarAction::Pin
+                    | ToolbarAction::CopyText
+                    | ToolbarAction::RedactSensitive
+                    | ToolbarAction::SelectMonitor,
+                ),
             )) => self.activate_toolbar_item(hwnd, item, self.pointer),
             Ok(Some(item)) => {
                 if let Some(rect) = buttons
@@ -2044,18 +2088,9 @@ impl OverlayState {
                     let packed = (((rect.left + rect.right) / 2) as u16 as u32)
                         | ((((rect.top + rect.bottom) / 2) as u16 as u32) << 16);
                     unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            hwnd,
-                            WM_LBUTTONDOWN,
-                            WPARAM(1),
-                            LPARAM(packed as isize),
-                        );
-                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            hwnd,
-                            WM_LBUTTONUP,
-                            WPARAM(0),
-                            LPARAM(packed as isize),
-                        );
+                        let packed = LPARAM(packed as isize);
+                        let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), packed);
+                        let _ = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), packed);
                     }
                 }
             }
@@ -2104,12 +2139,6 @@ impl OverlayState {
         }
     }
 
-    fn redraw_region(&mut self, hwnd: HWND, _region: Rect) {
-        // Selection movement also relocates annotations and both floating panels. A full
-        // frame invalidation is deterministic even when third-party overlays hook GDI.
-        self.redraw(hwnd);
-    }
-
     fn commit_selection(&mut self, hwnd: HWND, rect: Rect) {
         let rect = rect.clamp(self.capture.width, self.capture.height);
         if rect.width() < 8 || rect.height() < 8 {
@@ -2125,39 +2154,44 @@ impl OverlayState {
         self.redraw(hwnd);
     }
 
-    fn show_action_error(hwnd: HWND, action: &str, error: &str) {
+    /// Has the window `hwnd` of an editor show `error`, once no handler is running.
+    pub(crate) fn show_action_error(hwnd: HWND, action: &str, error: &str) {
         ACTION_ERROR
             .with(|pending| *pending.borrow_mut() = Some((action.to_string(), error.to_string())));
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                hwnd,
-                WM_EDITOR_ERROR,
-                WPARAM(0),
-                LPARAM(0),
-            );
+        post_request(hwnd, WM_EDITOR_ERROR);
+    }
+
+    fn selected_region(&self) -> std::result::Result<Rect, String> {
+        self.committed_selection
+            .ok_or_else(|| crate::i18n::t("Select a screen region first.").to_string())
+    }
+
+    /// Ends Copy and Save: the editor closes if the user wants that, and stays open after a
+    /// failure, which `title` names.
+    fn finish_export(&mut self, hwnd: HWND, title: &str, outcome: std::result::Result<(), String>) {
+        match outcome {
+            Err(error) => Self::show_action_error(hwnd, title, &error),
+            Ok(()) if self.settings.close_after_action => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+            Ok(()) => self.redraw(hwnd),
         }
+    }
+
+    fn copy_selection(&mut self, hwnd: HWND) {
+        let copied = self.copy_selection_to_clipboard(hwnd);
+        self.finish_export(hwnd, crate::i18n::t("Copy failed"), copied);
     }
 
     fn copy_selection_to_clipboard(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
-        let sel = self
-            .committed_selection
-            .ok_or_else(|| crate::i18n::t("Select a screen region first.").to_string())?;
-
+        let selection = self.selected_region()?;
         self.composite_scene_with(CompositionPolicy::EXPORT);
 
         let width = self.capture.width;
         let height = self.capture.height;
         let len = (width as usize) * (height as usize) * 4;
         let buffer = unsafe { std::slice::from_raw_parts(self.bits_ptr, len) };
-        let result = flatten_selection_to_dib(buffer, width, height, &sel)
-            .map_err(|error| {
-                crate::i18n::tf("Could not prepare the clipboard image: {}", &[&error])
-            })
-            .and_then(|dib| {
-                copy_dib_to_clipboard(Some(hwnd), &dib).map_err(|error| {
-                    crate::i18n::tf("Windows rejected the clipboard image: {}", &[&error])
-                })
-            });
+        let result = copy_image(Some(hwnd), buffer, width, height, &selection);
 
         if result.is_err() || !self.settings.close_after_action {
             self.composite_scene();
@@ -2168,34 +2202,64 @@ impl OverlayState {
         result
     }
 
-    fn save_selection_to_file(&mut self) -> std::result::Result<std::path::PathBuf, String> {
-        let sel = self
-            .committed_selection
-            .ok_or_else(|| crate::i18n::t("Select a screen region first.").to_string())?;
+    /// Saves the selection to the file `chosen` in Save as or, without one, as a new file in the
+    /// screenshots folder.
+    fn save_selection(&mut self, hwnd: HWND, chosen: Option<(Destination, SaveFormat)>) {
+        let started = self.start_save(hwnd, chosen);
+        self.finish_export(hwnd, crate::i18n::t("Save failed"), started);
+    }
 
-        self.composite_scene_with(CompositionPolicy::EXPORT);
+    /// Encoding and writing go on in the background, so the editor can close at once. How it
+    /// ended is reported by [`crate::pin::save`], which keeps the image until then.
+    fn start_save(
+        &mut self,
+        hwnd: HWND,
+        chosen: Option<(Destination, SaveFormat)>,
+    ) -> std::result::Result<(), String> {
+        let selection = self.selected_region()?;
+        // Named now, so that the names follow the order of the saves.
+        let (destination, format) = chosen.unwrap_or_else(|| {
+            let format = self.settings.save_format;
+            let destination = Destination::screenshot(&self.settings.save_directory, format);
+            (destination, format)
+        });
+        let started = self.export_image(selection).and_then(|image| {
+            let notify = self.settings.notify_after_save;
+            crate::pin::save(image, destination, format, notify, hwnd)
+        });
 
-        let width = self.capture.width;
-        let height = self.capture.height;
-        let len = (width as usize) * (height as usize) * 4;
-        let buffer = unsafe { std::slice::from_raw_parts(self.bits_ptr, len) };
-        let result = save_screenshot(
-            buffer,
-            width,
-            height,
-            &sel,
-            Some(&self.settings.save_directory),
-            self.settings.save_format,
-            self.settings.jpeg_quality,
-        );
-
-        if result.is_err() || !self.settings.close_after_action {
+        if started.is_err() || !self.settings.close_after_action {
             self.composite_scene();
         }
-        if result.is_ok() {
+        if started.is_ok() {
             self.mark_exported();
         }
-        result
+        started
+    }
+
+    /// The selection as the export renders it, with the screen position it was selected at. The
+    /// back buffer holds the export afterwards, not the editor's scene.
+    fn export_image(
+        &mut self,
+        selection: Rect,
+    ) -> std::result::Result<crate::pin::PinImage, String> {
+        self.composite_scene_with(CompositionPolicy::EXPORT);
+        let width = self.capture.width;
+        let height = self.capture.height;
+        let buffer = unsafe {
+            std::slice::from_raw_parts(self.bits_ptr, width as usize * height as usize * 4)
+        };
+        let (pixels, image_width, image_height) =
+            crate::save::extract_selection(buffer, width, height, &selection)?;
+        let placed = selection.clamp(width, height);
+        Ok(crate::pin::PinImage {
+            pixels,
+            width: image_width,
+            height: image_height,
+            origin: (self.capture.x + placed.left, self.capture.y + placed.top),
+            format: self.settings.save_format,
+            jpeg_quality: self.settings.jpeg_quality,
+        })
     }
 
     /// Lightshot-style upload: encode the selection, hand it to the upload toast
@@ -2208,22 +2272,14 @@ impl OverlayState {
         Option<(crate::upload::Prepared, windows::Win32::Foundation::POINT)>,
         String,
     > {
-        let selection = self
-            .committed_selection
-            .ok_or_else(|| crate::i18n::t("Select a screen region first.").to_string())?;
+        let selection = self.selected_region()?;
         if self.settings.cloud_url.is_none() {
             if self.setup_pending {
                 return Ok(None);
             }
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_EDITOR_CLOUD_SETUP,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            }
-            .map_err(|error| crate::i18n::tf("Could not open Cloudflare setup: {}", &[&error]))?;
+            unsafe { PostMessageW(hwnd, WM_EDITOR_CLOUD_SETUP, WPARAM(0), LPARAM(0)) }.map_err(
+                |error| crate::i18n::tf("Could not open Cloudflare setup: {}", &[&error]),
+            )?;
             self.setup_pending = true;
             return Ok(None);
         }
@@ -2253,62 +2309,32 @@ impl OverlayState {
         Ok((prepared, anchor))
     }
 
-    /// The upload continues in its toast: the editor counts as committed and closes.
+    /// The upload continues in its toast: the editor counts as committed and closes. Until it
+    /// has, `closing` keeps a request that is already queued from exporting a second time.
     fn finish_upload(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
         self.mark_exported();
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                hwnd,
-                WM_CLOSE,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        }
-        .map_err(|error| crate::i18n::tf("Could not close the editor: {}", &[&error]))?;
+        unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|error| crate::i18n::tf("Could not close the editor: {}", &[&error]))?;
+        self.closing = true;
         Ok(())
     }
 
     /// Asks the window to pin the selection. The pin window is opened by the window
     /// procedure, after the key or menu handler that asked has returned.
     fn request_pin(&self, hwnd: HWND) {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                hwnd,
-                WM_EDITOR_PIN,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        post_request(hwnd, WM_EDITOR_PIN);
     }
 
-    /// The selection as the export renders it, which is what Copy would put on the
-    /// clipboard, with the screen position it was selected at.
+    /// The image to pin, which is what Copy would put on the clipboard.
     fn begin_pin(&mut self) -> std::result::Result<crate::pin::PinImage, String> {
-        let selection = self
-            .committed_selection
-            .ok_or_else(|| crate::i18n::t("Select a screen region first.").to_string())?;
-        self.composite_scene_with(CompositionPolicy::EXPORT);
-        let width = self.capture.width;
-        let height = self.capture.height;
-        let pixels = unsafe {
-            std::slice::from_raw_parts(self.bits_ptr, width as usize * height as usize * 4)
-        };
-        let extracted = crate::save::extract_selection(pixels, width, height, &selection);
+        let selection = self.selected_region()?;
+        let image = self.export_image(selection);
         self.composite_scene();
-        let (pixels, image_width, image_height) = extracted.map_err(|error| {
+        image.map_err(|error| {
             crate::i18n::tf(
                 "Could not prepare the screenshot for pinning: {}",
                 &[&error],
             )
-        })?;
-        let placed = selection.clamp(width, height);
-        Ok(crate::pin::PinImage {
-            pixels,
-            width: image_width,
-            height: image_height,
-            origin: (self.capture.x + placed.left, self.capture.y + placed.top),
-            format: self.settings.save_format,
-            jpeg_quality: self.settings.jpeg_quality,
         })
     }
 
