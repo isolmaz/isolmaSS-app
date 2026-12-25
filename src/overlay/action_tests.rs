@@ -498,6 +498,7 @@ fn an_editor_that_is_closing_hands_its_image_over_only_once() {
         ToolbarAction::Save,
         ToolbarAction::SaveAs,
         ToolbarAction::Upload,
+        ToolbarAction::UploadOptions,
         ToolbarAction::Pin,
     ] {
         activate(&mut state, &window, ToolbarItem::Action(action));
@@ -506,6 +507,7 @@ fn an_editor_that_is_closing_hands_its_image_over_only_once() {
         WM_CLOSE,
         WM_EDITOR_SAVE_AS,
         WM_EDITOR_CLOUD_SETUP,
+        WM_EDITOR_UPLOAD_OPTIONS,
         WM_EDITOR_PIN,
     ] {
         assert!(!window.has(message), "message {message:#x}");
@@ -564,8 +566,8 @@ fn the_command_menu_lists_every_tool_even_when_the_strip_is_collapsed() {
     let menu = state.command_menu_buttons().expect("a toolbar is laid out");
     assert_eq!(
         menu.len(),
-        shown.len() + MORE_TOOLS.len() + 5,
-        "the hidden tools and the five commands without a button"
+        shown.len() + MORE_TOOLS.len() + 6,
+        "the hidden tools and the six commands without a button"
     );
     let items: Vec<ToolbarItem> = menu.iter().map(|b| b.item).collect();
     let undo = items
@@ -604,8 +606,8 @@ fn an_expanded_strip_needs_no_extra_tool_entries() {
     state.tools_expanded = true;
     state.composite_scene();
     let shown = state.toolbar.as_ref().unwrap().buttons.len();
-    // Only the five commands without a button are added.
-    assert_eq!(state.command_menu_buttons().unwrap().len(), shown + 5);
+    // Only the six commands without a button are added.
+    assert_eq!(state.command_menu_buttons().unwrap().len(), shown + 6);
 }
 
 #[test]
@@ -628,6 +630,7 @@ fn the_command_menu_offers_every_command_without_a_button_next_to_its_kin() {
             ToolbarItem::Action(ToolbarAction::SaveAs),
             ToolbarItem::Action(ToolbarAction::Copy),
             ToolbarItem::Action(ToolbarAction::Upload),
+            ToolbarItem::Action(ToolbarAction::UploadOptions),
             ToolbarItem::Action(ToolbarAction::Pin),
             ToolbarItem::Action(ToolbarAction::CopyText),
             ToolbarItem::Action(ToolbarAction::RedactSensitive),
@@ -638,6 +641,7 @@ fn the_command_menu_offers_every_command_without_a_button_next_to_its_kin() {
     );
     for command in [
         ToolbarAction::SaveAs,
+        ToolbarAction::UploadOptions,
         ToolbarAction::Pin,
         ToolbarAction::CopyText,
         ToolbarAction::RedactSensitive,
@@ -646,6 +650,24 @@ fn the_command_menu_offers_every_command_without_a_button_next_to_its_kin() {
         let item = ToolbarItem::Action(command);
         assert_eq!(items.iter().filter(|listed| **listed == item).count(), 1);
     }
+}
+
+#[test]
+fn an_upload_with_options_asks_for_them_before_anything_is_sent() {
+    let window = TestWindow::new();
+    let mut state = state_with_toolbar();
+    let buttons = state.command_menu_buttons().unwrap();
+    state.apply_command_menu_choice(
+        window.0,
+        &buttons,
+        Ok(Some(ToolbarItem::Action(ToolbarAction::UploadOptions))),
+    );
+    assert!(window.take(WM_EDITOR_UPLOAD_OPTIONS).is_some());
+    // Not the plain upload, which would go out without the password.
+    assert!(!window.has(WM_EDITOR_CLOUD_SETUP));
+    assert!(!state.setup_pending);
+    assert!(!state.committed_result);
+    assert!(!window.has(WM_CLOSE));
 }
 
 #[test]

@@ -17,6 +17,8 @@ pub enum ToolbarAction {
     SaveAs,
     Copy,
     Upload,
+    /// Uploads with a password and an expiry of its own; listed in the command menu only.
+    UploadOptions,
     /// Listed in the command menu and bound to Ctrl+T only; the toolbar has no button for it.
     Pin,
     /// Copies the text of the selection. It and `RedactSensitive` have no toolbar button
@@ -759,6 +761,7 @@ impl Toolbar {
                         ToolbarAction::SaveAs => 0xe792,
                         ToolbarAction::Copy => 0xe8c8,
                         ToolbarAction::Upload => 0xe753,
+                        ToolbarAction::UploadOptions => 0xe72e,
                         ToolbarAction::Pin => 0xe718,
                         ToolbarAction::CopyText => 0xe8d2,
                         ToolbarAction::RedactSensitive => 0xe73b,
@@ -794,6 +797,9 @@ impl Toolbar {
                 ToolbarItem::Action(ToolbarAction::SaveAs) => crate::i18n::t("Save as…"),
                 ToolbarItem::Action(ToolbarAction::Copy) => crate::i18n::t("Copy"),
                 ToolbarItem::Action(ToolbarAction::Upload) => crate::i18n::t("Upload"),
+                ToolbarItem::Action(ToolbarAction::UploadOptions) => {
+                    crate::i18n::t("Upload with password or expiry…")
+                }
                 ToolbarItem::Action(ToolbarAction::Pin) => crate::i18n::t("Pin to screen"),
                 ToolbarItem::Action(ToolbarAction::CopyText) => crate::i18n::t("Copy text"),
                 ToolbarItem::Action(ToolbarAction::RedactSensitive) => {
@@ -925,7 +931,8 @@ fn shortcut(item: ToolbarItem) -> Option<&'static str> {
         ToolbarItem::Action(ToolbarAction::Settings) => "Ctrl+,",
         ToolbarItem::Action(ToolbarAction::Cancel) => "Esc",
         ToolbarItem::TextBackground => "Ctrl+B",
-        ToolbarItem::MoreTools
+        ToolbarItem::Action(ToolbarAction::UploadOptions)
+        | ToolbarItem::MoreTools
         | ToolbarItem::Color
         | ToolbarItem::Thickness
         | ToolbarItem::ThicknessOption(_) => return None,
@@ -1078,6 +1085,9 @@ fn build_command_menu(buttons: &[ToolbarButton]) -> windows::core::Result<Option
             }
             ToolbarItem::Action(ToolbarAction::Upload) => {
                 crate::i18n::t("Upload and copy link").to_owned()
+            }
+            ToolbarItem::Action(ToolbarAction::UploadOptions) => {
+                crate::i18n::t("Upload with password or expiry…").to_owned()
             }
             ToolbarItem::Action(ToolbarAction::Pin) => crate::i18n::t("Pin to screen").to_owned(),
             ToolbarItem::Action(ToolbarAction::CopyText) => crate::i18n::t("Copy text").to_owned(),

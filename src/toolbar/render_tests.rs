@@ -366,6 +366,7 @@ fn every_toolbar_command_shows_its_keyboard_shortcut() {
         );
     }
     for item in [
+        ToolbarItem::Action(ToolbarAction::UploadOptions),
         ToolbarItem::MoreTools,
         ToolbarItem::Color,
         ToolbarItem::Thickness,
@@ -1623,6 +1624,7 @@ fn menu_label(item: ToolbarItem) -> String {
         Action(SaveAs) => "Save as…".into(),
         Action(Copy) => "Copy to clipboard".into(),
         Action(Upload) => "Upload and copy link".into(),
+        Action(UploadOptions) => "Upload with password or expiry…".into(),
         Action(Pin) => "Pin to screen".into(),
         Action(CopyText) => "Copy text".into(),
         Action(RedactSensitive) => "Redact emails and phone numbers".into(),
@@ -1791,8 +1793,9 @@ fn there_is_no_menu_without_buttons() {
 }
 
 /// The commands that only the command menu lists, besides Pin.
-const MENU_COMMANDS: [ToolbarAction; 4] = [
+const MENU_COMMANDS: [ToolbarAction; 5] = [
     ToolbarAction::SaveAs,
+    ToolbarAction::UploadOptions,
     ToolbarAction::CopyText,
     ToolbarAction::RedactSensitive,
     ToolbarAction::SelectMonitor,

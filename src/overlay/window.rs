@@ -88,6 +88,14 @@ impl Drop for HiddenOverlay {
     }
 }
 
+/// Takes over the Cloudflare address: a Cloudflare window stores a new one even when it returns
+/// no settings.
+fn adopt_connection(hwnd: HWND) {
+    if let Some(Err(error)) = with_state(hwnd, |state| state.settings.adopt_stored_elsewhere()) {
+        crate::diagnostics::record("settings merge", &error.to_string());
+    }
+}
+
 /// Opens the command menu and runs the command the user picks.
 fn open_command_menu(hwnd: HWND) {
     let menu = with_state(hwnd, |state| {
@@ -167,14 +175,7 @@ fn open_settings(hwnd: HWND) {
                 state.redraw(hwnd);
             });
         }
-        Ok(None) => {
-            // The Cloudflare window stores a new address without Settings being saved.
-            if let Some(Err(error)) =
-                with_state(hwnd, |state| state.settings.adopt_stored_elsewhere())
-            {
-                crate::diagnostics::record("settings merge", &error.to_string());
-            }
-        }
+        Ok(None) => adopt_connection(hwnd),
         Err(error) => crate::ui::error(
             hwnd,
             crate::i18n::t("Could not open Settings"),
@@ -214,15 +215,9 @@ fn set_up_sharing(hwnd: HWND) {
                 Some(Ok(false)) | None => {}
             }
         }
-        Ok(None) => {
-            // A setup closed while the Worker was being created still stores its address; the next
-            // upload uses that Worker.
-            if let Some(Err(error)) =
-                with_state(hwnd, |state| state.settings.adopt_stored_elsewhere())
-            {
-                crate::diagnostics::record("settings merge", &error.to_string());
-            }
-        }
+        // A setup closed while the Worker was being created still stores its address; the next
+        // upload uses that Worker.
+        Ok(None) => adopt_connection(hwnd),
         Err(error) => {
             drop(hidden);
             crate::ui::error(
@@ -232,6 +227,70 @@ fn set_up_sharing(hwnd: HWND) {
             );
         }
     }
+}
+
+/// Connects the user's Cloudflare account before the options of an upload are asked for, with
+/// the editor out of the way of the browser. `None`: there is no connection.
+fn connect_sharing(hwnd: HWND, settings: &Settings) -> Option<Settings> {
+    let hidden = HiddenOverlay::new(hwnd);
+    let result = crate::cloud_settings_window::show_before_options(settings);
+    drop(hidden);
+    match result {
+        Ok(Some(connected)) => {
+            with_state(hwnd, |state| state.settings = connected.clone())?;
+            Some(connected)
+        }
+        Ok(None) => {
+            adopt_connection(hwnd);
+            None
+        }
+        Err(error) => {
+            crate::ui::error(
+                hwnd,
+                crate::i18n::t("Could not open Cloudflare setup"),
+                &error.to_string(),
+            );
+            None
+        }
+    }
+}
+
+/// Uploads the selection with the password and the expiry that the user chooses for it.
+fn upload_with_options(hwnd: HWND) {
+    let Some(settings) = with_state(hwnd, |state| state.settings.clone()) else {
+        return;
+    };
+    let connected = if settings.cloud_url.is_some() {
+        Some(settings)
+    } else {
+        connect_sharing(hwnd, &settings)
+    };
+    let Some(settings) = connected else {
+        return;
+    };
+    let options = match crate::cloud_settings_window::ask_upload_options(&settings, hwnd) {
+        Ok(Some(options)) => options,
+        Ok(None) => return,
+        Err(error) => {
+            crate::ui::error(hwnd, crate::i18n::t("Upload failed"), &error.to_string());
+            return;
+        }
+    };
+    with_state(hwnd, |state| {
+        if state.export_blocked(hwnd) {
+            return;
+        }
+        let uploaded = state.begin_upload(hwnd).and_then(|upload| {
+            let Some((prepared, anchor)) = upload else {
+                return Ok(());
+            };
+            crate::toast::show_upload(prepared.with_options(options), anchor)?;
+            state.finish_upload(hwnd)
+        });
+        if let Err(error) = uploaded {
+            OverlayState::show_action_error(hwnd, crate::i18n::t("Upload failed"), &error);
+        }
+    });
 }
 
 /// Puts the window back over the area it was captured from: Windows moves and resizes windows
@@ -292,6 +351,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
         WM_EDITOR_SAVE_AS => save_as(hwnd),
         WM_EDITOR_SETTINGS => open_settings(hwnd),
         WM_EDITOR_CLOUD_SETUP => set_up_sharing(hwnd),
+        WM_EDITOR_UPLOAD_OPTIONS => upload_with_options(hwnd),
         WM_EDITOR_PIN => {
             with_state(hwnd, |state| {
                 if !state.export_blocked(hwnd)

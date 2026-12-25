@@ -289,7 +289,7 @@ pub fn retry_failed_upload() {
     if let Some(hwnd) = newest_failed()
         && let Some(state) = state_of(hwnd)
     {
-        start_upload(hwnd, state);
+        retry_upload(hwnd, state);
     }
 }
 
@@ -611,6 +611,11 @@ fn start_job(
         );
     }
     Ok(())
+}
+
+fn retry_upload(hwnd: HWND, state: &mut State) {
+    state.prepared.renew_keys();
+    start_upload(hwnd, state);
 }
 
 fn start_upload(hwnd: HWND, state: &mut State) {
@@ -1024,7 +1029,7 @@ fn run(hwnd: HWND, action: Action) {
                 start_delete(hwnd, state, url);
             }
         }
-        Action::Retry => start_upload(hwnd, state),
+        Action::Retry => retry_upload(hwnd, state),
         Action::Save => {
             let saved = state.prepared.save();
             if let Err(error) = &saved {

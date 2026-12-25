@@ -165,7 +165,7 @@ describe('JSON responses', () => {
 });
 
 describe('storage schema', () => {
-  it('adds the size columns to the images table of an older Worker, once', async () => {
+  it('adds the size and lifetime columns to the images table of an older Worker, once', async () => {
     const now = Math.floor(Date.now() / 1000);
     const legacy = 'L'.repeat(32);
     await runInDurableObject(store(), instance => {
@@ -185,13 +185,16 @@ describe('storage schema', () => {
       expect(stats.status).toBe(200);
       await stats.text();
       const names = (await sql('PRAGMA table_info(images)')).map(column => column.name);
-      expect(names).toEqual(expect.arrayContaining(['width', 'height']));
+      expect(names).toEqual(expect.arrayContaining(['width', 'height', 'lifetime']));
       expect(names.filter(name => name === 'width')).toHaveLength(1);
     }
     expect((await sql('SELECT width, height FROM images WHERE id=?', legacy))[0]).toEqual({ width: null, height: null });
     const page = await navigate(`/i/${legacy}`);
     expect(page.status).toBe(200);
     expect(await page.text()).not.toContain('og:image:width');
+    // An image from before the column follows the retention, like any other without a lifetime of its own.
+    await putSettings({ retention_days: 3 });
+    expect(await sql('SELECT expires_at FROM images WHERE id=?', legacy)).toEqual([{ expires_at: now + 3 * 86400 }]);
   });
 
   it('adds the attempt counters per visitor to the database of an older Worker and keeps those per link', async () => {

@@ -538,6 +538,7 @@ fn request_exports(state: &mut OverlayState, window: &TestWindow, mut check: imp
         ToolbarAction::Save,
         ToolbarAction::SaveAs,
         ToolbarAction::Upload,
+        ToolbarAction::UploadOptions,
         ToolbarAction::Pin,
     ] {
         state.activate_toolbar_item(window.0, ToolbarItem::Action(action), (0, 0));

@@ -17,6 +17,7 @@ Everything about using the app. Sharing and the Worker are covered in [CLOUDFLAR
 
 **Upload** closes the editor at once and shows a small card in the bottom-right corner: *Uploading… 42%* with real progress, then *Uploaded · link copied* with the link, **Copy**, **Open** and **Delete**. The link is already on the clipboard. **Delete** asks first, then removes the image from your Worker, so the link stops working at once, and says whether that worked. The card also says when the link is password-protected. The first **Upload** opens Cloudflare setup instead (see below).
 
+- **For one upload with its own password or expiry,** choose **Upload with password or expiry…** in the command menu (F10 or the Apps key). Leave the password empty for the usual behavior. The card says when the link expires, and **Try again** keeps both choices. An own expiry needs an up-to-date Worker; the dialog tells you when yours is too old. Details: [CLOUDFLARE.md](CLOUDFLARE.md#cloudflare-sharing).
 - **An image can be at most 10 MB.** A larger PNG is sent as JPEG instead, with the quality set under **Settings → Saving**, and the card says so. If the JPEG is too large as well, the editor stays open and tells you.
 - **When a limit of your Worker is near,** the card names it. It also mentions, once per version, that an update for your Worker is available; install it with **Update Worker** under **Settings → Sharing → Cloudflare**.
 - **If an upload fails,** the clipboard is left unchanged and the card shows the reason (for example a full Worker or the daily limit, with what to change). It stays, with the only copy of your screenshot, until you choose **Try again** or **Save** (into the screenshots folder); closing it asks before the screenshot is discarded.
@@ -97,7 +98,7 @@ Setup installs for the current user, without administrator rights. It needs 64-b
 
 If an update fails, a message tells the reason. The version that is in place starts again when you close the message.
 
-Uninstall isolmaSS in **Windows Settings › Apps**. This always removes the program, downloaded updates and temporary copies of screenshots. Your settings, Cloudflare connection keys and logs are kept unless you choose to remove them too. Saved screenshots and the Worker in your Cloudflare account stay.
+Uninstall isolmaSS in **Windows Settings › Apps**. This always removes the program, downloaded updates and temporary copies of screenshots. Your settings, Cloudflare connection keys and logs are kept unless you choose to remove them too. Saved screenshots and the Worker in your Cloudflare account stay, and existing links stay online until they expire. To manage them later, install the app again and reconnect to the same Worker; to take them offline, see [Remove everything](CLOUDFLARE.md#remove-everything).
 
 `isolmass --fix-printscreen` turns off the Windows option that opens the Snipping Tool with PrintScreen, like the button in [Settings](#settings). Uninstalling does not turn it on again. To restore it, use **Turn on in Windows** in Settings › General, or open **Windows Settings › Accessibility › Keyboard** (in Windows 10: **Ease of Access › Keyboard**) and switch on the option for using the Print screen key to open screen capture. It is the value `PrintScreenKeyForSnippingEnabled` (1 = on) under `HKEY_CURRENT_USER\Control Panel\Keyboard`.
 
@@ -127,5 +128,5 @@ cmd /c package.bat
 
 Command line: `--capture-once` (editor without the tray; waits for an upload card or a pin to close), `--settings`, `--check-update`, `--verify-update PATH`, `--benchmark N`, `--fix-printscreen` ([how to undo it](#install-and-uninstall)) and `--help`. `--smoke-test` needs an interactive desktop and **changes the clipboard**.
 
-Automated tests do not cover the interactive UI. Before a release, check by hand: both themes and both languages, DPI scaling, every tool and export path, tray and Settings flows, the upload card, pins and dragging, text recognition, an interactive setup and an update from the previous release in an isolated Windows profile, and Cloudflare setup and upload with a real account. MIT license: [LICENSE](../LICENSE); dependencies: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+Automated tests do not cover the interactive UI. Before a release, check by hand: both themes and both languages, DPI scaling, every tool and export path, tray and Settings flows, the upload card, pins and dragging, text recognition, an interactive setup and an update from the previous release in an isolated Windows profile, and Cloudflare setup, upload, reconnecting, repairing the connection and deleting the Worker with a real account. MIT license: [LICENSE](../LICENSE); dependencies: [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 

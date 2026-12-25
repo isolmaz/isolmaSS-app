@@ -39,6 +39,7 @@ src/ocr/engine.rs
 # Windows with message loops
 src/settings_window.rs
 src/cloud_settings_window.rs
+src/cloud_settings_window/upload_options.rs
 src/toast.rs
 src/ui.rs
 

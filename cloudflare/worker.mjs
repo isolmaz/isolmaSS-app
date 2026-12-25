@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 
 /** Reported by /api/setup, /api/stats and every upload so the app can offer a Worker update. */
-const WORKER_VERSION = 6;
+const WORKER_VERSION = 7;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const IMAGE_ID = /^[A-Za-z0-9_-]{32}$/;
@@ -158,6 +158,13 @@ function imagePassword(request) {
   if (password.length < 12 || password.length > 128 || /[\x00-\x1f\x7f]/.test(password))
     throw new RangeError('Image password must contain 12–128 printable characters.');
   return password;
+}
+/** The lifetime in seconds that the uploader chose for this one image; null: the retention alone decides. */
+function imageLifetime(request) {
+  const raw = request.headers.get('X-Image-Expires-In');
+  if (raw === null) return null;
+  if (!/^[1-9]\d{0,9}$/.test(raw)) throw new RangeError('Invalid image expiry.');
+  return Number(raw);
 }
 async function digestPassword(password, salt) {
   const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits']);
@@ -453,7 +460,7 @@ export class ShareStore extends DurableObject {
     this.sql.exec("UPDATE preferences SET limit_action='block_upload' WHERE limit_action='block_all'");
     // CREATE TABLE IF NOT EXISTS never adds columns to a table an older Worker created.
     const columns = this.sql.exec('PRAGMA table_info(images)').toArray().map(column => column.name);
-    for (const column of ['width', 'height'])
+    for (const column of ['width', 'height', 'lifetime'])
       if (!columns.includes(column)) this.sql.exec(`ALTER TABLE images ADD COLUMN ${column} INTEGER`);
     this.ensureMeta('visitor_salt', randomId);
     this.ensureMeta('unlock_key', () => encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))));
@@ -523,13 +530,14 @@ export class ShareStore extends DurableObject {
     const settings = this.settings();
     const type = request.headers.get('Content-Type');
     if (type !== 'image/png' && type !== 'image/jpeg') throw new RangeError('Only PNG and JPEG are accepted.');
-    const password = imagePassword(request);
+    const password = imagePassword(request), lifetime = imageLifetime(request);
     // A user on a slow uplink should not have to send the whole image to learn the day's uploads are used up.
     if (uploadsExhausted(settings, this.daily(now))) return uploadsLimited(now);
     const { chunks, total, width, height } = await screenshot(request, settings.max_image_bytes, type);
     const salt = password ? crypto.getRandomValues(new Uint8Array(16)) : null;
     const hash = salt ? await digestPassword(password, salt) : null;
     const id = randomId(), nowSeconds = Math.floor(now / 1000);
+    let expiresAt;
     try {
       this.ctx.storage.transactionSync(() => {
       const prefs = this.settings();
@@ -544,8 +552,10 @@ export class ShareStore extends DurableObject {
       if (occupied + total > prefs.max_storage_bytes * level) {
         throw new LimitStop(error(507, 'Free storage limit reached. Delete images or lower retention.'));
       }
-      this.sql.exec('INSERT INTO images(id, content_type, size_bytes, created_at, expires_at, password_salt, password_hash, width, height) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        id, type, total, nowSeconds, nowSeconds + prefs.retention_days * 86400,
+      const retention = prefs.retention_days * 86400;
+      expiresAt = nowSeconds + Math.min(lifetime ?? retention, retention);
+      this.sql.exec('INSERT INTO images(id, content_type, size_bytes, created_at, expires_at, lifetime, password_salt, password_hash, width, height) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        id, type, total, nowSeconds, expiresAt, lifetime,
         salt ? encodeBase64Url(salt) : null, hash ? encodeBase64Url(hash) : null, width, height);
       for (let part = 0; part < chunks.length; part++)
         this.sql.exec('INSERT INTO chunks(image_id, part, bytes) VALUES(?, ?, ?)', id, part, chunks[part].buffer);
@@ -558,7 +568,7 @@ export class ShareStore extends DurableObject {
     }
     await this.nextAlarm();
     return json({
-      id, url: `${origin}/i/${id}`, version: WORKER_VERSION,
+      id, url: `${origin}/i/${id}`, version: WORKER_VERSION, expires_at: expiresAt,
       warning: this.warning(this.settings(), this.daily(now), this.stored()),
     }, 201);
   }
@@ -701,8 +711,9 @@ export class ShareStore extends DurableObject {
     const entries = Object.entries(value);
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`UPDATE preferences SET ${entries.map(([key]) => `${key}=?`).join(', ')} WHERE id=1`, ...entries.map(([, input]) => input));
-      const prefs = this.settings();
-      this.sql.exec('UPDATE images SET expires_at=created_at+?', prefs.retention_days * 86400);
+      const prefs = this.settings(), retention = prefs.retention_days * 86400;
+      // An image with a lifetime of its own keeps it, as far as the retention allows.
+      this.sql.exec('UPDATE images SET expires_at=created_at+MIN(COALESCE(lifetime, ?), ?)', retention, retention);
       this.trim(now, prefs.max_active);
     });
     await this.nextAlarm();

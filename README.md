@@ -11,7 +11,7 @@ A small, free Windows screenshot editor. Press PrintScreen, draw on the capture,
 ## Why isolmaSS
 
 - **Your links stay yours.** Sharing runs on a Worker the app installs in your own Cloudflare account; Cloudflare's free plan is enough. There is no isolmaSS server, account, advertising or analytics.
-- **You stay in control.** Delete any link from the app, add a password, and set limits and how long images are kept.
+- **You stay in control.** Delete any link from the app, add a password or an expiry to a single upload, and set limits and how long images are kept.
 - **Fast.** PrintScreen → drag → Ctrl+U. The link is copied before you switch windows.
 - **Drawings stay editable.** Every arrow, frame, line, ellipse or text remains an object you can move, resize, recolor or delete.
 - **Tiny and native.** One ~1.4 MB Windows program, light and dark themes, English and Turkish, signed updates. Open source (MIT).
@@ -34,7 +34,9 @@ The Cloudflare window shows your Worker's usage, warns when a limit is near, set
 
 **Setup is a one-time wizard.** The first upload asks you to sign in to Cloudflare in your browser and approve two permissions; the app then creates the Worker for you. You don't paste keys or use a command line. Passwords for new uploads, upload and storage limits, and automatic expiry are built in. Details: [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md).
 
-**How long links last.** By default an image and its link are deleted after 30 days, or earlier once 50 newer images have been uploaded. Change both under **Limits** in the Cloudflare window.
+**How long links last.** By default an image and its link are deleted after 30 days, or earlier once 50 newer images have been uploaded. Change both under **Limits** in the Cloudflare window, or give a single upload a shorter expiry or its own password with **Upload with password or expiry…** in the editor's command menu (F10). The image list shows when each link expires.
+
+**New computer, or no longer needed?** Setup finds the Worker you already have and reconnects to it, with all images and links. **Delete Worker** in the Cloudflare window takes everything offline; [Remove everything](docs/CLOUDFLARE.md#remove-everything) lists all steps. Uninstalling or disconnecting alone leaves your links online until they expire.
 
 When the upload card says *Uploaded · link copied*, you can **delete the image again** right there, or **drag it from the card** into a chat, a browser upload field or Explorer: the drop receives the image as a file, and text fields receive the link. If an upload fails, the card keeps the screenshot until you choose **Try again** or **Save**.
 

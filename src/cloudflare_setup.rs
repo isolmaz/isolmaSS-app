@@ -15,7 +15,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::{PCWSTR, w};
 
-const MAX_JSON_BYTES: usize = 128 * 1024;
+/// The longest answer that is read. The longest one the app asks for is the list of all Workers
+/// in an account, which can be a few hundred.
+const MAX_ANSWER_BYTES: usize = 2 * 1024 * 1024;
 const CREDENTIAL_FILE: &str = "cloud-credentials.bin";
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CloudCredentials {
@@ -93,6 +95,13 @@ fn valid_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// Whether the Worker takes `password` for an image.
+pub fn valid_image_password(password: &str) -> bool {
+    password.chars().count() >= 12
+        && password.len() <= 128
+        && !password.chars().any(char::is_control)
+}
+
 struct ProtectedBlob(CRYPT_INTEGER_BLOB);
 impl Drop for ProtectedBlob {
     fn drop(&mut self) {
@@ -168,11 +177,10 @@ pub fn save_credentials(credentials: &CloudCredentials) -> Result<(), String> {
         || !valid_token(&credentials.upload_token)
         || !valid_token(&credentials.admin_token)
         || credentials.upload_token == credentials.admin_token
-        || credentials.share_password.as_ref().is_some_and(|password| {
-            password.chars().count() < 12
-                || password.len() > 128
-                || password.chars().any(char::is_control)
-        })
+        || credentials
+            .share_password
+            .as_ref()
+            .is_some_and(|password| !valid_image_password(password))
         || credentials
             .account_id
             .as_ref()
@@ -323,6 +331,14 @@ impl<'a> Endpoint<'a> {
     }
 }
 
+/// What an upload asks of its link; `None` leaves it as the Worker does by itself.
+#[derive(Clone, Copy, Default)]
+pub struct LinkTerms<'a> {
+    pub password: Option<&'a str>,
+    /// Seconds until the link ends.
+    pub expires_in: Option<u64>,
+}
+
 /// One request, apart from the server it goes to.
 #[derive(Clone, Copy)]
 struct Request<'a> {
@@ -330,7 +346,7 @@ struct Request<'a> {
     method: &'a str,
     bearer: Option<&'a str>,
     content_type: Option<&'a str>,
-    password: Option<&'a str>,
+    link: LinkTerms<'a>,
     body: RequestBody<'a>,
     progress: UploadProgress<'a>,
     /// Set from another thread to stop the request before its body is out, and to end the
@@ -401,7 +417,10 @@ pub fn api_request(
         method,
         bearer: Some(bearer),
         content_type,
-        password,
+        link: LinkTerms {
+            password,
+            expires_in: None,
+        },
         body,
         progress,
         cancel: None,
@@ -422,7 +441,7 @@ pub fn worker_state(
         method: "POST",
         bearer: Some(&credentials.admin_token),
         content_type: None,
-        password: None,
+        link: LinkTerms::default(),
         body: RequestBody::Bytes(&[]),
         progress: None,
         cancel: Some(cancel),
@@ -440,7 +459,7 @@ pub fn upload_request(
     origin: &str,
     bearer: &str,
     content_type: &str,
-    password: Option<&str>,
+    link: LinkTerms<'_>,
     image: &Path,
     progress: UploadProgress<'_>,
     cancel: &AtomicBool,
@@ -450,7 +469,7 @@ pub fn upload_request(
         method: "POST",
         bearer: Some(bearer),
         content_type: Some(content_type),
-        password,
+        link,
         body: RequestBody::File(image),
         progress,
         cancel: Some(cancel),
@@ -478,8 +497,20 @@ fn worker_request(origin: &str, request: &Request<'_>) -> Result<Answer, Failure
 /// Names of the Workers the app creates start with this.
 pub const WORKER_PREFIX: &str = "isolmass-share-";
 
+/// Whether `name` has the form of the names the app gives its Workers.
+pub fn is_app_worker(name: &str) -> bool {
+    name.len() <= 63
+        && name.strip_prefix(WORKER_PREFIX).is_some_and(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
 /// Whether the app may call `path` at a Cloudflare host: the OAuth token endpoints, the
-/// management API and, as the only deletion, a single Worker with a name the app gives.
+/// management API and, as the only deletion, a single Worker with a name the app gives,
+/// together with its storage.
 fn allowed_control_target(host: &str, path: &str, method: &str) -> bool {
     if path.contains(['#', '\\', '\r', '\n']) || path.contains("..") {
         return false;
@@ -489,9 +520,9 @@ fn allowed_control_target(host: &str, path: &str, method: &str) -> bool {
         ("api.cloudflare.com", "GET" | "POST" | "PUT") => path.starts_with("/client/v4/"),
         ("api.cloudflare.com", "DELETE") => path
             .strip_prefix("/client/v4/accounts/")
+            .and_then(|rest| rest.strip_suffix("?force=true"))
             .and_then(|rest| rest.split_once("/workers/scripts/"))
-            .and_then(|(account, worker)| Some((account, worker.strip_prefix(WORKER_PREFIX)?)))
-            .is_some_and(|(account, name)| alphanumeric(account) && alphanumeric(name)),
+            .is_some_and(|(account, worker)| alphanumeric(account) && is_app_worker(worker)),
         _ => false,
     }
 }
@@ -533,7 +564,7 @@ pub fn control_request(
         method,
         bearer,
         content_type,
-        password: None,
+        link: LinkTerms::default(),
         body,
         progress: None,
         cancel,
@@ -818,7 +849,7 @@ fn https_attempt(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<Answer
 }
 
 /// The header lines of `request`: the accepted answer, the bearer token, the content type
-/// and the image password.
+/// and the terms of the link.
 fn request_headers(request: &Request<'_>) -> Result<String, String> {
     let mut headers = String::from("Accept: application/json\r\n");
     if let Some(bearer) = request.bearer {
@@ -846,11 +877,11 @@ fn request_headers(request: &Request<'_>) -> Result<String, String> {
         }
         headers.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
-    if let Some(password) = request.password {
-        if password.chars().count() < 12
-            || password.len() > 128
-            || password.chars().any(char::is_control)
-        {
+    if let Some(seconds) = request.link.expires_in {
+        headers.push_str(&format!("X-Image-Expires-In: {seconds}\r\n"));
+    }
+    if let Some(password) = request.link.password {
+        if !valid_image_password(password) {
             return Err(crate::i18n::t("Invalid image password.").to_string());
         }
         const ALPHABET: &[u8; 64] =
@@ -991,7 +1022,7 @@ fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer,
         if available == 0 {
             break;
         }
-        if data.len().saturating_add(available as usize) > MAX_JSON_BYTES {
+        if data.len().saturating_add(available as usize) > MAX_ANSWER_BYTES {
             return Err(
                 crate::i18n::t("The Cloudflare response exceeds the safe size limit.")
                     .to_string()
@@ -1020,7 +1051,9 @@ fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer,
             remaining -= count as usize;
         }
     }
-    if request.bearer.is_some_and(|value| {
+    // The text of an error is shown and logged.
+    let password = request.link.password.filter(|_| status >= 400);
+    if request.bearer.into_iter().chain(password).any(|value| {
         data.windows(value.len())
             .any(|part| part == value.as_bytes())
     }) {
@@ -1037,6 +1070,27 @@ fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer,
     })
 }
 
+/// Why the administrator API of the Worker gave no result.
+#[derive(Debug)]
+pub struct AdminFailure {
+    pub message: String,
+    /// This computer has no key that the Worker takes, so it has to be paired again.
+    pub unpaired: bool,
+}
+impl From<String> for AdminFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unpaired: false,
+        }
+    }
+}
+impl From<Failure> for AdminFailure {
+    fn from(failure: Failure) -> Self {
+        failure.message.into()
+    }
+}
+
 /// Calls the administrator API of the Worker at `origin` and returns its JSON. Setting
 /// `cancel` stops the request before it is out and ends the attempts to repeat it.
 pub fn admin_json(
@@ -1045,8 +1099,11 @@ pub fn admin_json(
     method: &str,
     value: Option<&serde_json::Value>,
     cancel: &AtomicBool,
-) -> Result<serde_json::Value, String> {
-    let credentials = load_credentials(origin)?;
+) -> Result<serde_json::Value, AdminFailure> {
+    let credentials = load_credentials(origin).map_err(|message| AdminFailure {
+        message,
+        unpaired: true,
+    })?;
     let encoded = value
         .map(serde_json::to_vec)
         .transpose()
@@ -1056,17 +1113,25 @@ pub fn admin_json(
         method,
         bearer: Some(&credentials.admin_token),
         content_type: value.map(|_| "application/json"),
-        password: None,
+        link: LinkTerms::default(),
         body: RequestBody::Bytes(encoded.as_deref().unwrap_or_default()),
         progress: None,
         cancel: Some(cancel),
     };
     let (status, body) = worker_request(origin, &request)?.into_parts();
+    admin_answer(status, &body)
+}
+
+fn admin_answer(status: u32, body: &[u8]) -> Result<serde_json::Value, AdminFailure> {
     if !(200..300).contains(&status) {
-        return Err(rejection(status, &body, None));
+        return Err(AdminFailure {
+            message: rejection(status, body, None),
+            unpaired: status == 401,
+        });
     }
-    serde_json::from_slice(&body)
-        .map_err(|_| crate::i18n::tf("Cloudflare sent an invalid response (HTTP {}).", &[&status]))
+    serde_json::from_slice(body).map_err(|_| {
+        crate::i18n::tf("Cloudflare sent an invalid response (HTTP {}).", &[&status]).into()
+    })
 }
 
 /// Hands the number of bytes written so far to the caller of a file upload, at
@@ -1195,7 +1260,7 @@ pub fn classify_worker_failure(
 pub fn worker_failure_message(failure: WorkerFailure, reset: impl FnOnce() -> String) -> String {
     match failure {
         WorkerFailure::Reconnect => crate::i18n::t(
-            "This computer's upload key no longer matches your Worker. Reconnect in Settings › Sharing.",
+            "This computer's key no longer matches your Worker. Choose Repair connection in Settings › Sharing › Manage connection.",
         )
         .to_string(),
         WorkerFailure::TooLarge(bytes) => crate::i18n::tf(
@@ -1268,10 +1333,34 @@ fn local_reset_time() -> String {
 }
 
 fn local_clock_time(unix_seconds: u64) -> String {
+    match local_time(unix_seconds) {
+        Some(local) => format!("{:02}:{:02}", local.wHour, local.wMinute),
+        None => "00:00 UTC".to_string(),
+    }
+}
+
+/// Local `DD.MM.YYYY HH:MM` (Turkish) or `YYYY-MM-DD HH:MM` for a Unix timestamp; empty for one
+/// that Windows cannot tell.
+pub fn local_date_time(unix_seconds: i64) -> String {
+    let Some(local) = u64::try_from(unix_seconds).ok().and_then(local_time) else {
+        return String::new();
+    };
+    let clock = format!("{:02}:{:02}", local.wHour, local.wMinute);
+    let (year, month, day) = (local.wYear, local.wMonth, local.wDay);
+    match crate::i18n::current() {
+        crate::i18n::Language::Turkish => format!("{day:02}.{month:02}.{year:04} {clock}"),
+        crate::i18n::Language::English => format!("{year:04}-{month:02}-{day:02} {clock}"),
+    }
+}
+
+/// A Unix timestamp in the Windows time zone.
+fn local_time(unix_seconds: u64) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     // FILETIME counts 100 ns intervals since 1601-01-01.
-    let ticks = (unix_seconds + 11_644_473_600) * 10_000_000;
+    let ticks = unix_seconds
+        .checked_add(11_644_473_600)?
+        .checked_mul(10_000_000)?;
     let file_time = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -1282,11 +1371,7 @@ fn local_clock_time(unix_seconds: u64) -> String {
         FileTimeToSystemTime(&file_time, &mut universal).is_ok()
             && SystemTimeToTzSpecificLocalTime(None, &universal, &mut local).is_ok()
     };
-    if converted {
-        format!("{:02}:{:02}", local.wHour, local.wMinute)
-    } else {
-        "00:00 UTC".to_string()
-    }
+    converted.then_some(local)
 }
 
 #[cfg(test)]
@@ -1414,9 +1499,10 @@ mod tests {
             (OAUTH, "/oauth2/revoke", "POST"),
             (API, "/client/v4/memberships?page=1", "GET"),
             (API, "/client/v4/accounts/0a/workers/subdomain", "PUT"),
+            (API, "/client/v4/accounts/0a/workers/scripts", "GET"),
             (
                 API,
-                "/client/v4/accounts/0a/workers/scripts/isolmass-share-abc123def456",
+                "/client/v4/accounts/0a/workers/scripts/isolmass-share-abc123def456?force=true",
                 "DELETE",
             ),
         ] {
@@ -1438,17 +1524,22 @@ mod tests {
             (API, "/client/v4/accounts/0a", "DELETE"),
             (
                 API,
-                "/client/v4/accounts/0a/workers/scripts/someones-web-shop",
+                "/client/v4/accounts/0a/workers/scripts/someones-web-shop?force=true",
                 "DELETE",
             ),
             (
                 API,
-                "/client/v4/accounts/0a/workers/scripts/isolmass-share-",
+                "/client/v4/accounts/0a/workers/scripts/isolmass-share-?force=true",
                 "DELETE",
             ),
             (
                 API,
-                "/client/v4/accounts/0a/workers/scripts/isolmass-share-abc/subdomain",
+                "/client/v4/accounts/0a/workers/scripts/isolmass-share-abc/subdomain?force=true",
+                "DELETE",
+            ),
+            (
+                API,
+                "/client/v4/accounts/0a/workers/scripts/isolmass-share-abc?force=true&x=1",
                 "DELETE",
             ),
         ] {
@@ -1457,6 +1548,57 @@ mod tests {
                 "{method} {path}"
             );
         }
+    }
+
+    #[test]
+    fn a_worker_of_the_app_is_told_by_its_whole_name() {
+        assert!(is_app_worker("isolmass-share-abc123def456"));
+        assert!(is_app_worker(&format!("{WORKER_PREFIX}{}", "a".repeat(48))));
+        for name in [
+            "isolmass-share",
+            "isolmass-share-",
+            "isolmass-share-Abc",
+            "isolmass-share-a/b",
+            "isolmass-share-a-b",
+            "my-isolmass-share-abc",
+            "web-shop",
+            "",
+            &format!("{WORKER_PREFIX}{}", "a".repeat(49)),
+        ] {
+            assert!(!is_app_worker(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn only_keys_the_worker_refuses_ask_for_a_new_pairing() {
+        let answer = |status, body: &str| admin_answer(status, body.as_bytes());
+        assert_eq!(answer(200, r#"{"a":1}"#).expect("JSON")["a"], 1);
+        assert!(!answer(200, "<html>").expect_err("no JSON").unpaired);
+        let refused = answer(401, r#"{"error":"Administrator token required."}"#);
+        assert!(refused.expect_err("refused").unpaired);
+        for status in [400, 403, 404, 429, 500, 503] {
+            let failure = answer(status, r#"{"error":"No."}"#).expect_err("an error");
+            assert!(!failure.unpaired, "{status}");
+        }
+        let lost = AdminFailure::from(Failure::default());
+        assert!(
+            !lost.unpaired,
+            "a lost connection says nothing about the keys"
+        );
+    }
+
+    #[test]
+    fn a_window_without_readable_keys_can_pair_again() {
+        let _sandbox = crate::settings::test_env::Sandbox::new("cloud_unpaired");
+        let failure = admin_json(
+            &credentials().origin,
+            "/api/stats",
+            "GET",
+            None,
+            &AtomicBool::new(false),
+        )
+        .expect_err("nothing is stored");
+        assert!(failure.unpaired, "{failure:?}");
     }
 
     #[test]
@@ -1591,6 +1733,7 @@ mod tests {
         crate::i18n::set_preference(crate::i18n::LanguagePreference::System);
         assert!(limit.contains("03:00"), "{limit}");
         assert!(large.contains("(7.4 MB)"), "{large}");
+        assert!(reconnect.contains("Repair connection"), "{reconnect}");
         assert!(reconnect.contains("Settings › Sharing"), "{reconnect}");
         assert_eq!(other, "Nope.");
         assert!(!asked.get(), "only the daily limit needs the reset time");
@@ -1665,7 +1808,7 @@ mod tests {
                 method: "POST",
                 bearer: None,
                 content_type: Some("image/png"),
-                password: None,
+                link: LinkTerms::default(),
                 body: RequestBody::File(image),
                 progress,
                 cancel: Some(cancel),
@@ -1680,7 +1823,7 @@ mod tests {
                 method: "GET",
                 bearer: None,
                 content_type: None,
-                password: None,
+                link: LinkTerms::default(),
                 body: RequestBody::Bytes(&[]),
                 progress: None,
                 cancel: Some(cancel),
@@ -1858,12 +2001,78 @@ mod tests {
             method: "POST",
             bearer: None,
             content_type: None,
-            password: None,
+            link: LinkTerms::default(),
             body: RequestBody::Bytes(&[]),
             progress: None,
             cancel: None,
         };
         assert!(!server.send(&post).expect("an answer").retry_after);
+    }
+
+    #[test]
+    fn an_upload_carries_its_password_and_expiry_only_when_they_were_chosen() {
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = {
+            let heads = heads.clone();
+            Loopback::start(move |head, stream| {
+                heads.lock().unwrap().push(head.to_ascii_lowercase());
+                answer(&stream, 201, "{}");
+            })
+        };
+        let mut request = Request {
+            path: "/api/upload",
+            method: "POST",
+            bearer: None,
+            content_type: Some("image/png"),
+            link: LinkTerms::default(),
+            body: RequestBody::Bytes(&[]),
+            progress: None,
+            cancel: None,
+        };
+        server.send(&request).expect("an answer");
+        request.link = LinkTerms {
+            password: Some("correct horse battery"),
+            expires_in: Some(3600),
+        };
+        server.send(&request).expect("an answer");
+        drop(server);
+        let heads = heads.lock().unwrap();
+        assert!(!heads[0].contains("x-image-"), "{}", heads[0]);
+        assert!(heads[1].contains("x-image-expires-in: 3600\r\n"));
+        assert!(heads[1].contains("x-image-password: "));
+        assert!(!heads[1].contains("correct horse battery"), "encoded");
+    }
+
+    #[test]
+    fn an_error_that_repeats_the_password_is_not_shown() {
+        const PASSWORD: &str = "correct horse battery";
+        let status = Arc::new(AtomicU64::new(400));
+        let server = {
+            let status = status.clone();
+            Loopback::start(move |_, stream| {
+                let body = format!(r#"{{"error":"Bad password {PASSWORD}."}}"#);
+                answer(&stream, status.load(Ordering::Acquire) as u16, &body);
+            })
+        };
+        let request = Request {
+            path: "/api/upload",
+            method: "POST",
+            bearer: None,
+            content_type: Some("image/png"),
+            link: LinkTerms {
+                password: Some(PASSWORD),
+                expires_in: None,
+            },
+            body: RequestBody::Bytes(&[]),
+            progress: None,
+            cancel: None,
+        };
+        let failure = server.send(&request).expect_err("the text is dropped");
+        assert!(!failure.message.contains(PASSWORD), "{}", failure.message);
+        assert!(failure.delivered);
+        // The receipt of a stored image is read, whatever words it has in common.
+        status.store(201, Ordering::Release);
+        assert_eq!(server.send(&request).expect("the receipt").status, 201);
     }
 
     #[test]
@@ -1887,6 +2096,23 @@ mod tests {
         );
         drop(server);
         assert_eq!(connections.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn dates_are_written_as_in_the_language_of_the_interface() {
+        let _lock = crate::settings::test_env::lock(&crate::i18n::TEST_LANGUAGE_LOCK);
+        // Noon UTC on 15 November 2023 is the same day in every time zone up to 11 hours away.
+        const NOON: i64 = 1_700_049_600;
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::English);
+        let english = local_date_time(NOON);
+        let impossible = [local_date_time(-1), local_date_time(i64::MAX)];
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::Turkish);
+        let turkish = local_date_time(NOON);
+        crate::i18n::set_preference(crate::i18n::LanguagePreference::System);
+        assert!(english.starts_with("2023-11-15 "), "{english}");
+        assert!(turkish.starts_with("15.11.2023 "), "{turkish}");
+        assert_eq!(english[11..], turkish[11..], "the same clock time");
+        assert_eq!(impossible, ["", ""]);
     }
 
     #[test]
