@@ -96,7 +96,7 @@ impl OverlayState {
             return;
         };
         self.commit_text(hwnd);
-        self.composite_scene_with(CompositionPolicy::EXPORT);
+        self.composite_export();
         let (width, height) = (self.capture.width, self.capture.height);
         let frame = unsafe {
             std::slice::from_raw_parts(self.bits_ptr, width as usize * height as usize * 4)
@@ -152,7 +152,7 @@ impl OverlayState {
                 self.recognition.job = Some(job);
                 // An older notice makes room for what the job is doing.
                 self.notice = None;
-                self.redraw_chrome(hwnd);
+                self.notice_changed(hwnd);
             }
             Err(error) => Self::show_action_error(
                 hwnd,
@@ -204,7 +204,7 @@ impl OverlayState {
     pub(super) fn finish_recognition(&mut self, hwnd: HWND, id: u64) {
         if let Some(job) = self.recognition.job.take_if(|job| job.id == id) {
             // The notice about the running job goes.
-            self.redraw_chrome(hwnd);
+            self.notice_changed(hwnd);
             if let Some(resolution) = job.resolution() {
                 self.apply_resolution(hwnd, &job, resolution);
             }
@@ -233,7 +233,7 @@ impl OverlayState {
         let unread = job.intent == Intent::RedactSensitive
             && self
                 .committed_selection
-                .is_some_and(|region| intersect_rects(region, job.area) != region);
+                .is_some_and(|region| region.intersection(&job.area) != region);
         let notice = |message: String| {
             if unread {
                 crate::i18n::t("The selection changed meanwhile. Run the redaction again.")

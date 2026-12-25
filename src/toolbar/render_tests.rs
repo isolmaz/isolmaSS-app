@@ -356,6 +356,7 @@ fn every_toolbar_command_shows_its_keyboard_shortcut() {
         (ToolbarAction::CopyText, "Ctrl+Shift+C"),
         (ToolbarAction::RedactSensitive, "Ctrl+Shift+R"),
         (ToolbarAction::SelectMonitor, "Ctrl+A"),
+        (ToolbarAction::AllCommands, "F10"),
         (ToolbarAction::Settings, "Ctrl+,"),
         (ToolbarAction::Cancel, "Esc"),
     ] {
@@ -1252,6 +1253,26 @@ fn every_hovered_button_gets_a_tooltip_except_the_wheel_rows() {
 }
 
 #[test]
+fn everything_is_drawn_inside_the_painted_area() {
+    let viewport = Rect::new(0, 0, 1100, 700);
+    let selection = Rect::new(100, 300, 500, 560);
+    for (expanded, wheel, dpi) in [(false, false, 96), (true, true, 96), (false, true, 144)] {
+        let mut toolbar = toolbar_for(selection, viewport, expanded, wheel, dpi);
+        let blank = Canvas::new(viewport.right, viewport.bottom, CANVAS).pixels();
+        let mut hovered = vec![None];
+        hovered.extend(toolbar.buttons.iter().map(|button| Some(button.item)));
+        for item in hovered {
+            toolbar.hovered_item = item;
+            let drawn = render_in(&toolbar, viewport, None)
+                .changed_since(&blank)
+                .expect("a toolbar");
+            let area = toolbar.painted_area();
+            assert!(within(drawn, area), "{item:?}: {drawn:?} leaves {area:?}");
+        }
+    }
+}
+
+#[test]
 fn tooltips_open_beside_the_rail_and_below_the_bar_in_card_colour() {
     let viewport = Rect::new(0, 0, 1100, 700);
     let selection = Rect::new(100, 300, 500, 560);
@@ -1629,6 +1650,7 @@ fn menu_label(item: ToolbarItem) -> String {
         Action(CopyText) => "Copy text".into(),
         Action(RedactSensitive) => "Redact emails and phone numbers".into(),
         Action(SelectMonitor) => "Select the whole monitor".into(),
+        Action(AllCommands) => "All commands".into(),
         Action(Settings) => "Settings".into(),
         Action(Cancel) => "Cancel".into(),
         Color => "Choose color…".into(),

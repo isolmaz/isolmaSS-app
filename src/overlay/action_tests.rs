@@ -1,7 +1,6 @@
 //! Toolbar commands and the export actions behind them: save, copy and upload.
 use super::test_support::*;
 use super::*;
-use crate::toolbar::ToolbarButton;
 use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 
 fn activate(state: &mut OverlayState, window: &TestWindow, item: ToolbarItem) {
@@ -566,8 +565,8 @@ fn the_command_menu_lists_every_tool_even_when_the_strip_is_collapsed() {
     let menu = state.command_menu_buttons().expect("a toolbar is laid out");
     assert_eq!(
         menu.len(),
-        shown.len() + MORE_TOOLS.len() + 6,
-        "the hidden tools and the six commands without a button"
+        shown.len() - 1 + MORE_TOOLS.len() + MENU_COMMANDS.len(),
+        "the hidden tools and the commands without a button, not the menu itself"
     );
     let items: Vec<ToolbarItem> = menu.iter().map(|b| b.item).collect();
     let undo = items
@@ -606,8 +605,80 @@ fn an_expanded_strip_needs_no_extra_tool_entries() {
     state.tools_expanded = true;
     state.composite_scene();
     let shown = state.toolbar.as_ref().unwrap().buttons.len();
-    // Only the six commands without a button are added.
-    assert_eq!(state.command_menu_buttons().unwrap().len(), shown + 6);
+    // Only the commands without a button are added, and the menu itself is left out.
+    let listed = shown - 1 + MENU_COMMANDS.len();
+    assert_eq!(state.command_menu_buttons().unwrap().len(), listed);
+    // Neither do the rows of an open width wheel belong in a menu.
+    state.thickness_input = Some(String::new());
+    state.composite_scene();
+    assert!(state.toolbar.as_ref().unwrap().buttons.len() > shown);
+    assert_eq!(state.command_menu_buttons().unwrap().len(), listed);
+}
+
+#[test]
+fn the_all_commands_button_opens_the_menu_below_itself() {
+    let window = TestWindow::new();
+    let mut state = state_with_toolbar();
+    let item = ToolbarItem::Action(ToolbarAction::AllCommands);
+    activate(&mut state, &window, item);
+    assert!(window.take(WM_EDITOR_MENU).is_some());
+
+    let toolbar = state.toolbar.as_ref().unwrap();
+    let button = toolbar.buttons.iter().find(|button| button.item == item);
+    let button = button.expect("the button is shown").rect;
+    let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe {
+        let _ = ClientToScreen(window.0, &mut origin);
+    }
+    assert_eq!(
+        state.command_menu_anchor(window.0),
+        Some((origin.x + button.left, origin.y + button.bottom))
+    );
+    let menu = state.command_menu_buttons().unwrap();
+    assert!(menu.iter().all(|row| row.item != item), "not in itself");
+}
+
+#[test]
+fn before_a_region_exists_the_menu_has_the_commands_that_work_without_one() {
+    let window = TestWindow::new();
+    let mut state = backbuffer_state(640, 480);
+    let rows = |state: &OverlayState| -> Vec<(ToolbarItem, bool)> {
+        let menu = state.command_menu_buttons().expect("a menu");
+        menu.iter().map(|row| (row.item, row.is_enabled)).collect()
+    };
+    let expected = |undo| {
+        [
+            (ToolbarItem::Action(ToolbarAction::Undo), undo),
+            (ToolbarItem::Action(ToolbarAction::SelectMonitor), true),
+            (ToolbarItem::Action(ToolbarAction::Settings), true),
+            (ToolbarItem::Action(ToolbarAction::Cancel), true),
+        ]
+    };
+    assert_eq!(rows(&state), expected(false));
+    assert_eq!(state.command_menu_anchor(window.0), None, "at the pointer");
+    let choose = |state: &mut OverlayState, action| {
+        let menu = state.command_menu_buttons().expect("a menu");
+        let choice = Ok(Some(ToolbarItem::Action(action)));
+        state.apply_command_menu_choice(window.0, &menu, choice);
+    };
+
+    choose(&mut state, ToolbarAction::Settings);
+    assert!(window.take(WM_EDITOR_SETTINGS).is_some());
+
+    choose(&mut state, ToolbarAction::SelectMonitor);
+    let region = Rect::new(0, 0, 640, 480);
+    assert_eq!(state.mode(), OverlayMode::SelectionActive);
+    assert_eq!(state.committed_selection(), Some(region));
+
+    // Undo brings a discarded region back.
+    state.discard_session();
+    assert_eq!(rows(&state), expected(true));
+    choose(&mut state, ToolbarAction::Undo);
+    assert_eq!(state.committed_selection(), Some(region));
+
+    state.discard_session();
+    choose(&mut state, ToolbarAction::Cancel);
+    assert!(!window.exists(), "Cancel closes the editor");
 }
 
 #[test]
@@ -770,21 +841,6 @@ fn there_is_no_command_menu_before_the_toolbar_exists() {
     let state = state_with_rectangle();
     assert!(state.command_menu_buttons().is_none());
     assert!(state.command_menu_anchor(window.0).is_none());
-}
-
-#[test]
-fn the_command_menu_opens_at_the_action_bar_in_screen_coordinates() {
-    let window = TestWindow::new();
-    let state = state_with_toolbar();
-    let bar = state.toolbar.as_ref().unwrap().action_bounds;
-    let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
-    unsafe {
-        let _ = ClientToScreen(window.0, &mut origin);
-    }
-    assert_eq!(
-        state.command_menu_anchor(window.0),
-        Some((origin.x + bar.left, origin.y + bar.top))
-    );
 }
 
 #[test]
@@ -965,6 +1021,80 @@ fn a_notice_goes_away_by_itself_and_a_newer_one_replaces_it() {
     state.scene_dirty = false;
     state.clear_notice(window.0);
     assert!(!state.scene_dirty, "nothing was showing");
+}
+
+fn window_text(window: &TestWindow) -> String {
+    let mut text = [0u16; 256];
+    let length =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window.0, &mut text) };
+    String::from_utf16_lossy(&text[..length as usize])
+}
+
+thread_local! { static ANNOUNCED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+unsafe extern "system" fn record_announcement(
+    _: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if object == OBJID_CLIENT.0 && child == CHILDID_SELF as i32 {
+        ANNOUNCED.with_borrow_mut(|windows| windows.push(hwnd.0 as isize));
+    }
+}
+
+#[test]
+fn screen_readers_hear_every_notice() {
+    use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    let window = TestWindow::new();
+    let mut state = plain_state();
+    ANNOUNCED.take();
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LIVEREGIONCHANGED,
+            EVENT_OBJECT_LIVEREGIONCHANGED,
+            windows::Win32::Foundation::HMODULE::default(),
+            Some(record_announcement),
+            GetCurrentProcessId(),
+            GetCurrentThreadId(),
+            0,
+        )
+    };
+    assert!(!hook.is_invalid(), "a hook for the event");
+    // The events arrive while the thread looks for messages.
+    let announced = |count: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut msg = MSG::default();
+        while ANNOUNCED.with_borrow(Vec::len) < count && std::time::Instant::now() < deadline {
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ANNOUNCED.with_borrow(|windows| *windows == vec![window.0.0 as isize; count])
+    };
+
+    state.show_notice(window.0, "Copied #FEAB10".to_string());
+    assert_eq!(window_text(&window), "Copied #FEAB10");
+    assert!(announced(1));
+    state.show_notice(window.0, "Copied #102030".to_string());
+    assert_eq!(window_text(&window), "Copied #102030");
+    assert!(announced(2));
+    // The window has its own name again, which is nothing to read out.
+    state.clear_notice(window.0);
+    assert_eq!(window_text(&window), editor_name());
+    state.show_notice(window.0, "Copied #FFFFFF".to_string());
+    assert!(announced(3), "three notices, three announcements");
+    unsafe {
+        let _ = UnhookWinEvent(hook);
+    }
 }
 
 #[test]

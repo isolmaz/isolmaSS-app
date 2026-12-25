@@ -538,7 +538,7 @@ fn apply_frame_theme(hwnd: HWND) {
 }
 
 /// Makes the window a live region, whose text screen readers read when it changes.
-fn live_region(hwnd: HWND) -> Option<IAccPropServices> {
+pub(crate) fn live_region(hwnd: HWND) -> Option<IAccPropServices> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Accessibility::{
         Assertive, CAccPropServices, LiveSetting_Property_GUID,

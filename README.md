@@ -51,7 +51,7 @@ PrintScreen freezes every monitor; drag a region or click a window. **Ctrl+A** s
 
 ## Annotate
 
-Ten tools, each with a one-letter shortcut: frame, ellipse, arrow, line, pen, highlighter, text, numbered steps, blur and opaque redaction. Color and line width (1–64 px) sit in the toolbar. **I** picks a color: click any pixel of the capture and its `#RRGGBB` code is copied.
+Ten tools, each with a one-letter shortcut: frame, ellipse, arrow, line, pen, highlighter, text, numbered steps, blur and opaque redaction. Color and line width (1–64 px) sit in the toolbar. **I** picks a color: click any pixel of the capture and its `#RRGGBB` code is copied. A magnifier shows the pixels around the pointer, here and while you select a region.
 
 Text can have several lines (**Shift+Enter** adds a line break, Enter finishes) and an optional filled background box (**Ctrl+B**), so a caption stays readable on a busy screenshot.
 
@@ -62,7 +62,7 @@ Text can have several lines (**Shift+Enter** adds a line break, Enter finishes) 
 
 ## Edit after drawing
 
-Press **V**, click any drawing, then drag it, drag its handles or press Delete. Ctrl+Z brings it back. The selection box sits outside thick strokes instead of cutting through them.
+Press **V** and click any drawing, or go through them with **Tab**; then drag it, drag its handles, nudge it with the arrow keys or press Delete. Ctrl+Z brings it back. The selection box sits outside thick strokes instead of cutting through them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/edit-dark.gif">
@@ -86,7 +86,7 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 
 ## Pin to screen
 
-**Ctrl+T** keeps the selection on the desktop in a small always-on-top window, handy as a reference while you work in other apps. Drag it to move it, scroll to zoom (25–400 %), double-click or press Esc to close, and right-click for Copy, Save as and Close. A pin lasts until you close it or quit the app.
+**Ctrl+T** keeps the selection on the desktop in a small always-on-top window, handy as a reference while you work in other apps. Drag it to move it, scroll to zoom (25–400 %), double-click or press Esc to close, and right-click for Copy, Save as and Close. The tray menu gives a pin the keyboard and closes all pins. A pin lasts until you close it or quit the app.
 
 ## Shortcuts
 
@@ -104,9 +104,10 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 | Ctrl+Shift+R | Redact emails and phone numbers |
 | Shift+Enter / Ctrl+B | In a text box: new line / toggle the background box |
 | Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo |
+| Tab / Shift+Tab | Select the next / previous drawing |
 | Delete | Delete the selected drawing |
 | Arrow keys | Nudge the selection or drawing (Shift: 10 px) |
-| F10 | Menu of every command |
+| F10 or the ⋯ button | Menu of every command |
 | Esc or right-click | Step back or close |
 
 All shortcuts, settings and file locations: [docs/GUIDE.md](docs/GUIDE.md). The interface follows the Windows display language (English or Turkish) and can be changed in Settings.

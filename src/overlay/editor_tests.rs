@@ -300,28 +300,6 @@ fn a_region_is_clamped_to_the_capture_and_becomes_the_selection() {
 }
 
 #[test]
-fn a_full_redraw_drops_the_cached_base_layer() {
-    let window = TestWindow::new();
-    let mut state = plain_state();
-    state.base_cache = vec![1, 2, 3];
-    state.redraw(window.0);
-    assert!(state.base_cache.is_empty());
-    assert!(state.scene_dirty);
-    assert!(!state.cache_requested);
-}
-
-#[test]
-fn a_chrome_redraw_keeps_the_cache_and_asks_for_a_new_one() {
-    let window = TestWindow::new();
-    let mut state = plain_state();
-    state.base_cache = vec![1, 2, 3];
-    state.redraw_chrome(window.0);
-    assert_eq!(state.base_cache, [1, 2, 3]);
-    assert!(state.scene_dirty);
-    assert!(state.cache_requested);
-}
-
-#[test]
 fn smoke_hooks_read_and_write_the_state() {
     let mut state = plain_state();
     assert_eq!(state.mode(), OverlayMode::Hovering);

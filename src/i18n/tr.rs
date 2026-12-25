@@ -816,6 +816,13 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Önce listeden bir görsel seçin.",
     ),
     ("Select the whole monitor", "Monitörün tamamını seç"),
+    ("All commands", "Tüm komutlar"),
+    (
+        "Screenshot editor. F10 lists all commands.",
+        "Ekran görüntüsü düzenleyicisi. F10 tüm komutları listeler.",
+    ),
+    // The annotation that Tab selects, its position and how many there are.
+    ("{}, {} of {}", "{}, {} / {}"),
     ("Select and move", "Seç ve taşı"),
     ("Select/move", "Seç/taşı"),
     (
@@ -1697,6 +1704,9 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Discard", "Görüntüyü sil"),
     ("Link copied", "Bağlantı kopyalandı"),
+    ("Go to the &pin", "Sabitlenen görüntüye &geç"),
+    ("Go to the next &pin", "Sonraki sabitlenen görüntüye &geç"),
+    ("Close &all pins", "&Tüm sabitlenenleri kapat"),
     ("&Copy last link", "Son &bağlantıyı kopyala"),
     ("&Retry failed upload", "Başarısız &yüklemeyi tekrar dene"),
     (

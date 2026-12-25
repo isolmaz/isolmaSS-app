@@ -190,7 +190,7 @@ fn apply_control_theme_with(api: &UxTheme, control: HWND, dark: bool, input: boo
 static CONTROL_THEME_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// The full color set for one theme.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Tokens {
     /// Solid page background (visible only when the Mica backdrop is unavailable).
     pub page: COLORREF,

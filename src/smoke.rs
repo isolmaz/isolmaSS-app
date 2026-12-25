@@ -238,6 +238,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
         &frame,
         [246, 130, 59, 255],
         Rect::selection_frame_thickness(96),
+        &frame,
     );
     // The frame ring sits just outside the selection, so the first selected pixel stays
     // exactly what will be exported.
@@ -1108,6 +1109,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
         &test_rect,
         [246, 130, 59, 255],
         96,
+        &Rect::new(0, 0, 100, 100),
     );
 
     // Verify 8x8 corner handle, centred on the frame's outer corner, has white fill

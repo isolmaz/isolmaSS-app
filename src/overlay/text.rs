@@ -1,6 +1,7 @@
 use crate::capture::Rect;
 use std::borrow::Cow;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{DEFAULT_CHARSET, LOGFONTW};
 
@@ -185,6 +186,34 @@ pub(super) fn text_box_margin(dpi: u32) -> i32 {
     (4 * dpi as i32 / 96).max(1)
 }
 
+/// Longest pause between two characters typed into the same undo step.
+const TYPING_PAUSE: Duration = Duration::from_secs(1);
+
+/// The position of the caret and the other end of the selection.
+type Caret = (usize, Option<usize>);
+
+/// One undo step: the text `inserted` at byte `at` in place of `removed`.
+#[derive(Debug, Clone)]
+struct TextChange {
+    at: usize,
+    removed: String,
+    inserted: String,
+    before: Caret,
+    after: Caret,
+}
+
+/// Everything the picture of a text box depends on.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TextLook {
+    pos: (i32, i32),
+    text: String,
+    color: [u8; 4],
+    font_size: i32,
+    background: bool,
+    caret: Option<usize>,
+    selection: Option<Range<usize>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TextEditState {
     pub pos: (i32, i32),
@@ -200,8 +229,10 @@ pub struct TextEditState {
     pub caret_visible: bool,
     pub anchor: Option<usize>,
     pending_surrogate: Option<u16>,
-    undo: Vec<(String, usize, Option<usize>)>,
-    redo: Vec<(String, usize, Option<usize>)>,
+    undo: Vec<TextChange>,
+    redo: Vec<TextChange>,
+    /// When the last character was typed, while the last undo step is the typing it went to.
+    typed: Option<Instant>,
 }
 
 impl TextEditState {
@@ -228,6 +259,19 @@ impl TextEditState {
             pending_surrogate: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            typed: None,
+        }
+    }
+
+    pub(super) fn look(&self) -> TextLook {
+        TextLook {
+            pos: self.pos,
+            text: self.text.clone(),
+            color: self.color,
+            font_size: self.font_size,
+            background: self.background,
+            caret: self.caret_visible.then_some(self.caret),
+            selection: self.selection(),
         }
     }
 
@@ -237,27 +281,46 @@ impl TextEditState {
         self
     }
 
-    fn remember(&mut self) {
-        if self.undo.len() == 32 {
-            self.undo.remove(0);
-        }
-        self.undo.push((self.text.clone(), self.caret, self.anchor));
+    /// Replaces the bytes `range` of the text by `inserted` as one undo step, and puts the
+    /// caret behind it.
+    fn replace(&mut self, range: Range<usize>, inserted: &str) {
+        let before = (self.caret, self.anchor);
+        let removed = self.text[range.clone()].to_owned();
+        let at = range.start;
+        self.text.replace_range(range, inserted);
+        self.caret = self.text[..at + inserted.len()].chars().count();
+        self.anchor = None;
+        self.caret_visible = true;
+        self.undo.push(TextChange {
+            at,
+            removed,
+            inserted: inserted.to_owned(),
+            before,
+            after: (self.caret, None),
+        });
         self.redo.clear();
+        self.typed = None;
     }
 
     pub fn undo(&mut self) {
-        if let Some(previous) = self.undo.pop() {
-            self.redo.push((self.text.clone(), self.caret, self.anchor));
-            (self.text, self.caret, self.anchor) = previous;
+        if let Some(change) = self.undo.pop() {
+            let inserted = change.at..change.at + change.inserted.len();
+            self.text.replace_range(inserted, &change.removed);
+            (self.caret, self.anchor) = change.before;
             self.caret_visible = true;
+            self.typed = None;
+            self.redo.push(change);
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
-            self.undo.push((self.text.clone(), self.caret, self.anchor));
-            (self.text, self.caret, self.anchor) = next;
+        if let Some(change) = self.redo.pop() {
+            let removed = change.at..change.at + change.removed.len();
+            self.text.replace_range(removed, &change.inserted);
+            (self.caret, self.anchor) = change.after;
             self.caret_visible = true;
+            self.typed = None;
+            self.undo.push(change);
         }
     }
 
@@ -267,62 +330,68 @@ impl TextEditState {
         if text.is_empty() {
             return;
         }
-        let selected_bytes = self.selection().map_or(0, |range| {
-            self.byte_index(range.end) - self.byte_index(range.start)
+        let range = self.selected_bytes().unwrap_or_else(|| {
+            let at = self.byte_index(self.caret);
+            at..at
         });
-        let available = 16_384usize.saturating_sub(self.text.len() - selected_bytes);
+        let available = 16_384usize.saturating_sub(self.text.len() - range.len());
         let mut end = text.len().min(available);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        if end == 0 {
+        if end > 0 {
+            self.replace(range, &text[..end]);
+        }
+    }
+
+    /// Types `ch` at the time `now`. Without a pause, the characters of a word and the spaces
+    /// after it are one undo step.
+    fn type_char(&mut self, ch: char, now: Instant) {
+        let steps = self.undo.len();
+        let goes_on = self
+            .typed
+            .is_some_and(|last| now.saturating_duration_since(last) < TYPING_PAUSE);
+        self.insert_text(ch.encode_utf8(&mut [0; 4]));
+        if self.undo.len() == steps {
+            // The text is full.
             return;
         }
-        self.remember();
-        self.delete_selection();
-        let at = self.byte_index(self.caret);
-        self.text.insert_str(at, &text[..end]);
-        self.caret += text[..end].chars().count();
-        self.caret_visible = true;
+        if goes_on && let [.., word, typed] = self.undo.as_mut_slice() {
+            let next_word = !ch.is_whitespace() && word.inserted.ends_with(char::is_whitespace);
+            let behind = typed.removed.is_empty() && typed.at == word.at + word.inserted.len();
+            if behind && !next_word {
+                word.inserted.push_str(&typed.inserted);
+                word.after = typed.after;
+                self.undo.pop();
+            }
+        }
+        self.typed = Some(now);
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        self.insert_text(ch.encode_utf8(&mut [0; 4]));
+        self.type_char(ch, Instant::now());
+    }
+
+    /// Removes the selection or, without one, the characters between `from` and `to`; false
+    /// when there is nothing to remove.
+    fn remove(&mut self, from: usize, to: usize) -> bool {
+        let range = self
+            .selected_bytes()
+            .unwrap_or_else(|| self.byte_index(from)..self.byte_index(to));
+        if range.is_empty() {
+            return false;
+        }
+        self.replace(range, "");
+        true
     }
 
     pub fn backspace(&mut self) -> bool {
-        if self.selection().is_some() {
-            self.remember();
-            self.delete_selection();
-            return true;
-        }
         let caret = self.caret.min(self.text.chars().count());
-        if caret > 0 {
-            self.remember();
-            self.text.remove(self.byte_index(caret - 1));
-            self.caret = caret - 1;
-            self.caret_visible = true;
-            true
-        } else {
-            false
-        }
+        self.remove(caret.saturating_sub(1), caret)
     }
 
     pub fn delete(&mut self) -> bool {
-        if self.selection().is_some() {
-            self.remember();
-            self.delete_selection();
-            return true;
-        }
-        let caret = self.caret.min(self.text.chars().count());
-        if caret < self.text.chars().count() {
-            self.remember();
-            self.text.remove(self.byte_index(caret));
-            self.caret_visible = true;
-            true
-        } else {
-            false
-        }
+        self.remove(self.caret, self.caret + 1)
     }
 
     pub fn move_left(&mut self) -> bool {
@@ -374,26 +443,13 @@ impl TextEditState {
 
     /// Deletes the selection, else the word before or after the caret.
     pub fn delete_word(&mut self, forward: bool) -> bool {
-        if self.delete_selected() {
-            return true;
-        }
         let chars: Vec<char> = self.text.chars().collect();
         let caret = self.caret.min(chars.len());
-        let (start, end) = if forward {
-            (caret, next_word_start(&chars, caret))
+        if forward {
+            self.remove(caret, next_word_start(&chars, caret))
         } else {
-            (word_start(&chars, caret), caret)
-        };
-        if start == end {
-            return false;
+            self.remove(word_start(&chars, caret), caret)
         }
-        self.remember();
-        let (from, to) = (self.byte_index(start), self.byte_index(end));
-        self.text.replace_range(from..to, "");
-        self.caret = start;
-        self.anchor = None;
-        self.caret_visible = true;
-        true
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -408,13 +464,7 @@ impl TextEditState {
 
     /// Removes the selected characters as one undoable edit.
     pub fn delete_selected(&mut self) -> bool {
-        if self.selection().is_none() {
-            return false;
-        }
-        self.remember();
-        self.delete_selection();
-        self.caret_visible = true;
-        true
+        self.remove(self.caret, self.caret)
     }
 
     fn byte_index(&self, character: usize) -> usize {
@@ -430,17 +480,10 @@ impl TextEditState {
             .map(|anchor| anchor.min(self.caret)..anchor.max(self.caret))
     }
 
-    fn delete_selection(&mut self) -> bool {
-        let Some(range) = self.selection() else {
-            self.anchor = None;
-            return false;
-        };
-        let start = self.byte_index(range.start);
-        let end = self.byte_index(range.end);
-        self.text.replace_range(start..end, "");
-        self.caret = range.start;
-        self.anchor = None;
-        true
+    /// The selection as a range of bytes.
+    fn selected_bytes(&self) -> Option<Range<usize>> {
+        self.selection()
+            .map(|range| self.byte_index(range.start)..self.byte_index(range.end))
     }
 
     pub fn move_to(&mut self, position: usize, extend: bool) {
@@ -836,16 +879,138 @@ mod tests {
         assert_eq!(state.text, "axc");
     }
 
-    #[test]
-    fn only_the_last_thirty_two_edits_can_be_undone() {
-        let mut state = edit("");
-        for _ in 0..40 {
-            state.insert_text("x");
+    /// Types `text` with `pause` before every character, starting at `now`.
+    fn type_text(state: &mut TextEditState, now: &mut Instant, pause: Duration, text: &str) {
+        for ch in text.chars() {
+            *now += pause;
+            state.type_char(ch, *now);
         }
-        for _ in 0..50 {
+    }
+
+    const QUICK: Duration = Duration::from_millis(80);
+
+    /// The texts that one undo after the other leaves.
+    fn undone(state: &mut TextEditState) -> Vec<String> {
+        std::iter::from_fn(|| {
+            (!state.undo.is_empty()).then(|| {
+                state.undo();
+                state.text.clone()
+            })
+        })
+        .collect()
+    }
+
+    #[test]
+    fn every_edit_back_to_the_first_can_be_undone() {
+        let mut state = edit("");
+        for _ in 0..200 {
+            state.insert_text("ab");
+        }
+        for _ in 0..200 {
             state.undo();
         }
-        assert_eq!(state.text.len(), 8);
+        assert_eq!(state.text, "");
+        for _ in 0..200 {
+            state.redo();
+        }
+        assert_eq!(state.text, "ab".repeat(200));
+        assert_eq!(state.caret, 400);
+    }
+
+    #[test]
+    fn a_long_typed_text_is_undone_word_by_word_to_its_beginning() {
+        let mut state = edit("");
+        let words: Vec<String> = (0..60).map(|n| format!("word{n} ")).collect();
+        let mut now = Instant::now();
+        type_text(&mut state, &mut now, QUICK, &words.concat());
+        assert_eq!(state.text, words.concat());
+        for typed in (0..60).rev() {
+            state.undo();
+            assert_eq!(state.text, words[..typed].concat());
+            assert_eq!(state.caret, state.text.chars().count());
+        }
+        assert!(state.undo.is_empty());
+        state.redo();
+        assert_eq!(state.text, "word0 ");
+        assert_eq!(state.caret, 6);
+    }
+
+    #[test]
+    fn a_pause_ends_an_undo_step_in_the_middle_of_a_word() {
+        let mut state = edit("");
+        let mut now = Instant::now();
+        type_text(&mut state, &mut now, QUICK, "scr");
+        now += TYPING_PAUSE;
+        type_text(&mut state, &mut now, QUICK, "een");
+        assert_eq!(undone(&mut state), ["scr", ""]);
+
+        // A steady slow typist gets one step per word too.
+        let slow = TYPING_PAUSE - Duration::from_millis(1);
+        type_text(&mut state, &mut now, slow, "a bc");
+        assert_eq!(undone(&mut state), ["a ", ""]);
+    }
+
+    #[test]
+    fn typing_somewhere_else_or_after_another_edit_is_a_step_of_its_own() {
+        let mut now = Instant::now();
+        let mut state = edit("");
+        type_text(&mut state, &mut now, QUICK, "ab");
+        state.move_to(0, false);
+        type_text(&mut state, &mut now, QUICK, "c");
+        assert_eq!(undone(&mut state), ["ab", ""]);
+
+        type_text(&mut state, &mut now, QUICK, "ab");
+        state.insert_text("\n");
+        type_text(&mut state, &mut now, QUICK, "cd");
+        assert!(state.backspace());
+        type_text(&mut state, &mut now, QUICK, "e");
+        assert_eq!(undone(&mut state), ["ab\nc", "ab\ncd", "ab\n", "ab", ""]);
+
+        // Typing goes on after an undo as a new step, and there is nothing to redo.
+        type_text(&mut state, &mut now, QUICK, "ab");
+        state.undo();
+        state.redo();
+        type_text(&mut state, &mut now, QUICK, "c");
+        state.undo();
+        assert_eq!(state.text, "ab");
+        type_text(&mut state, &mut now, QUICK, "d");
+        state.redo();
+        assert_eq!(state.text, "abd");
+    }
+
+    #[test]
+    fn typing_over_a_selection_brings_the_selected_text_back() {
+        let mut now = Instant::now();
+        let mut state = edit("one two");
+        type_text(&mut state, &mut now, QUICK, "s");
+        state.anchor = Some(0);
+        state.caret = 3;
+        type_text(&mut state, &mut now, QUICK, "six");
+        assert_eq!(state.text, "six twos");
+        state.undo();
+        assert_eq!(state.text, "one twos");
+        assert_eq!(state.selection(), Some(0..3));
+    }
+
+    #[test]
+    fn typing_into_a_full_box_leaves_no_undo_step() {
+        let mut state = edit(&"a".repeat(16_384));
+        state.insert_char('b');
+        assert_eq!(state.text.len(), 16_384);
+        assert!(state.undo.is_empty());
+    }
+
+    #[test]
+    fn the_look_of_a_box_leaves_out_a_hidden_caret() {
+        let mut state = edit("ab");
+        let shown = state.look();
+        state.caret_visible = false;
+        assert!(state.look() != shown);
+        let hidden = state.look();
+        state.caret = 0;
+        assert!(state.look() == hidden, "it is not drawn anywhere");
+        state.anchor = Some(1);
+        assert!(state.look() != hidden, "the highlight is");
     }
 
     #[test]

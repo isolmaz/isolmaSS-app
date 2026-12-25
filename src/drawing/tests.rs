@@ -169,6 +169,28 @@ fn elevation_layers_widen_sink_and_fade_and_scale_with_dpi() {
 }
 
 #[test]
+fn the_extent_of_a_panel_holds_every_pixel_of_its_shadow() {
+    for dpi in [96, 144, 192] {
+        let canvas = Canvas::new(200, 200, WHITE);
+        let blank = canvas.pixels();
+        let panel = Rect::new(60, 60, 140, 120);
+        elevation(canvas.hdc, panel, 8, dpi);
+        rounded(canvas.hdc, panel, 16, COLORREF(0), COLORREF(0));
+        let (left, top, right, bottom) = canvas.changed_since(&blank).expect("a panel");
+        let extent = elevation_extent(panel, dpi);
+        assert!(
+            extent.left <= left && extent.top <= top,
+            "{extent:?} at {dpi}"
+        );
+        assert!(
+            extent.right >= right && extent.bottom >= bottom,
+            "{extent:?} at {dpi}"
+        );
+        assert!(extent.width() < panel.width() * 2, "not much more");
+    }
+}
+
+#[test]
 fn focus_strokes_scale_with_dpi_and_never_vanish() {
     assert_eq!(focus_widths(96), (1, 2));
     assert_eq!(focus_widths(192), (2, 4));

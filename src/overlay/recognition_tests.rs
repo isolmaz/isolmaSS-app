@@ -674,10 +674,11 @@ fn the_toolbar_items_and_the_command_menu_start_the_commands() {
     assert_eq!(job_intent(&state), Some(Intent::RedactSensitive));
     settle(&mut state, &window);
 
+    let copy_text = ToolbarItem::Action(ToolbarAction::CopyText);
     state.apply_command_menu_choice(
         window.0,
-        &[],
-        Ok(Some(ToolbarItem::Action(ToolbarAction::CopyText))),
+        &[menu_row(copy_text, true, false)],
+        Ok(Some(copy_text)),
     );
     assert_eq!(job_intent(&state), Some(Intent::CopyText));
     settle(&mut state, &window);
