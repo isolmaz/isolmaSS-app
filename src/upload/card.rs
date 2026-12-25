@@ -24,6 +24,8 @@ enum Phase {
     },
     Deleting {
         url: String,
+        /// The upload was cancelled after its image was stored, so the image is taken back.
+        withdrawal: bool,
     },
     Deleted,
     Failed {
@@ -40,7 +42,7 @@ enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Problem {
     Upload,
-    /// The upload was cancelled too late to know whether the image was stored.
+    /// The user closed the card while it was uploading.
     Cancel,
     Save,
 }
@@ -104,6 +106,8 @@ pub struct Card {
     saved: bool,
     /// Closed by the user while a request was running.
     dismissed: bool,
+    /// A failed attempt left open whether the Worker has the image.
+    maybe_stored: bool,
     password: bool,
     converted: bool,
     /// What the Worker made of the expiry that the user chose for this upload.
@@ -122,6 +126,7 @@ impl Card {
             phase: Phase::Uploading { permille: None },
             saved: false,
             dismissed: false,
+            maybe_stored: false,
             password,
             converted,
             expiry: None,
@@ -150,7 +155,10 @@ impl Card {
     pub fn sent(&mut self, result: Result<Uploaded, SendFailure>) -> Next {
         match result {
             Ok(Uploaded { url, .. }) if self.dismissed => {
-                self.phase = Phase::Deleting { url: url.clone() };
+                self.phase = Phase::Deleting {
+                    url: url.clone(),
+                    withdrawal: true,
+                };
                 Next::Delete(url)
             }
             Ok(uploaded) => {
@@ -164,19 +172,11 @@ impl Card {
                 };
                 Next::Show
             }
-            Err(failure) if self.dismissed && !failure.maybe_stored => Next::Close,
-            Err(_) if self.dismissed => {
-                self.dismissed = false;
-                self.phase = Phase::Failed {
-                    problem: Problem::Cancel,
-                    reason: crate::i18n::t(
-                        "The image may have reached your Worker all the same. Check Cloudflare › Images.",
-                    )
-                    .to_string(),
-                };
-                Next::Show
-            }
             Err(failure) => {
+                self.maybe_stored |= failure.maybe_stored;
+                if self.dismissed {
+                    return self.cancelled();
+                }
                 self.phase = Phase::Failed {
                     problem: Problem::Upload,
                     reason: failure.reason,
@@ -186,17 +186,48 @@ impl Card {
         }
     }
 
+    /// The upload that the user cancelled by closing the card has ended without a link. The
+    /// card comes back when it holds the only copy of the screenshot, or when the image may be
+    /// online.
+    fn cancelled(&mut self) -> Next {
+        if self.saved && !self.maybe_stored {
+            return Next::Close;
+        }
+        self.dismissed = false;
+        self.phase = Phase::Failed {
+            problem: Problem::Cancel,
+            reason: if self.maybe_stored {
+                String::new()
+            } else {
+                crate::i18n::t("The screenshot is not uploaded, and it is not saved anywhere else.")
+                    .to_string()
+            },
+        };
+        Next::Show
+    }
+
     /// The user wants the uploaded image deleted: its link, `None` when there is none.
     pub fn delete(&mut self) -> Option<String> {
         let url = self.link()?.to_owned();
-        self.phase = Phase::Deleting { url: url.clone() };
+        self.phase = Phase::Deleting {
+            url: url.clone(),
+            withdrawal: false,
+        };
         Some(url)
     }
 
     /// The result of deleting the image behind `url`. A card that was closed comes back
-    /// when the image is still online.
+    /// when the image is still online, or when it was the only copy of a cancelled upload.
     pub fn deleted(&mut self, url: String, result: Result<(), String>) -> Next {
+        let withdrawal = matches!(
+            self.phase,
+            Phase::Deleting {
+                withdrawal: true,
+                ..
+            }
+        );
         match result {
+            Ok(()) if withdrawal => self.cancelled(),
             Ok(()) if self.dismissed => Next::Close,
             Ok(()) => {
                 self.phase = Phase::Deleted;
@@ -259,12 +290,46 @@ impl Card {
         matches!(self.phase, Phase::Failed { .. } | Phase::Saved { .. })
     }
 
-    /// Whether the screenshot exists nowhere but in this card and the user has not chosen
-    /// to give it up.
+    /// Whether the screenshot exists nowhere but in this card. Closing the card during the
+    /// upload does not give it up yet.
     pub fn holds_only_copy(&self) -> bool {
         !self.saved
-            && !self.dismissed
-            && matches!(self.phase, Phase::Uploading { .. } | Phase::Failed { .. })
+            && matches!(
+                self.phase,
+                Phase::Uploading { .. }
+                    | Phase::Failed { .. }
+                    | Phase::Deleting {
+                        withdrawal: true,
+                        ..
+                    }
+            )
+    }
+
+    /// What to say before the user gives up the only copy of the screenshot.
+    pub fn discard_question(&self) -> &'static str {
+        if self.maybe_stored {
+            crate::i18n::t(
+                "It is not saved on this computer, and it is not certain that it reached your Worker. Check Cloudflare › Images first.",
+            )
+        } else {
+            crate::i18n::t("It was not uploaded, and it is not saved anywhere else.")
+        }
+    }
+
+    /// The text of a failed card: `reason`, and on a line of its own that the image may be
+    /// online.
+    fn explained(&self, reason: &str) -> String {
+        if !self.maybe_stored {
+            return reason.to_owned();
+        }
+        let warning = crate::i18n::t(
+            "The image may have reached your Worker all the same. Check Cloudflare › Images.",
+        );
+        if reason.is_empty() {
+            warning.to_owned()
+        } else {
+            format!("{reason}\n{warning}")
+        }
     }
 
     pub fn closing(&self) -> Closing {
@@ -349,7 +414,7 @@ impl Card {
                 },
                 link(url),
             ),
-            Phase::Deleting { url } => (
+            Phase::Deleting { url, .. } => (
                 DELETE,
                 crate::i18n::t("Deleting image…").to_string(),
                 link(url),
@@ -367,7 +432,7 @@ impl Card {
                     Problem::Save => crate::i18n::t("Save failed"),
                 }
                 .to_string(),
-                Detail::Problem(reason.clone()),
+                Detail::Problem(self.explained(reason)),
             ),
             Phase::Saved { name } => (
                 DONE,
@@ -607,20 +672,96 @@ mod tests {
     }
 
     #[test]
-    fn closing_during_an_upload_cancels_it_and_leaves_nothing_online() {
-        let mut card = Card::new(false, false);
-        assert_eq!(card.closing(), Closing::AfterRequest);
-        card.dismiss();
-        assert_eq!(card.bar(), None, "nothing moves on a closed card");
-        assert!(!card.holds_only_copy(), "the user gave the image up");
-        assert_eq!(card.sent(failure(false)), Next::Close, "nothing was stored");
+    fn closing_during_an_upload_cancels_it_and_keeps_the_only_copy() {
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::English);
+        let mut stopped = Card::new(false, false);
+        assert_eq!(stopped.closing(), Closing::AfterRequest);
+        stopped.dismiss();
+        assert_eq!(stopped.bar(), None, "nothing moves on a closed card");
+        assert!(stopped.holds_only_copy(), "the app may end meanwhile");
+        assert_eq!(stopped.sent(failure(false)), Next::Show);
 
         // The image was stored before the upload could be stopped.
-        let mut card = Card::new(false, false);
-        card.dismiss();
-        assert_eq!(card.sent(stored()), Next::Delete(URL.to_string()));
-        assert_eq!(card.link(), None);
+        let mut withdrawn = Card::new(false, false);
+        withdrawn.dismiss();
+        assert_eq!(withdrawn.sent(stored()), Next::Delete(URL.to_string()));
+        assert_eq!(withdrawn.link(), None);
+        assert!(withdrawn.holds_only_copy(), "the image is being deleted");
+        assert_eq!(withdrawn.deleted(URL.to_string(), Ok(())), Next::Show);
+
+        let contents = [stopped.content(), withdrawn.content()];
+        set_preference(LanguagePreference::System);
+        for content in contents {
+            assert_eq!(content.title, "Upload cancelled");
+            assert_eq!(
+                content.detail,
+                Detail::Problem(
+                    "The screenshot is not uploaded, and it is not saved anywhere else."
+                        .to_string()
+                )
+            );
+        }
+        for mut card in [stopped, withdrawn] {
+            assert_eq!(card.buttons(), [Action::Close, Action::Retry, Action::Save]);
+            assert_eq!(card.auto_close_ms(), None);
+            assert_eq!(card.closing(), Closing::AfterConfirmation);
+            card.restart();
+            assert_eq!(card.sent(stored()), Next::Show);
+            assert_eq!(card.link(), Some(URL), "the next attempt is not cancelled");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_upload_of_a_saved_screenshot_just_closes() {
+        let retried = || {
+            let mut card = failed();
+            card.saved(Ok(PathBuf::from("shot.png")));
+            card.restart();
+            card.dismiss();
+            card
+        };
+        assert_eq!(retried().sent(failure(false)), Next::Close);
+        let mut card = retried();
+        card.sent(stored());
         assert_eq!(card.deleted(URL.to_string(), Ok(())), Next::Close);
+        let mut card = retried();
+        assert_eq!(card.sent(failure(true)), Next::Show, "it may be online");
+        assert_eq!(card.closing(), Closing::Now);
+    }
+
+    #[test]
+    fn a_failed_card_says_when_the_image_may_be_online() {
+        const WARNING: &str =
+            "The image may have reached your Worker all the same. Check Cloudflare › Images.";
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::English);
+        let refused = failed();
+        let mut unclear = Card::new(false, false);
+        assert_eq!(unclear.sent(failure(true)), Next::Show);
+        let mut details = vec![refused.content().detail, unclear.content().detail];
+        // Neither a failed save nor a refused second attempt settles the first one.
+        unclear.saved(Err("Disk full.".to_string()));
+        details.push(unclear.content().detail);
+        unclear.restart();
+        unclear.sent(failure(false));
+        details.push(unclear.content().detail);
+        let questions = [refused.discard_question(), unclear.discard_question()];
+        set_preference(LanguagePreference::System);
+        assert_eq!(
+            details,
+            [
+                "No connection.".to_string(),
+                format!("No connection.\n{WARNING}"),
+                format!("Disk full.\n{WARNING}"),
+                format!("No connection.\n{WARNING}"),
+            ]
+            .map(Detail::Problem)
+        );
+        assert!(questions[0].contains("was not uploaded"));
+        assert!(!questions[1].contains("was not uploaded"));
+        assert!(questions[1].contains("Cloudflare › Images"));
+        assert_eq!(unclear.closing(), Closing::AfterConfirmation);
     }
 
     #[test]
@@ -630,10 +771,16 @@ mod tests {
         assert_eq!(card.sent(failure(true)), Next::Show);
         assert_eq!(card.auto_close_ms(), None);
         assert_eq!(card.closing(), Closing::AfterConfirmation);
-        assert_ne!(
-            card.content(),
-            failed().content(),
-            "it says that the cancelled image may be online"
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::English);
+        let detail = card.content().detail;
+        set_preference(LanguagePreference::System);
+        assert_eq!(
+            detail,
+            Detail::Problem(
+                "The image may have reached your Worker all the same. Check Cloudflare › Images."
+                    .to_string()
+            )
         );
 
         // The Worker has the image but refuses to delete it.

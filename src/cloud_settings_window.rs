@@ -6,7 +6,7 @@ use crate::cloudflare_oauth::{self, Account, Authorization, ExistingWorker, Inst
 use crate::cloudflare_setup::{self, AdminFailure, LimitWarning};
 use crate::settings::Settings;
 use crate::ui::{focus, scroll};
-use model::{Image, ImageList, LIMITS, Purpose, Task, limit_labels};
+use model::{Image, ImageList, LIMITS, Opener, Purpose, SetupEnd, Task, limit_labels};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -284,7 +284,7 @@ struct WorkerChoice {
 struct State {
     settings: Settings,
     saved: bool,
-    for_upload: bool,
+    opener: Opener,
     /// What the background thread is doing.
     task: Option<Task>,
     /// Asks the running task to stop where it can.
@@ -304,8 +304,8 @@ struct State {
     /// The Workers of the chosen account could not be listed.
     unlisted: bool,
     loaded: bool,
-    /// The retention the Worker applies now.
-    retention_days: u64,
+    /// The settings the Worker applies now.
+    limits: Value,
     /// The limits that are near.
     warning: LimitWarning,
     tab: usize,
@@ -1147,6 +1147,9 @@ fn choose_worker(hwnd: HWND, state: &mut State, choice: WorkerChoice) {
         ID_WORKER,
         choice.workers.iter().map(model::worker_label),
     );
+    let note = model::reconnect_note(cloudflare_setup::stored_password().is_ok());
+    set_text(hwnd, ID_WORKER_NOTE, &note);
+    relayout(hwnd, state);
     let status = crate::i18n::tf(
         "{} already has a Worker of isolmaSS. Reconnect to it to manage its images, or create a new one.",
         &[&choice.account.name],
@@ -1282,7 +1285,7 @@ fn save_limits(hwnd: HWND, state: &mut State) {
     let texts = std::array::from_fn(|index| {
         get_text(hwnd, ID_LIMIT_FIRST + index as i32).unwrap_or_default()
     });
-    let mut values = match model::read_limits(&texts) {
+    let mut values = match model::read_limits(&texts, &state.limits) {
         Ok(values) => values,
         Err((index, message)) => {
             crate::ui::error(hwnd, crate::i18n::t("Invalid limit"), &message);
@@ -1308,10 +1311,11 @@ fn save_limits(hwnd: HWND, state: &mut State) {
         }
     };
     values.insert("limit_action".into(), json!(action));
+    let retention_days = count(&state.limits, "retention_days");
     // Cancel is the default here, so a second Enter does not confirm the first one.
     if let Some(warning) = state
         .images
-        .deletion_warning(&values, state.retention_days, unix_time())
+        .deletion_warning(&values, retention_days, unix_time())
         && !crate::ui::confirm_action(
             hwnd,
             crate::i18n::t("Delete older images?"),
@@ -1363,11 +1367,7 @@ fn show_numbers(hwnd: HWND, state: &mut State, stats: &Value) {
 fn show_limits(hwnd: HWND, state: &mut State, settings: &Value) {
     for (index, limit) in LIMITS.iter().enumerate() {
         if let Some(number) = settings[limit.field].as_u64() {
-            set_text(
-                hwnd,
-                ID_LIMIT_FIRST + index as i32,
-                &(number / limit.unit).to_string(),
-            );
+            set_text(hwnd, ID_LIMIT_FIRST + index as i32, &limit.shown(number));
         }
     }
     let mode = match settings["limit_action"].as_str() {
@@ -1381,7 +1381,7 @@ fn show_limits(hwnd: HWND, state: &mut State, settings: &Value) {
             SendMessageW(combo, CB_SETCURSEL, WPARAM(mode as usize), LPARAM(0));
         }
     }
-    state.retention_days = count(settings, "retention_days");
+    state.limits = settings.clone();
 }
 /// Shows everything a refresh brings.
 fn show_loaded(hwnd: HWND, state: &mut State, stats: &Value, images: &Value) {
@@ -1572,7 +1572,10 @@ fn disconnect(hwnd: HWND, state: &mut State) {
     if crate::ui::confirm_action(
         hwnd,
         crate::i18n::t("Disconnect"),
-        &model::disconnect_question(origin),
+        &model::disconnect_question(
+            origin,
+            matches!(cloudflare_setup::stored_password(), Ok(Some(_))),
+        ),
         crate::i18n::t("Disconnect"),
         true,
     ) && forget_connection(hwnd, state)
@@ -1618,7 +1621,7 @@ fn repair_connection(hwnd: HWND, state: &mut State) {
     if crate::ui::confirm_action(
         hwnd,
         crate::i18n::t("Repair connection"),
-        &model::repair_question(&paired.worker),
+        &model::repair_question(&paired.worker, cloudflare_setup::stored_password().is_ok()),
         crate::i18n::t("Repair connection"),
         false,
     ) {
@@ -1865,9 +1868,17 @@ fn repair_failed(hwnd: HWND, error: &str) {
 
 /// Stores the new keys of the paired Worker, which it takes from now on.
 fn finish_repair(hwnd: HWND, state: &mut State, installed: Installed) {
-    if let Err(error) = cloudflare_setup::save_credentials(&installed.credentials) {
-        repair_failed(hwnd, &error);
-        return;
+    match cloudflare_setup::save_pairing(&installed.credentials) {
+        Ok(true) => {}
+        Ok(false) => crate::ui::info(
+            hwnd,
+            crate::i18n::t("Repair connection"),
+            &model::repaired_without_password(),
+        ),
+        Err(error) => {
+            repair_failed(hwnd, &error);
+            return;
+        }
     }
     if state.closing {
         return;
@@ -2000,25 +2011,37 @@ fn finish_install(hwnd: HWND, state: &mut State, installed: Installed) {
     let credentials = installed.credentials;
     // Only the address is persisted: the settings held here may carry edits the owner has not
     // saved yet.
-    let stored = cloudflare_setup::save_credentials(&credentials).and_then(|()| {
+    let stored = cloudflare_setup::save_pairing(&credentials).and_then(|password_known| {
         Settings::save_cloud_url(Some(credentials.origin.clone()))
+            .map(|()| password_known)
             .map_err(|error| error.to_string())
     });
-    if let Err(error) = stored {
-        show_failure(
-            hwnd,
-            crate::i18n::t("The Worker was installed but the local connection could not be saved."),
-            crate::i18n::t("Could not save the setup"),
-            &error,
-        );
-        return;
-    }
-    // The editor uploads as soon as it gets the settings; closing the window called that off.
-    let uploads = state.for_upload && !state.closing;
+    let password_known = match stored {
+        Ok(password_known) => password_known,
+        Err(error) => {
+            show_failure(
+                hwnd,
+                crate::i18n::t(
+                    "The Worker was installed but the local connection could not be saved.",
+                ),
+                crate::i18n::t("Could not save the setup"),
+                &error,
+            );
+            return;
+        }
+    };
+    // The editor goes on with the upload as soon as it gets the settings.
+    state.saved = state.opener.goes_on(state.closing);
+    let uploads = state.saved && state.opener == Opener::Upload;
     state.settings.cloud_url = Some(credentials.origin);
-    state.saved = uploads || !state.for_upload;
     state.closing = true;
-    let message = model::ready_message(installed.ready, uploads, state.unlisted);
+    let message = model::ready_message(SetupEnd {
+        ready: installed.ready,
+        uploads,
+        created: installed.created,
+        unlisted: state.unlisted,
+        password_known,
+    });
     crate::ui::info(hwnd, crate::i18n::t("Cloudflare is ready"), &message);
 }
 
@@ -2617,13 +2640,8 @@ fn build_controls(hwnd: HWND, state: &State) -> Result<()> {
             "",
             WINDOW_STYLE(WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0),
         )?;
-        label(
-            hwnd,
-            ID_WORKER_NOTE,
-            crate::i18n::t(
-                "Reconnecting keeps the Worker's images, links and settings and gives it new keys for this computer. Another computer that uses the same Worker loses access to it.",
-            ),
-        )?;
+        // `choose_worker` sets its text.
+        label(hwnd, ID_WORKER_NOTE, "")?;
         button(
             hwnd,
             ID_RECONNECT,
@@ -2747,14 +2765,8 @@ fn build_controls(hwnd: HWND, state: &State) -> Result<()> {
     button(hwnd, ID_DELETE, crate::i18n::t("Delete"))?;
     label(hwnd, ID_STATUS, crate::i18n::t("Connected"))?;
     default_button(hwnd, ID_CLOSE, crate::i18n::t("Close"))?;
-    if let Some(origin) = state.settings.cloud_url.as_deref()
-        && let Ok(credentials) = cloudflare_setup::load_credentials(origin)
-    {
-        set_text(
-            hwnd,
-            ID_PASSWORD,
-            credentials.share_password.as_deref().unwrap_or(""),
-        );
+    if let Ok(Some(password)) = cloudflare_setup::stored_password() {
+        set_text(hwnd, ID_PASSWORD, &password);
     }
     Ok(())
 }
@@ -2768,18 +2780,18 @@ impl Drop for OwnerGuard {
     }
 }
 pub fn show(current: &Settings, owner: HWND) -> Result<Option<Settings>> {
-    show_impl(current, Some(owner), false)
+    show_impl(current, Some(owner), Opener::Settings)
 }
 /// Opened from the capture editor, which hides itself meanwhile: the dialog is
 /// a normal top-level window with its own taskbar button so the user can move
 /// between it and the browser that shows the Cloudflare consent page.
 pub fn show_for_upload(current: &Settings) -> Result<Option<Settings>> {
-    show_impl(current, None, true)
+    show_impl(current, None, Opener::Upload)
 }
 /// As [`show_for_upload`], for an upload that asks for its password and expiry next: nothing is
 /// uploaded when the setup ends.
 pub fn show_before_options(current: &Settings) -> Result<Option<Settings>> {
-    show_impl(current, None, false)
+    show_impl(current, None, Opener::UploadOptions)
 }
 
 const STYLE: WINDOW_STYLE =
@@ -2831,18 +2843,14 @@ fn centered(owner: Option<HWND>, monitor: HMONITOR) -> scroll::Place {
     scroll::Place::Centered { anchor, work }
 }
 
-fn show_impl(
-    current: &Settings,
-    owner: Option<HWND>,
-    for_upload: bool,
-) -> Result<Option<Settings>> {
+fn show_impl(current: &Settings, owner: Option<HWND>, opener: Opener) -> Result<Option<Settings>> {
     register(CLASS, Some(wnd_proc))?;
     crate::theme::set_preference(current.theme_preference);
     crate::i18n::set_preference(current.language);
     let mut state = Box::new(State {
         settings: current.clone(),
         saved: false,
-        for_upload,
+        opener,
         task: None,
         cancel: Arc::new(AtomicBool::new(false)),
         closing: false,
@@ -2854,7 +2862,7 @@ fn show_impl(
         choice: None,
         unlisted: false,
         loaded: false,
-        retention_days: 0,
+        limits: Value::Null,
         warning: LimitWarning::default(),
         tab: 0,
         images: ImageList::default(),

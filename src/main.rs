@@ -213,6 +213,8 @@ fn apply_settings(
     mut latest: Settings,
     runtime: &mut Option<HotkeyRuntime>,
 ) {
+    // An offer that could not be stored would come back after every capture.
+    latest.startup_offered |= settings.startup_offered;
     let active = runtime.as_ref().map(|running| running.config.clone());
     if hotkey::needs_registration(
         &settings.hotkey,
@@ -308,18 +310,6 @@ fn capture(triggered: Instant, last_region: bool) {
     tray::capture_finished();
 }
 
-/// Offers Start with Windows with a notification, which takes no focus and is shown only once.
-fn offer_startup(settings: &mut Settings) {
-    // Noted first: an offer that cannot be noted would come back after every capture.
-    match Settings::mark_startup_offered() {
-        Ok(()) => {
-            settings.startup_offered = true;
-            tray::show_startup_offer();
-        }
-        Err(error) => diagnostics::record("startup offer", &error.to_string()),
-    }
-}
-
 /// Asks the user who clicked the offer and switches Start with Windows on.
 fn confirm_startup(settings: &mut Settings) {
     let title = i18n::t("Start with Windows");
@@ -350,10 +340,7 @@ fn run_health_check() -> Result<(), Box<dyn std::error::Error>> {
     let Some(instance) = instance::acquire()? else {
         return Err(crate::i18n::t("Another isolmaSS instance is still running.").into());
     };
-    let (settings, warning) = Settings::load_with_warning()?;
-    if let Some(warning) = warning {
-        diagnostics::record("health check settings", &warning);
-    }
+    let settings = Settings::load()?;
     apply_appearance(&settings);
     tray::set_active_hotkey(&settings.hotkey.description);
     let tray = tray::TrayManager::create()?;
@@ -485,8 +472,11 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
             unsafe {
                 let _ = KillTimer(tray::window_handle(), OFFER_TIMER);
             }
-            if settings.startup_offer_due() && !exit_requested {
-                offer_startup(&mut settings);
+            if settings.startup_offer_due()
+                && !exit_requested
+                && let Err(error) = settings.offer_startup(tray::show_startup_offer)
+            {
+                diagnostics::record("startup offer", &error.to_string());
             }
         }
         for command in tray::take_commands() {
@@ -618,9 +608,16 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                 }
             }
         }
-        // A save that failed left the only copy of its image in a pin, which quitting would close.
-        if exit_requested && pin::take_failed_save() {
+        // Quitting would close a pin that holds the only copy of its image.
+        if exit_requested && pin::has_unsaved() {
             exit_requested = false;
+            pin::show_unsaved();
+            tray::show_notification(
+                crate::i18n::t("isolmaSS stays open"),
+                crate::i18n::t(
+                    "A pinned screenshot could not be saved. Save or close it, then quit again.",
+                ),
+            );
         }
         if exit_requested && !toast::upload_in_flight() && !pin::saving() {
             running = false;

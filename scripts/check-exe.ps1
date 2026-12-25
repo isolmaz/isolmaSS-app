@@ -8,15 +8,22 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).ProviderPath)
-$text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+# Latin-1 turns every byte into one character, so a string is found by its encoded bytes.
+$latin1 = [Text.Encoding]::GetEncoding(28591)
+$text = $latin1.GetString($bytes)
 foreach ($library in 'VCRUNTIME140', 'MSVCP140', 'api-ms-win-crt-') {
     if ($text.IndexOf($library, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         Write-Host "[ERROR] $Path depends on $library; check .cargo\config.toml and RUSTFLAGS" -ForegroundColor Red
         exit 1
     }
 }
-if ($ProfilePath -and $text.IndexOf($ProfilePath, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    Write-Host "[ERROR] $Path contains the profile path of the build user" -ForegroundColor Red
-    exit 1
+if ($ProfilePath) {
+    foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
+        $encoded = $latin1.GetString($encoding.GetBytes($ProfilePath))
+        if ($text.IndexOf($encoded, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Write-Host "[ERROR] $Path contains the profile path of the build user" -ForegroundColor Red
+            exit 1
+        }
+    }
 }
 Write-Host "[INFO] $Path needs no Visual C++ runtime"

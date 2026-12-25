@@ -56,7 +56,7 @@ const FADE_OUT_MS: u32 = 100;
 const SLIDE_PX: i32 = 8;
 /// `WM_MOUSELEAVE`, delivered after `TrackMouseEvent(TME_LEAVE)`.
 const WM_MOUSELEAVE: u32 = 0x02A3;
-/// How long a shutdown or sign-out waits for all running uploads together.
+/// How long a shutdown or sign-out waits for all running saves and uploads together.
 const SESSION_END_WAIT: Duration = Duration::from_secs(20);
 
 thread_local! {
@@ -601,9 +601,8 @@ fn start_job(
         cancel,
         _in_flight: InFlight::begin(),
     });
-    // Windows shows this when a shutdown or sign-out has to wait in `end_session`. The card
-    // registers it rather than the tray window, because Windows ends an app without a
-    // visible window after five seconds whatever its reason.
+    // Windows shows this when a shutdown or sign-out has to wait in `end_session`. Without a
+    // reason it ends an app that shows no window after five seconds.
     unsafe {
         let _ = ShutdownBlockReasonCreate(
             hwnd,
@@ -707,7 +706,7 @@ fn settle(hwnd: HWND, state: &mut State, result: JobResult) {
     }
 }
 
-/// Saves the screenshot of a card that goes away because the app or the session ends.
+/// Saves the screenshot of a card that goes away because the app ends.
 fn rescue(state: &mut State) {
     if !state.card.holds_only_copy() {
         return;
@@ -718,18 +717,48 @@ fn rescue(state: &mut State) {
     }
 }
 
-/// Windows is shutting down or the user is signing out, and the process ends when this
-/// returns. The screenshot is made safe first, since Windows may stop waiting at any time;
-/// then a running upload, or the withdrawal of a cancelled one, gets a limited time.
-fn end_session(hwnd: HWND) {
-    if let Some(state) = state_of(hwnd) {
-        rescue(state);
+/// The cards whose screenshots exist nowhere else, for the end of the session. Their encoded
+/// files stay for a day from now, also if the process ends before they are saved.
+pub fn cards_at_risk() -> Vec<(HWND, Prepared)> {
+    open_cards()
+        .into_iter()
+        .filter_map(|card| {
+            let state = state_of(card).filter(|state| state.card.holds_only_copy())?;
+            state.prepared.keep_for_the_sweep();
+            Some((card, state.prepared.clone()))
+        })
+        .collect()
+}
+
+/// The screenshot of a card from [`cards_at_risk`] is saved.
+pub fn card_rescued(card: HWND) {
+    if let Some(state) = state_of(card) {
+        state.card.rescued();
     }
-    let deadline = SESSION_DEADLINE.get().unwrap_or_else(|| {
+}
+
+/// When the end of the session stops waiting for saves and uploads. It is set by the first card
+/// or pin that asks.
+pub fn session_deadline() -> Instant {
+    SESSION_DEADLINE.get().unwrap_or_else(|| {
         let deadline = Instant::now() + SESSION_END_WAIT;
         SESSION_DEADLINE.set(Some(deadline));
         deadline
-    });
+    })
+}
+
+/// Gives the next end of the session a deadline of its own.
+pub fn forget_session_deadline() {
+    SESSION_DEADLINE.set(None);
+}
+
+/// Windows is shutting down or the user is signing out, and the process ends when this
+/// returns. Windows tells one window after the other and may stop waiting at any time, so the
+/// first card or pin makes the screenshots of all of them safe; then a running upload, or the
+/// withdrawal of a cancelled one, gets a limited time.
+fn end_session(hwnd: HWND) {
+    let deadline = session_deadline();
+    crate::pin::end_session(deadline);
     while let Some(state) = state_of(hwnd) {
         let left = deadline.saturating_duration_since(Instant::now());
         let Some(Ok(result)) = state.job.as_ref().map(|job| job.results.recv_timeout(left)) else {
@@ -740,7 +769,7 @@ fn end_session(hwnd: HWND) {
 }
 
 /// Height of the failed card. The detail gets the lines its message needs,
-/// two to four, and the card grows by the lines beyond two.
+/// two to six, and the card grows by the lines beyond two.
 fn failed_height(hwnd: HWND, dpi: u32, detail: &str) -> i32 {
     use windows::Win32::Graphics::Gdi::{
         DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DrawTextW, GetDC,
@@ -783,7 +812,7 @@ fn failed_height(hwnd: HWND, dpi: u32, detail: &str) -> i32 {
     if line <= 0 {
         return base;
     }
-    let lines = ((wrapped + line / 2) / line).clamp(2, 4);
+    let lines = ((wrapped + line / 2) / line).clamp(2, 6);
     base + (lines - 2) * line
 }
 
@@ -803,11 +832,12 @@ fn request_close(hwnd: HWND) {
             close(hwnd, state);
         }
         Closing::AfterConfirmation => {
+            let question = state.card.discard_question();
             let discard = hold(hwnd, || {
                 crate::ui::confirm_action(
                     hwnd,
                     crate::i18n::t("Discard this screenshot?"),
-                    crate::i18n::t("It was not uploaded, and it is not saved anywhere else."),
+                    question,
                     crate::i18n::t("Discard"),
                     true,
                 )
@@ -1439,6 +1469,10 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_QUERYENDSESSION => {
+            crate::pin::session_may_end();
+            LRESULT(1)
+        }
         WM_ENDSESSION if wparam.0 != 0 => {
             end_session(hwnd);
             LRESULT(0)
@@ -1613,8 +1647,13 @@ fn register() -> windows::core::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::settings::SaveFormat;
+    use crate::settings::test_env::{TempDir, lock};
+    use crate::ui::test_dialog::TestDialog;
+    use crate::upload::tests::prepared;
+    use std::sync::Mutex;
 
     #[test]
     fn permille_covers_the_body_and_clamps() {
@@ -1648,8 +1687,107 @@ mod tests {
         assert_eq!(fade_out_alpha(255, FADE_OUT_MS * 3), 0);
     }
 
+    /// Serializes the tests that count running requests.
+    static REQUESTS: Mutex<()> = Mutex::new(());
+
+    /// A card behind a window that is never shown, and without an upload.
+    pub(crate) struct TestCard(TestDialog);
+
+    impl TestCard {
+        /// Tells the card that the session ends.
+        pub(crate) fn end_session(&self) {
+            end_session(self.0.window);
+        }
+
+        pub(crate) fn open(prepared: Prepared) -> Self {
+            let dialog = TestDialog::new();
+            let state = Box::into_raw(Box::new(State {
+                card: prepared.card(),
+                prepared,
+                job: None,
+                frame: 0,
+                dpi: 96,
+                hot: None,
+                pressed: None,
+                hovering: false,
+                animated: false,
+                motion: None,
+                copied_flash: false,
+                drag_press: None,
+                staged: None,
+                dropped: false,
+                held: false,
+                live_region: None,
+            }));
+            unsafe {
+                SetWindowLongPtrW(dialog.window, GWLP_USERDATA, state as isize);
+            }
+            let slot = slot_on(dialog.window, RECT::default(), 96);
+            CARDS.with_borrow_mut(|cards| cards.push(slot));
+            Self(dialog)
+        }
+
+        fn state(&self) -> &'static mut State {
+            state_of(self.0.window).expect("an open card")
+        }
+    }
+
+    impl Drop for TestCard {
+        fn drop(&mut self) {
+            let window = self.0.window;
+            CARDS.with_borrow_mut(|cards| cards.retain(|slot| slot.window != window.0 as isize));
+            unsafe {
+                let state = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut State;
+                drop(Box::from_raw(state));
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_session_saves_every_screenshot_before_it_waits_for_an_upload() {
+        const SECOND: &[u8] = b"the second image";
+        let _requests = lock(&REQUESTS);
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("toast_session_end");
+        let open = |image: &[u8]| TestCard::open(prepared(&dir, SaveFormat::Png, None, image));
+        let uploading = open(b"the first image");
+        let other = open(SECOND);
+        let (answer, results) = std::sync::mpsc::channel();
+        uploading.state().job = Some(Job {
+            results,
+            cancel: Arc::default(),
+            _in_flight: InFlight::begin(),
+        });
+        // Stands for the running upload: it ends once the other screenshot is saved, and
+        // gives up on that after a while.
+        let folder = dir.path().join("shots");
+        let upload = std::thread::spawn(move || {
+            let saved = || {
+                std::fs::read_dir(&folder).is_ok_and(|files| {
+                    files
+                        .flatten()
+                        .any(|file| std::fs::read(file.path()).is_ok_and(|image| image == SECOND))
+                })
+            };
+            let end = Instant::now() + Duration::from_secs(5);
+            // Seen once is enough: the file is renamed when it is complete.
+            let mut in_time = saved();
+            while !in_time && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+                in_time = saved();
+            }
+            drop(answer);
+            in_time
+        });
+        end_session(uploading.0.window);
+        assert!(upload.join().expect("the upload ended"));
+        assert!(!uploading.state().card.holds_only_copy());
+        assert!(!other.state().card.holds_only_copy());
+    }
+
     #[test]
     fn overlapping_uploads_keep_the_flag_until_the_last_one_ends() {
+        let _requests = lock(&REQUESTS);
         assert!(!upload_in_flight());
         let first = InFlight::begin();
         let second = InFlight::begin();

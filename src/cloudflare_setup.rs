@@ -247,16 +247,34 @@ fn write_protected(path: &Path, plain: &[u8]) -> Result<(), String> {
     result
 }
 
-pub fn load_credentials(origin: &str) -> Result<CloudCredentials, String> {
-    let path = credential_path()?;
-    let bytes = std::fs::read(path)
-        .map_err(|error| crate::i18n::tf("Cloudflare setup is not complete: {}", &[&error]))?;
-    if bytes.len() > 65536 || bytes.is_empty() {
-        return Err(crate::i18n::t("The protected key file has an invalid size.").to_string());
+/// Stores the keys of a Worker that this computer was just paired with. Only the key file that
+/// they replace holds the password for new uploads, so it is taken over from there, whichever
+/// Worker that file belongs to. False: it could not be read, and new uploads have none.
+pub fn save_pairing(credentials: &CloudCredentials) -> Result<bool, String> {
+    let password = stored_password();
+    let known = password.is_ok();
+    save_credentials(&CloudCredentials {
+        share_password: password.unwrap_or_default(),
+        ..credentials.clone()
+    })?;
+    Ok(known)
+}
+
+/// The password for new uploads, `None` when the user has set none. An error means that there
+/// is no key file, or that it cannot be read.
+pub fn stored_password() -> Result<Option<String>, String> {
+    let password = read_key_file()?.share_password;
+    if password
+        .as_deref()
+        .is_some_and(|password| !valid_image_password(password))
+    {
+        return Err(crate::i18n::t("The protected key file is damaged.").to_string());
     }
-    let plain = unprotect(&bytes)?;
-    let data: CloudCredentials = serde_json::from_slice(&plain)
-        .map_err(|_| crate::i18n::t("The protected key file is damaged.").to_string())?;
+    Ok(password)
+}
+
+pub fn load_credentials(origin: &str) -> Result<CloudCredentials, String> {
+    let data = read_key_file()?;
     if data.origin != origin {
         return Err(crate::i18n::t(
             "The Cloudflare address changed. Connect this computer again before uploading.",
@@ -264,6 +282,18 @@ pub fn load_credentials(origin: &str) -> Result<CloudCredentials, String> {
         .to_string());
     }
     Ok(data)
+}
+
+fn read_key_file() -> Result<CloudCredentials, String> {
+    let path = credential_path()?;
+    let bytes = std::fs::read(path)
+        .map_err(|error| crate::i18n::tf("Cloudflare setup is not complete: {}", &[&error]))?;
+    if bytes.len() > 65536 || bytes.is_empty() {
+        return Err(crate::i18n::t("The protected key file has an invalid size.").to_string());
+    }
+    let plain = unprotect(&bytes)?;
+    serde_json::from_slice(&plain)
+        .map_err(|_| crate::i18n::t("The protected key file is damaged.").to_string())
 }
 
 pub fn forget_credentials() -> Result<(), String> {
@@ -377,11 +407,13 @@ impl Request<'_> {
 
 /// The answer to a request.
 #[derive(Debug)]
-struct Answer {
-    status: u32,
-    body: Vec<u8>,
+pub struct Answer {
+    pub status: u32,
+    pub body: Vec<u8>,
     /// The server said in how many seconds to try again (`Retry-After`).
-    retry_after: bool,
+    pub retry_after: bool,
+    /// The server had the whole body of the request before it answered.
+    pub complete: bool,
 }
 
 impl Answer {
@@ -389,13 +421,11 @@ impl Answer {
         (self.status, self.body)
     }
 
-    /// The parts of the answer to an upload. Workers before version 6 refuse one with 429 for
-    /// two reasons, and only the daily limit, which ends by itself, comes with `Retry-After`;
-    /// the other reason is full storage, which has its own status in later versions.
-    fn into_upload_parts(self) -> (u32, Vec<u8>) {
-        let storage_full =
-            self.status == 429 && !self.retry_after && worker_error(&self.body).is_some();
-        (if storage_full { 507 } else { self.status }, self.body)
+    /// Whether the image of an upload that got this answer instead of a link may be online all
+    /// the same. The Worker answers 507 without storing anything; any other server error can
+    /// come from it, or from Cloudflare in front of it, after the image was stored.
+    pub fn maybe_stored(&self) -> bool {
+        self.complete && self.status != 507 && (500..=599).contains(&self.status)
     }
 }
 
@@ -463,7 +493,7 @@ pub fn upload_request(
     image: &Path,
     progress: UploadProgress<'_>,
     cancel: &AtomicBool,
-) -> Result<(u32, Vec<u8>), Failure> {
+) -> Result<Answer, Failure> {
     let request = Request {
         path: "/api/upload",
         method: "POST",
@@ -474,7 +504,7 @@ pub fn upload_request(
         progress,
         cancel: Some(cancel),
     };
-    worker_request(origin, &request).map(Answer::into_upload_parts)
+    worker_request(origin, &request)
 }
 
 fn worker_request(origin: &str, request: &Request<'_>) -> Result<Answer, Failure> {
@@ -677,6 +707,10 @@ fn refusal(endpoint: Endpoint<'_>, request: &Request<'_>) -> Option<Answer> {
     https_attempt(endpoint, &question)
         .ok()
         .filter(|answer| !matches!(answer.status, 200..=299 | 400))
+        .map(|answer| Answer {
+            complete: false,
+            ..answer
+        })
 }
 
 /// Removes one host from the Windows DNS client cache, including a cached
@@ -843,7 +877,12 @@ fn https_attempt(endpoint: Endpoint<'_>, request: &Request<'_>) -> Result<Answer
             ..failure
         }),
         // An answer that is already there says more than the broken connection.
-        Err(failure) if failure.cut_off => read_answer(&handle, request).map_err(|_| failure),
+        Err(failure) if failure.cut_off => read_answer(&handle, request)
+            .map(|answer| Answer {
+                complete: false,
+                ..answer
+            })
+            .map_err(|_| failure),
         Err(failure) => Err(failure),
     }
 }
@@ -999,7 +1038,7 @@ fn has_retry_after(handle: &InternetHandle) -> bool {
     result.is_err_and(|error| error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult())
 }
 
-/// Waits for the answer to a request that was sent.
+/// Waits for the answer to a request that was sent in full.
 fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer, Failure> {
     // A request that was delivered may already have taken effect; only reads
     // are repeated after a lost response.
@@ -1067,6 +1106,7 @@ fn read_answer(handle: &InternetHandle, request: &Request<'_>) -> Result<Answer,
         status,
         body: data,
         retry_after,
+        complete: true,
     })
 }
 
@@ -1091,8 +1131,29 @@ impl From<Failure> for AdminFailure {
     }
 }
 
+/// The administrator request of `credentials` with the JSON `body`. `cancel` can stop only one
+/// that reads: a change is what the user asked for, so closing the window does not undo it.
+fn admin_request<'a>(
+    credentials: &'a CloudCredentials,
+    path: &'a str,
+    method: &'a str,
+    body: Option<&'a [u8]>,
+    cancel: &'a AtomicBool,
+) -> Request<'a> {
+    Request {
+        path,
+        method,
+        bearer: Some(&credentials.admin_token),
+        content_type: body.map(|_| "application/json"),
+        link: LinkTerms::default(),
+        body: RequestBody::Bytes(body.unwrap_or_default()),
+        progress: None,
+        cancel: (method == "GET").then_some(cancel),
+    }
+}
+
 /// Calls the administrator API of the Worker at `origin` and returns its JSON. Setting
-/// `cancel` stops the request before it is out and ends the attempts to repeat it.
+/// `cancel` stops a request that reads before it is out and ends the attempts to repeat it.
 pub fn admin_json(
     origin: &str,
     path: &str,
@@ -1108,16 +1169,7 @@ pub fn admin_json(
         .map(serde_json::to_vec)
         .transpose()
         .map_err(|error| error.to_string())?;
-    let request = Request {
-        path,
-        method,
-        bearer: Some(&credentials.admin_token),
-        content_type: value.map(|_| "application/json"),
-        link: LinkTerms::default(),
-        body: RequestBody::Bytes(encoded.as_deref().unwrap_or_default()),
-        progress: None,
-        cancel: Some(cancel),
-    };
+    let request = admin_request(&credentials, path, method, encoded.as_deref(), cancel);
     let (status, body) = worker_request(origin, &request)?.into_parts();
     admin_answer(status, &body)
 }
@@ -1125,7 +1177,7 @@ pub fn admin_json(
 fn admin_answer(status: u32, body: &[u8]) -> Result<serde_json::Value, AdminFailure> {
     if !(200..300).contains(&status) {
         return Err(AdminFailure {
-            message: rejection(status, body, None),
+            message: rejection(status, body),
             unpaired: status == 401,
         });
     }
@@ -1182,6 +1234,8 @@ pub enum WorkerFailure {
     DailyLimit,
     /// The Worker's storage is full (507).
     StorageFull,
+    /// One of these two; the Worker does not say which.
+    DailyLimitOrStorage,
     /// A server error, or an answer that is not the Worker's JSON.
     Unavailable,
     /// An error the app has no wording for: the server's own text.
@@ -1255,6 +1309,24 @@ pub fn classify_worker_failure(
     }
 }
 
+/// Sorts the refusal of an upload of `bytes`. Workers before version 6 answer 429 both to the
+/// used-up daily limit and to storage at the level that stops uploads. From version 4 on only
+/// the daily limit, which ends by itself, comes with `Retry-After`; before that neither does,
+/// so such an answer is explained by the `version` of the Worker, which is asked only then.
+fn classify_refused_upload(
+    answer: &Answer,
+    bytes: u64,
+    version: impl FnOnce() -> Option<u64>,
+) -> WorkerFailure {
+    if answer.status != 429 || answer.retry_after || worker_error(&answer.body).is_none() {
+        classify_worker_failure(answer.status, &answer.body, Some(bytes))
+    } else if version() >= Some(4) {
+        WorkerFailure::StorageFull
+    } else {
+        WorkerFailure::DailyLimitOrStorage
+    }
+}
+
 /// The localized, actionable text for `failure`. `reset` formats the local time
 /// at which the daily upload counter restarts; it is only called when needed.
 pub fn worker_failure_message(failure: WorkerFailure, reset: impl FnOnce() -> String) -> String {
@@ -1275,6 +1347,10 @@ pub fn worker_failure_message(failure: WorkerFailure, reset: impl FnOnce() -> St
             "Your Worker's storage is full. Delete images in Cloudflare › Images or shorten retention.",
         )
         .to_string(),
+        WorkerFailure::DailyLimitOrStorage => crate::i18n::tf(
+            "Today's upload limit is reached, or your Worker's storage is full. The limit resets at {}; raise it in Cloudflare › Limits, or delete images in Cloudflare › Images.",
+            &[&reset()],
+        ),
         WorkerFailure::Unavailable => {
             crate::i18n::t("Cloudflare is temporarily unavailable. Try again in a minute.")
                 .to_string()
@@ -1283,14 +1359,31 @@ pub fn worker_failure_message(failure: WorkerFailure, reset: impl FnOnce() -> St
     }
 }
 
-/// The message for a non-success answer; the status stays in the diagnostics
-/// log because most answers are shown without it.
-pub fn rejection(status: u32, body: &[u8], upload_bytes: Option<u64>) -> String {
-    crate::diagnostics::record("cloudflare response", &format!("HTTP {status}"));
+/// The message for a non-success answer to anything but an upload; the status stays in the
+/// diagnostics log because most answers are shown without it.
+pub fn rejection(status: u32, body: &[u8]) -> String {
+    record_status(status);
     worker_failure_message(
-        classify_worker_failure(status, body, upload_bytes),
+        classify_worker_failure(status, body, None),
         local_reset_time,
     )
+}
+
+/// [`rejection`] for an upload of `bytes`. `version` asks the Worker for its version.
+pub fn upload_rejection(
+    answer: &Answer,
+    bytes: u64,
+    version: impl FnOnce() -> Option<u64>,
+) -> String {
+    record_status(answer.status);
+    worker_failure_message(
+        classify_refused_upload(answer, bytes, version),
+        local_reset_time,
+    )
+}
+
+fn record_status(status: u32) {
+    crate::diagnostics::record("cloudflare response", &format!("HTTP {status}"));
 }
 
 /// Why an image of `bytes` cannot go to any Worker: it is over [`MAX_UPLOAD_BYTES`], which
@@ -1305,7 +1398,8 @@ pub fn too_large_message(bytes: u64) -> String {
     )
 }
 
-fn decimal_separator() -> char {
+/// The decimal separator of the interface language.
+pub fn decimal_separator() -> char {
     if crate::i18n::current() == crate::i18n::Language::Turkish {
         ','
     } else {
@@ -1436,6 +1530,47 @@ mod tests {
         }
         forget_credentials().expect("delete the keys");
         assert!(load_credentials(&stored.origin).is_err());
+    }
+
+    #[test]
+    fn a_new_pairing_keeps_the_password_for_new_uploads_while_it_can_be_read() {
+        let _sandbox = crate::settings::test_env::Sandbox::new("cloud_pairing");
+        let paired = |worker: &str| CloudCredentials {
+            origin: format!("https://{worker}.example.workers.dev"),
+            upload_token: "n".repeat(43),
+            share_password: None,
+            worker_name: Some(worker.into()),
+            ..credentials()
+        };
+        let password = |origin: &str| load_credentials(origin).expect("the keys").share_password;
+        let own = paired("isolmass-share-abc");
+        assert_eq!(save_pairing(&own), Ok(false), "nothing is stored");
+        assert_eq!(password(&own.origin), None);
+        assert_eq!(save_pairing(&own), Ok(true), "the user has set none");
+        assert_eq!(password(&own.origin), None);
+
+        save_credentials(&credentials()).expect("store a password");
+        for worker in ["isolmass-share-abc", "isolmass-share-other"] {
+            let next = paired(worker);
+            assert_eq!(save_pairing(&next), Ok(true));
+            assert_eq!(password(&next.origin), credentials().share_password);
+            let stored = load_credentials(&next.origin).expect("the keys");
+            assert_eq!(stored.upload_token, next.upload_token);
+        }
+
+        // Neither a damaged file nor a password that no Worker takes stops the pairing.
+        let path = credential_path().expect("a path");
+        std::fs::write(&path, b"damaged").expect("damage the key file");
+        assert_eq!(save_pairing(&own), Ok(false));
+        assert_eq!(password(&own.origin), None);
+        let unusable = CloudCredentials {
+            share_password: Some("short".into()),
+            ..credentials()
+        };
+        let plain = serde_json::to_vec(&unusable).expect("JSON");
+        write_protected(&path, &plain).expect("store the unusable password");
+        assert_eq!(save_pairing(&own), Ok(false));
+        assert_eq!(password(&own.origin), None);
     }
 
     #[test]
@@ -1602,25 +1737,62 @@ mod tests {
     }
 
     #[test]
-    fn a_429_without_an_end_is_the_full_storage_of_an_older_worker() {
+    fn a_429_without_an_end_names_both_causes_unless_the_worker_tells_them_apart() {
         const STOPPED: &str = r#"{"error":"Upload limit reached."}"#;
-        let read = |status: u32, body: &str, retry_after: bool| {
-            let answer = Answer {
-                status,
-                body: body.as_bytes().to_vec(),
-                retry_after,
-            };
-            let (status, body) = answer.into_upload_parts();
-            classify_worker_failure(status, &body, Some(7))
+        let answer = |status: u32, body: &str, retry_after: bool| Answer {
+            status,
+            body: body.as_bytes().to_vec(),
+            retry_after,
+            complete: true,
         };
-        assert_eq!(read(429, STOPPED, false), WorkerFailure::StorageFull);
-        assert_eq!(read(429, STOPPED, true), WorkerFailure::DailyLimit);
-        assert_eq!(read(507, STOPPED, false), WorkerFailure::StorageFull);
+        let unexplained = answer(429, STOPPED, false);
+        for (version, cause) in [
+            (None, WorkerFailure::DailyLimitOrStorage),
+            (Some(3), WorkerFailure::DailyLimitOrStorage),
+            (Some(4), WorkerFailure::StorageFull),
+            (Some(5), WorkerFailure::StorageFull),
+        ] {
+            assert_eq!(classify_refused_upload(&unexplained, 7, || version), cause);
+        }
+        let read = |answer: Answer| {
+            classify_refused_upload(&answer, 7, || panic!("the answer tells the cause"))
+        };
+        assert_eq!(read(answer(429, STOPPED, true)), WorkerFailure::DailyLimit);
+        assert_eq!(
+            read(answer(507, STOPPED, false)),
+            WorkerFailure::StorageFull
+        );
         // Cloudflare's own page about the account's used-up requests, which also end at midnight.
         assert_eq!(
-            read(429, "<html>error code: 1027</html>", false),
+            read(answer(429, "<html>error code: 1027</html>", false)),
             WorkerFailure::DailyLimit
         );
+    }
+
+    #[test]
+    fn closing_the_window_ends_a_read_but_never_a_change() {
+        let changes = Arc::new(AtomicU64::new(0));
+        let server = {
+            let changes = changes.clone();
+            Loopback::start(move |head, mut stream| {
+                read_body(&mut stream, body_length(head));
+                changes.fetch_add(1, Ordering::AcqRel);
+                answer(&stream, 200, "{}");
+            })
+        };
+        let credentials = credentials();
+        let closed = AtomicBool::new(true);
+        let send = |path: &str, method: &str, body: Option<&[u8]>| {
+            server.send(&admin_request(&credentials, path, method, body, &closed))
+        };
+        send("/api/settings", "PUT", Some(b"{}")).expect("the limits are saved");
+        send("/api/images/1", "DELETE", None).expect("the image is deleted");
+        let failure = send("/api/stats", "GET", None).expect_err("nobody waits for it");
+        assert_eq!(
+            failure.message,
+            crate::i18n::t("The Cloudflare operation was cancelled.")
+        );
+        assert_eq!(changes.load(Ordering::Acquire), 2);
     }
 
     #[test]
@@ -1802,7 +1974,7 @@ mod tests {
             image: &Path,
             progress: UploadProgress<'_>,
             cancel: &AtomicBool,
-        ) -> Result<(u32, Vec<u8>), Failure> {
+        ) -> Result<Answer, Failure> {
             self.send(&Request {
                 path: "/api/upload",
                 method: "POST",
@@ -1813,7 +1985,6 @@ mod tests {
                 progress,
                 cancel: Some(cancel),
             })
-            .map(Answer::into_parts)
         }
 
         /// A request that only reads.
@@ -1891,11 +2062,38 @@ mod tests {
             read_body(&mut stream, body_length(head).min(1024));
             answer(&stream, 429, REFUSAL);
         });
-        let (status, body) = server
+        let refusal = server
             .upload(&image, None, &AtomicBool::new(false))
             .expect("the server's answer");
-        assert_eq!(status, 429);
-        assert_eq!(String::from_utf8_lossy(&body), REFUSAL);
+        assert_eq!(refusal.status, 429);
+        assert_eq!(String::from_utf8_lossy(&refusal.body), REFUSAL);
+    }
+
+    #[test]
+    fn a_server_error_leaves_open_whether_an_image_that_was_sent_in_full_is_stored() {
+        let dir = crate::settings::test_env::TempDir::new("cloud_server_error");
+        let status = Arc::new(AtomicU64::new(503));
+        // Reads a small image to its end and answers a large one while it is still coming.
+        let server = {
+            let status = status.clone();
+            Loopback::start(move |head, mut stream| {
+                read_body(&mut stream, body_length(head).min(100_000));
+                answer(&stream, status.load(Ordering::Acquire) as u16, "{}");
+            })
+        };
+        let upload = |bytes: usize| {
+            server
+                .upload(&image_file(&dir, bytes), None, &AtomicBool::new(false))
+                .expect("the server's answer")
+        };
+        assert!(upload(100_000).maybe_stored());
+        let cut_off = upload(LARGE_IMAGE);
+        assert_eq!(cut_off.status, 503);
+        assert!(!cut_off.maybe_stored(), "the server never had all of it");
+        for refusal in [429, 507] {
+            status.store(refusal, Ordering::Release);
+            assert!(!upload(100_000).maybe_stored(), "{refusal}");
+        }
     }
 
     #[test]
@@ -1960,11 +2158,11 @@ mod tests {
                 answer(&stream, 201, STORED);
             })
         };
-        let (status, body) = server
+        let receipt = server
             .upload(&image, None, &cancel)
             .expect("the answer names the stored image");
-        assert_eq!(status, 201);
-        assert_eq!(String::from_utf8_lossy(&body), STORED);
+        assert_eq!(receipt.status, 201);
+        assert_eq!(String::from_utf8_lossy(&receipt.body), STORED);
     }
 
     #[test]

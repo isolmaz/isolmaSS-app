@@ -1,6 +1,6 @@
 //! What the tray decides on its own: the meaning of a click on a notification, how a refused
-//! capture is explained and when a missing icon is tried again. The shell and window calls
-//! that carry it out live in `tray.rs`, which needs a live desktop.
+//! capture and a command that waits are explained and when a missing icon is tried again. The
+//! shell and window calls that carry it out live in `tray.rs`, which needs a live desktop.
 use crate::updater::UpdateInfo;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -58,6 +58,40 @@ pub(super) fn refusal(suspended: bool, menu_open: bool, waiting: Option<HWND>) -
         Some(window) => Refusal::Raise(window),
         None => Refusal::Notify,
     }
+}
+
+/// What the app is doing when the user gives a command.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Busy {
+    /// The editor or another window is open. The main loop runs commands once it has closed.
+    pub window: bool,
+    /// A capture is under way.
+    pub capture: bool,
+    pub upload: bool,
+    pub save: bool,
+}
+
+/// The title and the text that tell the user why a command waits; `None` when it runs at once.
+/// `quits` marks the command to quit, which also waits for work in the background.
+pub(super) fn delay(quits: bool, busy: Busy) -> Option<(&'static str, &'static str)> {
+    if !quits {
+        return busy.window.then(|| {
+            (
+                crate::i18n::t("Close the open window first"),
+                crate::i18n::t("isolmaSS does this as soon as its open window is closed."),
+            )
+        });
+    }
+    let reason = if busy.window || busy.capture {
+        crate::i18n::t("isolmaSS will quit after the current capture or window closes.")
+    } else if busy.upload {
+        crate::i18n::t("isolmaSS will quit after the upload finishes.")
+    } else if busy.save {
+        crate::i18n::t("isolmaSS will quit after the screenshot is saved.")
+    } else {
+        return None;
+    };
+    Some((crate::i18n::t("Quit requested"), reason))
 }
 
 /// Whether a top-level window of the app is the one that waits for the user. A modal dialog
@@ -133,6 +167,44 @@ mod tests {
             Refusal::Silent,
             "the window closed in the meantime"
         );
+    }
+
+    #[test]
+    fn a_command_that_has_to_wait_says_so() {
+        let _language = lock(&crate::i18n::TEST_LANGUAGE_LOCK);
+        let idle = Busy::default();
+        let window = Busy {
+            window: true,
+            ..idle
+        };
+        let capture = Busy {
+            capture: true,
+            ..idle
+        };
+        let upload = Busy {
+            upload: true,
+            ..idle
+        };
+        let save = Busy { save: true, ..idle };
+        for quits in [false, true] {
+            assert_eq!(delay(quits, idle), None);
+            assert!(delay(quits, window).is_some());
+        }
+        assert_ne!(delay(false, window), delay(true, window));
+        // Only quitting would cut these short.
+        for busy in [capture, upload, save] {
+            assert_eq!(delay(false, busy), None, "{busy:?}");
+            assert!(delay(true, busy).is_some(), "{busy:?}");
+        }
+        assert_ne!(delay(true, upload), delay(true, save));
+        // The window is what the user can do something about.
+        let all = Busy {
+            window: true,
+            capture: true,
+            upload: true,
+            save: true,
+        };
+        assert_eq!(delay(true, all), delay(true, window));
     }
 
     #[test]

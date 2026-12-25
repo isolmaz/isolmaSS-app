@@ -152,6 +152,14 @@ fn schedule_next(succeeded: bool, now: u64) {
     }
 }
 
+/// Notes at `now` whether an update that a check found could be announced. One that nobody saw is
+/// checked for again as soon as after a failed check.
+pub(super) fn announced(shown: bool, now: u64) {
+    if !shown {
+        schedule_next(false, now);
+    }
+}
+
 /// The first work of a launch: sweeps leftovers of earlier updates, then runs the automatic
 /// check when enabled. Without a check the result is empty, so nothing is offered.
 pub(super) fn startup_event(

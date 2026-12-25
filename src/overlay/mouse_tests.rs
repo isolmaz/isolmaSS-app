@@ -312,6 +312,57 @@ fn the_border_moves_the_region_with_its_annotations() {
 }
 
 #[test]
+fn what_a_redaction_covers_stays_under_it_when_the_region_is_dragged() {
+    let redaction = AnnotationKind::Redact {
+        rect: Rect::new(140, 140, 260, 260),
+    };
+    let covering = || {
+        let mut state = selecting();
+        state
+            .objects
+            .push(AnnotationObject::new(9, redaction.clone()));
+        Editor::new(state)
+    };
+    let mut editor = covering();
+    editor.drag((200, 98), (230, 88));
+    let moved = Rect::new(130, 90, 530, 390);
+    assert_eq!(editor.state.committed_selection(), Some(moved));
+    assert_eq!(frame(&editor.state), FRAME);
+    editor.ctrl('Z');
+    assert_eq!(editor.state.committed_selection(), Some(REGION));
+    assert_eq!(frame(&editor.state), FRAME);
+    editor.ctrl('Y');
+    assert_eq!(editor.state.committed_selection(), Some(moved));
+    assert_eq!(frame(&editor.state), FRAME);
+
+    // The same with a move that Esc takes back.
+    let mut editor = covering();
+    editor.press((200, 98));
+    editor.move_to((230, 88));
+    editor.state.handle_escape_action();
+    assert_eq!(editor.state.committed_selection(), Some(REGION));
+    assert_eq!(frame(&editor.state), FRAME);
+}
+
+#[test]
+fn a_drawing_that_passes_a_redaction_during_a_drag_goes_on_with_the_region() {
+    let mut state = selecting();
+    let redaction = AnnotationKind::Redact {
+        rect: Rect::new(270, 150, 290, 250),
+    };
+    state.objects.push(AnnotationObject::new(9, redaction));
+    let mut editor = Editor::new(state);
+    editor.press((200, 98));
+    for x in [230, 260, 290] {
+        editor.move_to((x, 98));
+    }
+    editor.release((290, 98));
+    assert_eq!(frame(&editor.state), Rect::new(240, 150, 340, 250));
+    editor.ctrl('Z');
+    assert_eq!(frame(&editor.state), FRAME);
+}
+
+#[test]
 fn the_size_readout_lights_up_only_when_the_pointer_enters_or_leaves_it() {
     let mut state = selecting();
     state.hud_rect = Some(Rect::new(100, 40, 240, 70));
@@ -684,6 +735,31 @@ fn a_press_beside_the_open_width_wheel_closes_it() {
 }
 
 #[test]
+fn an_open_width_wheel_leaves_the_screen_when_it_closes() {
+    // A button that opens a window or a menu, which draws nothing in the editor itself.
+    for action in [ToolbarAction::AllCommands, ToolbarAction::Settings] {
+        let mut editor = with_open_wheel();
+        let window = editor.window.0;
+        editor.state.scene_dirty = false;
+        let item = ToolbarItem::Action(action);
+        editor.state.activate_toolbar_item(window, item, (0, 0));
+        assert_eq!(editor.state.thickness_input, None);
+        assert!(editor.state.scene_dirty, "{action:?}");
+    }
+
+    // A press outside the region with a drawing tool, which does nothing else.
+    let mut editor = with_open_wheel();
+    editor.state.toolbar = None;
+    editor.state.set_selected_id(None);
+    editor.state.select_tool(ToolKind::Pen);
+    editor.state.scene_dirty = false;
+    let region = editor.state.committed_selection().unwrap();
+    editor.press((region.right + 60, region.bottom + 60));
+    assert_eq!(editor.state.thickness_input, None);
+    assert!(editor.state.scene_dirty);
+}
+
+#[test]
 fn the_mouse_wheel_changes_the_width_over_its_button_only() {
     let mut editor = with_open_wheel();
     let button = editor.button(ToolbarItem::Thickness);
@@ -1006,6 +1082,53 @@ fn the_caret_hears_of_a_deactivation_after_the_handler_that_caused_it() {
     let told = editor.window.take(WM_EDITOR_ACTIVATED).expect("a request");
     editor.send(told.message, told.wParam.0, told.lParam.0);
     assert!(!caret(&editor));
+}
+
+#[test]
+fn after_a_display_went_away_the_window_goes_where_the_region_is_seen() {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let monitor = |left: i32| crate::capture::Monitor {
+        bounds: Rect::new(left, 0, left + 1920, 1080),
+        primary: left == 0,
+    };
+    // Left and right edge of the window once it is where it was asked to go.
+    let settled = |editor: &mut Editor| {
+        while editor.window.take(WM_EDITOR_PLACE).is_some() {
+            editor.send(WM_EDITOR_PLACE, 0, 0);
+        }
+        let mut area = WIN_RECT::default();
+        unsafe { GetWindowRect(editor.window.0, &mut area) }.expect("the window is open");
+        (area.left, area.right)
+    };
+    let mut capture = CaptureBuffer::dummy(3840, 1080);
+    capture.monitors = vec![monitor(0), monitor(1920)];
+    let mut state = OverlayState::create_test_state(Rc::new(capture));
+    state.active_tool = ToolKind::Select;
+    let region = Rect::new(2000, 100, 2400, 500);
+    state.set_selection_active(region);
+    state.place_window(&[monitor(0)]);
+    let mut editor = Editor::new(state);
+    let window = editor.window.0;
+
+    // Without the region the window shows the screenshot from its beginning again.
+    editor.state.step_back(window);
+    assert_eq!(editor.state.committed_selection(), None);
+    assert_eq!(settled(&mut editor), (0, 3840));
+    editor.ctrl('Z');
+    assert_eq!(editor.state.committed_selection(), Some(region));
+    assert_eq!(settled(&mut editor), (-480, 3360));
+
+    // A new region is drawn where it is seen, so the window neither moves under the pointer nor
+    // afterwards.
+    editor.press((700, 100));
+    editor.move_to((1000, 400));
+    assert_eq!(settled(&mut editor), (-480, 3360));
+    editor.release((1000, 400));
+    assert_eq!(
+        editor.state.committed_selection(),
+        Some(Rect::new(700, 100, 1000, 400))
+    );
+    assert_eq!(settled(&mut editor), (-480, 3360));
 }
 
 #[test]

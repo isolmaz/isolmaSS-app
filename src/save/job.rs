@@ -1,9 +1,10 @@
 //! Saves off the UI thread. A full disk cache or a slow network folder holds up only the save
 //! itself; saves run one after another, in the order they were asked for.
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -42,11 +43,14 @@ impl SaveJob {
         Ok(Self { outcome })
     }
 
-    /// The saved file, or why there is none. Waits for the save if it is still running.
-    pub fn finish(&self) -> Outcome {
-        self.outcome
-            .recv()
-            .unwrap_or_else(|error| Err(error.to_string()))
+    /// The saved file, or why there is none. `None` if the save is still running at `deadline`.
+    pub fn finish_by(&self, deadline: Instant) -> Option<Outcome> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.outcome.recv_timeout(left) {
+            Ok(outcome) => Some(outcome),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(error) => Some(Err(error.to_string())),
+        }
     }
 }
 
@@ -65,6 +69,12 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_APP};
 
     const DONE: u32 = WM_APP + 77;
+
+    /// How a save ends that takes no more than a moment.
+    fn ended(job: &SaveJob) -> Outcome {
+        job.finish_by(Instant::now() + Duration::from_secs(5))
+            .expect("the save ended")
+    }
 
     /// Waits until a job of this thread reports its end.
     fn wait_for_report() {
@@ -123,12 +133,12 @@ mod tests {
         // `start` came back although the save cannot finish yet.
         release.send(()).expect("the save is waiting");
         wait_for_report();
-        assert_eq!(job.finish(), Ok(PathBuf::from("shot.png")));
+        assert_eq!(ended(&job), Ok(PathBuf::from("shot.png")));
 
         let failed =
             SaveJob::start(window.0, DONE, || Err("disk full".to_string())).expect("a save thread");
         wait_for_report();
-        assert_eq!(failed.finish(), Err("disk full".to_string()));
+        assert_eq!(ended(&failed), Err("disk full".to_string()));
     }
 
     #[test]
@@ -170,9 +180,9 @@ mod tests {
         let window = Window::new();
         let dead = SaveJob::start(window.0, DONE, || panic!("deliberate test panic"))
             .expect("a save thread");
-        assert!(dead.finish().is_err());
+        assert!(ended(&dead).is_err());
         let next = SaveJob::start(window.0, DONE, || Ok(PathBuf::from("next.png")))
             .expect("a save thread");
-        assert_eq!(next.finish(), Ok(PathBuf::from("next.png")));
+        assert_eq!(ended(&next), Ok(PathBuf::from("next.png")));
     }
 }

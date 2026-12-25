@@ -377,9 +377,19 @@ fn a_failed_check_is_retried_soon_and_a_successful_one_repeated_daily() {
         assert!(matches!(next_step(repeat), Step::Check));
     }
 
+    // An update that could not be announced is not lost until the next day.
+    let started = check(Ok(Some(update("9.9.9"))), false);
+    let repeat = next_check();
+    announced(true, started);
+    assert_eq!(next_check(), repeat);
+    announced(false, started);
+    assert_eq!(next_check(), Some(started + RETRY_AFTER));
+
     // With the setting off, a check on request does not bring the schedule back.
     schedule_checks(false);
     check(Err("no network".to_string()), true);
+    assert_eq!(next_check(), None);
+    announced(false, started);
     assert_eq!(next_check(), None);
 }
 

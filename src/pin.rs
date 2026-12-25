@@ -5,17 +5,19 @@
 //! windows.
 //!
 //! A pin also carries the saves of the editor: it stays hidden while the file is written in the
-//! background and appears when that fails, so the image is never lost.
+//! background and appears when that fails. A pin that then holds the only copy of its image is
+//! closed only after a question, and Quit and updates wait for it.
 use crate::capture::Rect;
 use crate::save::Destination;
 use crate::settings::SaveFormat;
 use std::path::PathBuf;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 mod window;
 pub use window::{
-    close_all, close_shown, focus_next, save, saving, show, shown_count, take_failed_save,
-    wait_until_closed,
+    close_all, close_shown, end_session, focus_next, has_unsaved, save, saving, session_may_end,
+    show, show_unsaved, shown_count, wait_until_closed,
 };
 
 /// Zoom limits and the levels the wheel steps through, in percent.
@@ -38,6 +40,8 @@ pub struct PinImage {
     /// The format Save as offers first.
     pub format: SaveFormat,
     pub jpeg_quality: u8,
+    /// The screenshots folder of the settings the image was taken with.
+    pub save_directory: PathBuf,
 }
 
 impl PinImage {
@@ -58,7 +62,7 @@ impl PinImage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailureReport {
     /// In the editor that asked for the save. It is still open and has the image.
-    Editor,
+    Editor(HWND),
     /// Over the pin the user saved from.
     Pin,
     /// Over the hidden pin, which appears because no other window has the image.
@@ -66,13 +70,12 @@ enum FailureReport {
 }
 
 impl FailureReport {
-    fn of(editor_open: bool, pin_visible: bool) -> Self {
-        if editor_open {
-            Self::Editor
-        } else if pin_visible {
-            Self::Pin
-        } else {
-            Self::RevealedPin
+    /// `editor` is the window that asked for the save, while it is open.
+    fn of(editor: Option<HWND>, pin_visible: bool) -> Self {
+        match editor {
+            Some(window) => Self::Editor(window),
+            None if pin_visible => Self::Pin,
+            None => Self::RevealedPin,
         }
     }
 
@@ -87,6 +90,52 @@ impl FailureReport {
             error.to_string()
         }
     }
+}
+
+/// What would be lost if a pin went.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Custody {
+    /// Nothing the user wanted a file of.
+    #[default]
+    Glance,
+    /// Nothing: a file has the image.
+    Saved,
+    /// The image. Saving it failed, and no other window has it.
+    OnlyCopy,
+}
+
+impl Custody {
+    /// The custody after a save has ended: well, or with a `failure` that was reported there.
+    fn after_save(self, failure: Option<FailureReport>) -> Self {
+        match failure {
+            None => Self::Saved,
+            Some(FailureReport::Editor(_)) => self,
+            Some(_) if self == Self::Saved => self,
+            Some(_) => Self::OnlyCopy,
+        }
+    }
+
+    /// What closing the pin does, with a save of the image running or not.
+    fn closing(self, saving: bool) -> Closing {
+        if saving {
+            Closing::AfterSave
+        } else if self == Self::OnlyCopy {
+            Closing::AfterConfirmation
+        } else {
+            Closing::Now
+        }
+    }
+}
+
+/// What closing a pin does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    Now,
+    /// The pin leaves the screen, but its window waits for the running save: if that fails, the
+    /// image is needed again.
+    AfterSave,
+    /// The pin holds the only copy of the image, so the user confirms first.
+    AfterConfirmation,
 }
 
 /// Width of the amber border: one pixel at 96 DPI, scaled with the display, and three times
@@ -286,9 +335,12 @@ pub enum PinCommand {
 /// The right-click menu, top to bottom. A row's command id is its position plus one.
 const MENU: [PinCommand; 3] = [PinCommand::Copy, PinCommand::SaveAs, PinCommand::Close];
 
-/// The command a key press runs in a pin: Esc closes it, Ctrl+C copies the image.
-pub fn command_for_key(vk: u32, ctrl: bool) -> Option<PinCommand> {
-    if vk == u32::from(VK_ESCAPE.0) {
+/// The command a key press runs in a pin: Esc closes it, Ctrl+C copies the image. A key that is
+/// held down, `repeated`, can have been meant for the window that had the keyboard before.
+pub fn command_for_key(vk: u32, ctrl: bool, repeated: bool) -> Option<PinCommand> {
+    if repeated {
+        None
+    } else if vk == u32::from(VK_ESCAPE.0) {
         Some(PinCommand::Close)
     } else if vk == VK_C && ctrl {
         Some(PinCommand::Copy)
@@ -594,6 +646,7 @@ mod tests {
             origin: (0, 0),
             format: SaveFormat::Png,
             jpeg_quality: 90,
+            save_directory: dir.path().to_owned(),
         };
         let jpeg = Destination::Chosen(dir.path().join("shot.jpg"));
         let path = image.save(&jpeg, SaveFormat::Jpeg).expect("a saved image");
@@ -608,15 +661,16 @@ mod tests {
     #[test]
     fn a_failed_save_is_reported_where_the_image_still_is() {
         let _sandbox = Sandbox::new("pin_failure");
-        let editor = FailureReport::of(true, false);
-        assert_eq!(editor, FailureReport::Editor);
+        let window = HWND(0x1234 as *mut _);
+        let editor = FailureReport::of(Some(window), false);
+        assert_eq!(editor, FailureReport::Editor(window));
         assert_eq!(editor.message("The disk is full."), "The disk is full.");
-        let pin = FailureReport::of(false, true);
+        let pin = FailureReport::of(None, true);
         assert_eq!(pin, FailureReport::Pin);
         assert_eq!(pin.message("The disk is full."), "The disk is full.");
 
         // The editor has closed: the pin that carried the save shows the image.
-        let revealed = FailureReport::of(false, false);
+        let revealed = FailureReport::of(None, false);
         assert_eq!(revealed, FailureReport::RevealedPin);
         let message = revealed.message("The disk is full.");
         assert!(message.starts_with("The disk is full.\n\n"), "{message}");
@@ -624,12 +678,50 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_makes_the_pin_the_only_copy_until_one_succeeds() {
+        let editor = Some(FailureReport::Editor(HWND(0x1234 as *mut _)));
+        // The save of an editor that has closed, and Save as from a pin on the screen.
+        for failure in [FailureReport::RevealedPin, FailureReport::Pin] {
+            let only_copy = Custody::Glance.after_save(Some(failure));
+            assert_eq!(only_copy, Custody::OnlyCopy);
+            assert_eq!(only_copy.after_save(Some(failure)), Custody::OnlyCopy);
+            assert_eq!(only_copy.after_save(None), Custody::Saved);
+        }
+        assert_eq!(Custody::Glance.after_save(editor), Custody::Glance);
+        assert_eq!(Custody::Glance.after_save(None), Custody::Saved);
+        // A second file that cannot be written leaves the first one.
+        let saved = Custody::Saved.after_save(Some(FailureReport::Pin));
+        assert_eq!(saved, Custody::Saved);
+    }
+
+    #[test]
+    fn a_pin_with_the_only_copy_asks_before_it_closes() {
+        for custody in [Custody::Glance, Custody::Saved] {
+            assert_eq!(custody.closing(false), Closing::Now);
+            assert_eq!(custody.closing(true), Closing::AfterSave);
+        }
+        assert_eq!(Custody::OnlyCopy.closing(false), Closing::AfterConfirmation);
+        assert_eq!(
+            Custody::OnlyCopy.closing(true),
+            Closing::AfterSave,
+            "the running save may keep it"
+        );
+    }
+
+    #[test]
     fn escape_closes_and_ctrl_c_copies() {
-        assert_eq!(command_for_key(27, false), Some(PinCommand::Close));
-        assert_eq!(command_for_key(VK_C, true), Some(PinCommand::Copy));
-        assert_eq!(command_for_key(VK_C, false), None, "a plain C does nothing");
-        assert_eq!(command_for_key(0x53, true), None);
-        assert_eq!(command_for_key(13, false), None);
+        let pressed = |vk, ctrl| command_for_key(vk, ctrl, false);
+        assert_eq!(pressed(27, false), Some(PinCommand::Close));
+        assert_eq!(pressed(VK_C, true), Some(PinCommand::Copy));
+        assert_eq!(pressed(VK_C, false), None, "a plain C does nothing");
+        assert_eq!(pressed(0x53, true), None);
+        assert_eq!(pressed(13, false), None);
+    }
+
+    #[test]
+    fn a_key_held_down_runs_no_command() {
+        assert_eq!(command_for_key(27, false, true), None);
+        assert_eq!(command_for_key(VK_C, true, true), None);
     }
 
     #[test]

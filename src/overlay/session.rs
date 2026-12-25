@@ -179,6 +179,8 @@ fn run_session(
 
     let mut state = Box::new(OverlayState {
         capture,
+        window_offset: (0, 0),
+        displays: None,
         mode: OverlayMode::Hovering,
         drag_start: None,
         committed_selection: None,
@@ -223,7 +225,7 @@ fn run_session(
         bits_ptr: bits_ptr as *mut u8,
 
         committed_result: false,
-        closing: false,
+        open: Some(Rc::default()),
         setup_pending: false,
         scene_dirty: false,
         painted: None,

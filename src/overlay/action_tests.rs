@@ -245,6 +245,7 @@ fn undo_and_redo_buttons_move_the_selection_back_and_forth() {
         before,
         after,
         shift: (10, 0),
+        covered: Vec::new(),
     });
     activate(
         &mut state,
@@ -514,6 +515,32 @@ fn an_editor_that_is_closing_hands_its_image_over_only_once() {
     assert!(!crate::pin::saving());
     assert!(folder.entries().is_empty());
     assert_eq!(state.notice, None, "there is nothing to tell the user");
+}
+
+#[test]
+fn a_save_finds_its_own_editor_only_until_that_closes() {
+    let window = TestWindow::new();
+    let state = plain_state();
+    let link = state.link(window.0);
+    assert_eq!(link.window(), Some(window.0));
+    drop(state);
+    // Windows can give the handle of the closed editor to the next one.
+    let mut next = plain_state();
+    assert_eq!(link.window(), None);
+
+    // One that has handed its image to an upload card is only waiting for its end.
+    let link = next.link(window.0);
+    assert_eq!(link.window(), Some(window.0));
+    assert_eq!(next.finish_upload(window.0), Ok(()));
+    assert_eq!(link.window(), None);
+    assert_eq!(next.link(window.0).window(), None);
+
+    let state = plain_state();
+    let link = state.link(window.0);
+    unsafe {
+        DestroyWindow(window.0).expect("the test window closes");
+    }
+    assert_eq!(link.window(), None, "its state goes a moment later");
 }
 
 #[test]
@@ -817,6 +844,9 @@ fn a_pin_is_the_exported_selection_at_its_screen_position() {
     );
     assert!(state.toolbar.is_some(), "the editor scene is drawn again");
     assert!(!state.committed_result, "closing the editor commits it");
+    // After the window moved to another display, the pin opens where that shows the selection.
+    state.window_offset = (500, -60);
+    assert_eq!(state.begin_pin().expect("a pin image").origin, (560, 70));
 }
 
 #[test]

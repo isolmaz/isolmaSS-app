@@ -144,16 +144,17 @@ pub fn unregister_overlay() {
 struct ListenerResources(HHOOK);
 
 impl ListenerResources {
-    /// Puts a new hook in place before the old one, which Windows may have dropped, goes.
-    fn renew(&mut self) {
-        match install_hook() {
+    /// Puts the new hook `installed` in place of the old one, which Windows may have dropped.
+    /// Without a new one the old one stays, which can have missed the release of a key as well.
+    fn renew(&mut self, installed: windows::core::Result<HHOOK>) {
+        match installed {
             Ok(hook) => {
                 let old = std::mem::replace(&mut self.0, hook);
                 let _ = unsafe { UnhookWindowsHookEx(old) };
-                forget_held_keys();
             }
             Err(error) => crate::diagnostics::record("hotkey", &error.to_string()),
         }
+        forget_held_keys();
     }
 }
 
@@ -358,7 +359,7 @@ fn listen(
                     trigger_capture(&event_tx, trigger_instant(msg.time));
                 }
                 if msg.message == WM_RENEW_HOOK {
-                    resources.renew();
+                    resources.renew(install_hook());
                     // The option of Windows that held PrintScreen can be off by now.
                     registered = registered || register(&requested_config).is_ok();
                 }
@@ -393,4 +394,25 @@ fn listen(
             active_description,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::HELD_KEY;
+    use crate::settings::test_env::lock;
+
+    #[test]
+    fn a_hook_that_cannot_be_renewed_forgets_the_held_keys_too() {
+        let _serial = lock(&crate::tray::TEST_STATE);
+        // Dropping the resources would stop the listener of another test.
+        let mut resources = std::mem::ManuallyDrop::new(ListenerResources(HHOOK::default()));
+        HELD_KEY.store(u32::from(VK_SNAPSHOT.0), Ordering::SeqCst);
+        SNAPSHOT_HANDLED.store(true, Ordering::SeqCst);
+        resources.renew(Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+        )));
+        assert_eq!(HELD_KEY.load(Ordering::SeqCst), 0);
+        assert!(!SNAPSHOT_HANDLED.load(Ordering::SeqCst));
+    }
 }

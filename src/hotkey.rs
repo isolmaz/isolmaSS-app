@@ -412,14 +412,21 @@ pub enum PrintScreenOption {
     TurnOn,
 }
 
-/// The offer for a shortcut with the key `vk`, given the stored `value` of the option and the
-/// Windows `build`. Windows 11 has the option on until it is changed, Windows 10 off.
-fn print_screen_offer(vk: u32, value: Option<u32>, build: Option<u32>) -> PrintScreenOption {
+/// The offer for a shortcut with the key `vk` and the `MOD_*` bits `modifiers`, given the stored
+/// `value` of the option and the Windows `build`. Windows 11 has the option on until it is
+/// changed, Windows 10 off. The option is about PrintScreen alone, not its combinations.
+fn print_screen_offer(
+    modifiers: u32,
+    vk: u32,
+    value: Option<u32>,
+    build: Option<u32>,
+) -> PrintScreenOption {
     let on = match value {
         Some(value) => value != 0,
         None => build.is_some_and(|build| build >= 22_000),
     };
-    if on && vk == VK_SNAPSHOT.0 as u32 {
+    let is_bare = modifiers & !MOD_NOREPEAT.0 == 0;
+    if on && is_bare && vk == VK_SNAPSHOT.0 as u32 {
         PrintScreenOption::TurnOff
     } else if value == Some(0) {
         PrintScreenOption::TurnOn
@@ -431,6 +438,7 @@ fn print_screen_offer(vk: u32, value: Option<u32>, build: Option<u32>) -> PrintS
 /// What to offer while Settings shows `shortcut`.
 pub fn print_screen_option(shortcut: &HotkeyConfig) -> PrintScreenOption {
     print_screen_offer(
+        shortcut.modifiers,
         shortcut.vk,
         print_screen_value(),
         crate::theme::read_build_number(),
@@ -638,6 +646,11 @@ pub fn get_current_modifiers() -> u32 {
 /// been released since.
 pub fn message_modifiers() -> u32 {
     modifiers_from(|key| (unsafe { GetKeyState(key.0 as i32) } as u16 & 0x8000) != 0)
+}
+
+/// Whether the `lparam` of a key message says that the key was down already: auto-repeat.
+pub fn is_auto_repeat(lparam: isize) -> bool {
+    lparam & (1 << 30) != 0
 }
 
 /// When a trigger key was pressed, from the `GetTickCount` time of its message.
@@ -1266,7 +1279,19 @@ mod tests {
             (K, Some(1), windows_11, Hidden, "no competition"),
             (K, None, windows_11, Hidden, "no competition by default"),
         ] {
-            assert_eq!(print_screen_offer(vk, value, build), offer, "{name}");
+            for modifiers in [0, MOD_NOREPEAT.0] {
+                let offered = print_screen_offer(modifiers, vk, value, build);
+                assert_eq!(offered, offer, "{name}");
+            }
+        }
+        // The option does nothing for PrintScreen with other keys.
+        for description in ["Ctrl+PrintScreen", "Alt+PrintScreen", "Shift+PrintScreen"] {
+            let shortcut = HotkeyConfig::from_str(description).expect(description);
+            let offer =
+                |value| print_screen_offer(shortcut.modifiers, shortcut.vk, value, windows_11);
+            assert_eq!(offer(Some(1)), Hidden, "{description}");
+            assert_eq!(offer(None), Hidden, "{description}");
+            assert_eq!(offer(Some(0)), TurnOn, "{description}: the way back");
         }
 
         let shortcut = HotkeyConfig::default();

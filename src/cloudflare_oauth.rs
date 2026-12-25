@@ -913,6 +913,19 @@ fn upload_script(
     }
 }
 
+/// Whether Cloudflare says that a script is not in the account, with the code from
+/// <https://developers.cloudflare.com/workers/observability/errors/>. A 404 without it can mean
+/// something else and says nothing about the script.
+fn script_missing(status: u32, bytes: &[u8]) -> bool {
+    const WORKER_NOT_FOUND: u64 = 10007;
+    status == 404
+        && serde_json::from_slice::<Value>(bytes).is_ok_and(|answer| {
+            answer["errors"]
+                .as_array()
+                .is_some_and(|errors| errors.iter().any(|error| error["code"] == WORKER_NOT_FOUND))
+        })
+}
+
 /// Deletes a Worker script. Cloudflare keeps a script whose Durable Object namespace is in use
 /// unless the deletion is forced, which removes the storage with it. A script that is not in
 /// the account counts as deleted.
@@ -928,7 +941,7 @@ fn remove_script(
     })?;
     // A deletion is answered without a body.
     let refused = serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["success"] == false);
-    if status == 404 || ((200..300).contains(&status) && !refused) {
+    if script_missing(status, &bytes) || ((200..300).contains(&status) && !refused) {
         return Ok(());
     }
     Err(ScriptFailure {
@@ -936,7 +949,7 @@ fn remove_script(
             "Cloudflare did not delete the Worker ({}).",
             &[&api_error(status, &bytes)],
         ),
-        maybe_done: !(400..500).contains(&status),
+        maybe_done: status == 404 || !(400..500).contains(&status),
     })
 }
 
@@ -1003,6 +1016,8 @@ pub struct ExistingWorker {
 #[derive(Debug, PartialEq, Eq)]
 enum Deployed {
     Missing,
+    /// Something was not found, but Cloudflare does not say that it is the Worker.
+    Unclear(String),
     /// The version of the code, `None` when it does not tell.
     Code(Option<u64>),
 }
@@ -1026,7 +1041,8 @@ fn source_version(source: &str) -> Option<u64> {
 fn deployed(account: &Account, worker: &str, call: &mut ApiCall<'_>) -> Deployed {
     let path = account_path(account, &format!("scripts/{worker}/content/v2"));
     match call("GET", &path, None, &[]) {
-        Ok((404, _)) => Deployed::Missing,
+        Ok((status, bytes)) if script_missing(status, &bytes) => Deployed::Missing,
+        Ok((404, bytes)) => Deployed::Unclear(api_error(404, &bytes)),
         Ok((200, bytes)) => Deployed::Code(source_version(&String::from_utf8_lossy(&bytes))),
         _ => Deployed::Code(None),
     }
@@ -1044,16 +1060,20 @@ fn list_workers(account: &Account, call: &mut ApiCall<'_>) -> Result<Vec<Existin
         let Some(name) = script["id"].as_str().filter(|name| is_app_worker(name)) else {
             continue;
         };
-        if let Deployed::Code(version) = deployed(account, name, call) {
-            workers.push(ExistingWorker {
-                name: name.to_owned(),
-                changed: script["modified_on"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                version,
-            });
-        }
+        let version = match deployed(account, name, call) {
+            // Deleted since the list was made.
+            Deployed::Missing => continue,
+            Deployed::Unclear(_) => None,
+            Deployed::Code(version) => version,
+        };
+        workers.push(ExistingWorker {
+            name: name.to_owned(),
+            changed: script["modified_on"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            version,
+        });
     }
     workers.sort_by(|left, right| right.changed.cmp(&left.changed));
     Ok(workers)
@@ -1073,6 +1093,8 @@ pub fn existing_workers(
 pub struct Installed {
     pub credentials: CloudCredentials,
     pub ready: bool,
+    /// The Worker is new, so it has the default limits.
+    pub created: bool,
 }
 
 /// Creates a Worker in `account` and waits until its address answers. Setting `cancel` stops
@@ -1097,6 +1119,7 @@ pub fn install(
         origin: format!("https://{worker}.{subdomain}.workers.dev"),
         upload_token: cloudflare_setup::generate_token()?,
         admin_token: cloudflare_setup::generate_token()?,
+        // `cloudflare_setup::save_pairing` takes over the one of this computer.
         share_password: None,
         account_id: Some(account.id.clone()),
         worker_name: Some(worker.clone()),
@@ -1110,7 +1133,11 @@ pub fn install(
         wait(Duration::from_secs(8), cancel);
     }
     let ready = await_ready(&credentials, deadline, cancel);
-    Ok(Some(Installed { credentials, ready }))
+    Ok(Some(Installed {
+        credentials,
+        ready,
+        created: true,
+    }))
 }
 
 /// Waits until the Worker answers at its address with the bundled version and takes the keys
@@ -1232,23 +1259,21 @@ fn find_worker_account(
     ))
 }
 
-/// This computer's connection to its Worker, as far as it is known without working keys. It
-/// has no `Debug`, so that the password cannot get into a message.
+/// This computer's connection to its Worker, as far as it is known without working keys.
 #[derive(Clone)]
 pub struct Paired {
     pub origin: String,
     pub worker: String,
     account_id: Option<String>,
-    share_password: Option<String>,
 }
 
 impl Paired {
     /// The connection to `origin` with what is stored about it. Without a stored name the
     /// address tells it; `None` for an address that does not.
     pub fn new(origin: &str, stored: Option<CloudCredentials>) -> Option<Self> {
-        let (name, account_id, share_password) = match stored {
-            Some(stored) => (stored.worker_name, stored.account_id, stored.share_password),
-            None => (None, None, None),
+        let (name, account_id) = match stored {
+            Some(stored) => (stored.worker_name, stored.account_id),
+            None => (None, None),
         };
         let worker = name.or_else(|| {
             let label = origin.strip_prefix("https://")?.split('.').next()?;
@@ -1258,7 +1283,6 @@ impl Paired {
             origin: origin.to_owned(),
             worker,
             account_id,
-            share_password,
         })
     }
 
@@ -1292,23 +1316,33 @@ pub fn find_paired(
         return Ok(None);
     }
     let account = account?;
-    let code = deployed(&account, &paired.worker, &mut api_call(token, Some(cancel)));
+    let found = worker_to_repair(&account, &paired.worker, &mut api_call(token, Some(cancel)));
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    match code {
+    found.map(|worker| Some((account, worker)))
+}
+
+/// The Worker `worker` of `account`, or why it cannot be repaired.
+fn worker_to_repair(
+    account: &Account,
+    worker: &str,
+    call: &mut ApiCall<'_>,
+) -> Result<ExistingWorker, String> {
+    match deployed(account, worker, call) {
         Deployed::Missing => Err(crate::i18n::tf(
             "The Worker {} is no longer in the Cloudflare account “{}”. Choose Disconnect, then connect again to set up a new one.",
-            &[&paired.worker, &account.name],
+            &[&worker, &account.name],
         )),
-        Deployed::Code(version) => Ok(Some((
-            account,
-            ExistingWorker {
-                name: paired.worker.clone(),
-                changed: String::new(),
-                version,
-            },
-        ))),
+        Deployed::Unclear(reason) => Err(crate::i18n::tf(
+            "Could not look up this computer's Worker on Cloudflare ({}).",
+            &[&reason],
+        )),
+        Deployed::Code(version) => Ok(ExistingWorker {
+            name: worker.to_owned(),
+            changed: String::new(),
+            version,
+        }),
     }
 }
 
@@ -1321,13 +1355,18 @@ fn replace_worker(
     credentials: &CloudCredentials,
     call: &mut ApiCall<'_>,
 ) -> Result<(), String> {
-    if workers_dev_subdomain(&credentials.origin).is_some() {
+    let opened = workers_dev_subdomain(&credentials.origin).is_some();
+    if opened {
         enable_address(account, worker, call)?;
     }
     upload_script(account, worker, credentials, false, call).map_err(|failure| {
         let rest = if failure.maybe_done {
             crate::i18n::t(
                 "The Worker may have new keys already. Its images and settings are unchanged; try once more to finish.",
+            )
+        } else if opened {
+            crate::i18n::t(
+                "The Worker keeps its code, keys, images and settings, but its workers.dev address is switched on.",
             )
         } else {
             crate::i18n::t("The Worker was not changed.")
@@ -1359,14 +1398,19 @@ pub fn reconnect(
         origin: origin?,
         upload_token: cloudflare_setup::generate_token()?,
         admin_token: cloudflare_setup::generate_token()?,
-        share_password: paired.and_then(|paired| paired.share_password.clone()),
+        // `cloudflare_setup::save_pairing` takes over the one of this computer.
+        share_password: None,
         account_id: Some(account.id.clone()),
         worker_name: Some(worker.to_owned()),
     };
     replace_worker(account, worker, &credentials, &mut api_call(token, None))?;
     let deadline = Instant::now() + Duration::from_secs(90);
     let ready = await_ready(&credentials, deadline, cancel);
-    Ok(Some(Installed { credentials, ready }))
+    Ok(Some(Installed {
+        credentials,
+        ready,
+        created: false,
+    }))
 }
 
 /// Deletes the Worker `worker` for the user, who learns what is left when that fails.
@@ -1551,6 +1595,7 @@ mod tests {
 
     const DONE: &str = r#"{"success":true,"result":{"enabled":true}}"#;
     const REFUSED: &str = r#"{"success":false,"errors":[{"code":1,"message":"No."}]}"#;
+    const MISSING: &str = r#"{"success":false,"errors":[{"code":10007,"message":"This Worker does not exist on your account."}]}"#;
     const WORKER: &str = "isolmass-share-abc";
 
     /// Answers each call from `replies`, in order, and notes the calls: the method with the
@@ -1679,7 +1724,7 @@ mod tests {
         }
 
         // An upload without a clear answer may have created the Worker; a refused one has not.
-        let (outcome, calls) = create(vec![lost(true), reply(404, REFUSED)]);
+        let (outcome, calls) = create(vec![lost(true), reply(404, MISSING)]);
         assert!(outcome.unwrap_err().contains("was removed again"));
         assert_eq!(calls, [uploaded.clone(), removed.clone()]);
         let (outcome, calls) = create(vec![reply(403, REFUSED)]);
@@ -1730,6 +1775,7 @@ mod tests {
             {"id":"isolmass-share-older","modified_on":"2026-01-05T10:00:00Z"},
             {"id":"isolmass-share-newest","modified_on":"2026-11-05T10:00:00Z"},
             {"id":"isolmass-share-gone","modified_on":"2026-10-05T10:00:00Z"},
+            {"id":"isolmass-share-unclear","modified_on":"2026-03-05T10:00:00Z"},
             {"id":"isolmass-share-unread"},
             {"id":"isolmass-share-my-own-tool"},
             {"modified_on":"2026-12-02T10:00:00Z"}
@@ -1738,6 +1784,7 @@ mod tests {
             reply(200, scripts),
             reply(200, "const WORKER_VERSION = 4;"),
             reply(200, "const WORKER_VERSION = 9;"),
+            reply(404, MISSING),
             reply(404, REFUSED),
             reply(403, REFUSED),
         ]);
@@ -1750,6 +1797,7 @@ mod tests {
             outcome,
             Ok(vec![
                 worker("isolmass-share-newest", "2026-11-05T10:00:00Z", Some(9)),
+                worker("isolmass-share-unclear", "2026-03-05T10:00:00Z", None),
                 worker("isolmass-share-older", "2026-01-05T10:00:00Z", Some(4)),
                 worker("isolmass-share-unread", "", None),
             ])
@@ -1761,6 +1809,7 @@ mod tests {
                 "GET isolmass-share-older/content/v2",
                 "GET isolmass-share-newest/content/v2",
                 "GET isolmass-share-gone/content/v2",
+                "GET isolmass-share-unclear/content/v2",
                 "GET isolmass-share-unread/content/v2",
             ]
         );
@@ -1779,6 +1828,30 @@ mod tests {
             let name = format!("{answer:?}");
             assert!(list(vec![answer]).0.is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_repair_calls_a_worker_gone_only_when_cloudflare_says_so() {
+        let _sandbox = crate::settings::test_env::Sandbox::new("cloud_repair");
+        let (account, _) = place();
+        let find = |answer: Reply| {
+            let mut cloudflare = Cloudflare::new(vec![answer]);
+            worker_to_repair(&account, WORKER, &mut |method, path, _, body| {
+                cloudflare.answer(method, path, body)
+            })
+        };
+        let gone = find(reply(404, MISSING)).unwrap_err();
+        assert!(gone.contains("no longer in the Cloudflare account"));
+        for unclear in [reply(404, REFUSED), reply(404, "<html>Not found</html>")] {
+            let error = find(unclear).unwrap_err();
+            assert!(error.contains("Could not look up"), "{error}");
+        }
+        let version = |answer: Reply| find(answer).map(|worker| worker.version);
+        assert_eq!(
+            version(reply(200, "const WORKER_VERSION = 4;")),
+            Ok(Some(4))
+        );
+        assert_eq!(version(reply(403, REFUSED)), Ok(None), "the user is asked");
     }
 
     #[test]
@@ -1822,12 +1895,13 @@ mod tests {
         assert_eq!(calls, std::slice::from_ref(&opened), "no new keys");
 
         for (answer, expected) in [
-            (reply(403, REFUSED), "was not changed"),
+            (reply(403, REFUSED), "address is switched on"),
             (lost(true), "may have new keys"),
         ] {
             let (outcome, calls, _) = replace(&credentials, vec![reply(200, DONE), answer]);
             let error = outcome.unwrap_err();
             assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("was not changed"), "{error}");
             // Unlike a new Worker, this one is never removed after a failure.
             assert_eq!(calls, [opened.clone(), uploaded.clone()]);
         }
@@ -1840,6 +1914,8 @@ mod tests {
         let (outcome, calls, _) = replace(&own, vec![reply(200, DONE)]);
         assert_eq!(outcome, Ok(()));
         assert_eq!(calls, [uploaded]);
+        let (outcome, _, _) = replace(&own, vec![reply(403, REFUSED)]);
+        assert!(outcome.unwrap_err().contains("was not changed"));
     }
 
     #[test]
@@ -1858,7 +1934,7 @@ mod tests {
             reply(200, ""),
             reply(204, ""),
             reply(200, r#"{"success":true,"result":null}"#),
-            reply(404, REFUSED),
+            reply(404, MISSING),
         ] {
             assert_eq!(delete(answer), Ok(()));
         }
@@ -1868,6 +1944,8 @@ mod tests {
             (reply(429, REFUSED), "still there"),
             (lost(false), "still there"),
             (reply(200, REFUSED), "not known"),
+            (reply(404, REFUSED), "not known"),
+            (reply(404, "<html>Not found</html>"), "not known"),
             (reply(502, "<html>busy</html>"), "not known"),
             (lost(true), "not known"),
         ] {
@@ -1888,10 +1966,8 @@ mod tests {
         assert!(Paired::new("https://share.example.com", None).is_none());
 
         credentials.worker_name = Some("isolmass-share-named".into());
-        credentials.share_password = Some("correct horse battery".into());
         let own = Paired::new("https://share.example.com", Some(credentials)).expect("a name");
         assert_eq!(own.worker, "isolmass-share-named");
-        assert_eq!(own.share_password.as_deref(), Some("correct horse battery"));
     }
 
     #[test]

@@ -1,12 +1,12 @@
 //! Keyboard focus of the dialogs built from plain child controls. Windows takes the focus away from
-//! a control that is disabled and gives it to the bare window on activation; in both cases Tab, Esc
-//! and typed text would reach nothing.
+//! a control that is disabled, so that no key reaches the dialog, and gives it to the bare window
+//! on activation, where typed text reaches nothing.
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_SETDONTCLICK, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetPropW, GetWindow, GetWindowLongW,
-    IsChild, RemovePropW, SendMessageW, SetPropW, SetWindowLongW, WINDOW_STYLE, WS_DISABLED,
-    WS_TABSTOP, WS_VISIBLE,
+    BM_SETDONTCLICK, BS_AUTORADIOBUTTON, BS_RADIOBUTTON, BS_TYPEMASK, GW_CHILD, GW_HWNDNEXT,
+    GWL_STYLE, GetPropW, GetWindow, GetWindowLongW, IsChild, RemovePropW, SendMessageW, SetPropW,
+    SetWindowLongW, WINDOW_STYLE, WS_DISABLED, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -32,13 +32,29 @@ fn tab_stops(window: HWND) -> impl Iterator<Item = HWND> {
     .filter(|child| style(*child).contains(WS_TABSTOP) && usable(*child))
 }
 
-/// Moves the focus out of a control that is about to be disabled or hidden, to the first tab stop.
-/// That is the selected tab in both dialogs: a key pressed twice changes nothing there.
+/// Whether Space does something in the control at once. Of the buttons only radio buttons, such as
+/// the tabs of the dialogs, can be pressed again without an effect.
+fn acts_on_space(control: HWND) -> bool {
+    let kind = style(control).0 as i32 & BS_TYPEMASK;
+    super::is_class(control, "Button") && !matches!(kind, BS_RADIOBUTTON | BS_AUTORADIOBUTTON)
+}
+
+/// Where the focus goes when `lost`, the control that had it, cannot keep it: the first other tab
+/// stop on which a key that is pressed twice changes nothing. That is the selected tab in Settings
+/// and in the tabbed Cloudflare window. While the guided setup works, only its Cancel button may be
+/// left; then the window itself takes the focus, where Tab and Esc still work.
+fn resting_place(window: HWND, lost: HWND) -> HWND {
+    tab_stops(window)
+        .find(|stop| *stop != lost && !acts_on_space(*stop))
+        .unwrap_or(window)
+}
+
+/// Moves the focus out of a control that is about to be disabled or hidden.
 pub fn leave(window: HWND, control: HWND) {
-    if unsafe { GetFocus() } == control
-        && let Some(stop) = tab_stops(window).find(|stop| *stop != control)
-    {
-        let _ = unsafe { SetFocus(stop) };
+    if unsafe { GetFocus() } == control {
+        // A window that gets the focus itself hands it on to the control remembered here.
+        forget(window);
+        let _ = unsafe { SetFocus(resting_place(window, control)) };
     }
 }
 
@@ -60,15 +76,15 @@ pub fn remember(window: HWND) {
     }
 }
 
-/// Hands the focus from the bare window to the control that had it last, or to the first tab stop
-/// when that control is gone, hidden or disabled.
+/// Hands the focus from the bare window to the control that had it last, or to a place where no key
+/// does harm when that control is gone, hidden or disabled. That can be the window itself.
 pub fn restore(window: HWND) {
     unsafe {
         let last = HWND(GetPropW(window, LAST_FOCUS).0);
         let target = Some(last)
             .filter(|last| IsChild(window, *last).as_bool() && usable(*last))
-            .or_else(|| tab_stops(window).next());
-        if let Some(target) = target {
+            .unwrap_or_else(|| resting_place(window, last));
+        if target != window {
             let _ = SetFocus(target);
         }
     }
@@ -102,7 +118,7 @@ mod tests {
     use crate::ui::test_dialog::TestDialog;
     use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BM_SETCHECK, BN_CLICKED, BS_AUTORADIOBUTTON, SW_HIDE, ShowWindow, WS_GROUP,
+        BM_SETCHECK, BN_CLICKED, SW_HIDE, ShowWindow, WS_GROUP,
     };
 
     fn focus(control: HWND) {
@@ -110,12 +126,16 @@ mod tests {
         assert_eq!(unsafe { GetFocus() }, control);
     }
 
+    /// The style of the tabs in both dialogs.
+    const TAB: WINDOW_STYLE = WINDOW_STYLE(BS_AUTORADIOBUTTON as u32 | WS_TABSTOP.0);
+
     #[test]
     fn disabling_the_focused_control_moves_the_focus_to_the_first_tab_stop() {
         let dialog = TestDialog::new();
-        let tab = dialog.button("Tab", WS_TABSTOP);
+        let tab = dialog.button("Tab", TAB);
         let check = dialog.button("Check now", WS_TABSTOP);
-        let save = dialog.button("Save", WS_TABSTOP);
+        let _save = dialog.button("Save", WS_TABSTOP);
+        let password = dialog.control(w!("EDIT"), WS_TABSTOP, (0, 40, 80, 24));
 
         focus(check);
         set_enabled(dialog.window, check, false);
@@ -125,10 +145,36 @@ mod tests {
         assert!(usable(check));
         assert_eq!(unsafe { GetFocus() }, tab, "enabling moves nothing");
 
-        // The first tab stop itself gives way to the next one that can be used.
+        // The first tab stop itself gives way to the next one that a second key press leaves alone.
         set_enabled(dialog.window, check, false);
         set_enabled(dialog.window, tab, false);
-        assert_eq!(unsafe { GetFocus() }, save);
+        assert_eq!(unsafe { GetFocus() }, password);
+    }
+
+    #[test]
+    fn a_second_key_press_on_a_button_that_works_does_not_reach_cancel() {
+        // The guided setup: everything but Cancel waits for the running task.
+        let dialog = TestDialog::new();
+        let connect = dialog.button("Continue with Cloudflare", WS_TABSTOP);
+        let cancel = dialog.button("Cancel", WS_TABSTOP);
+        focus(cancel);
+        remember(dialog.window);
+        focus(connect);
+        set_enabled(dialog.window, connect, false);
+        assert_eq!(unsafe { GetFocus() }, dialog.window);
+        // What the window does when it gets the focus, also on the way back from the browser.
+        restore(dialog.window);
+        assert_eq!(unsafe { GetFocus() }, dialog.window);
+        remember(dialog.window);
+        restore(dialog.window);
+        assert_eq!(unsafe { GetFocus() }, dialog.window);
+
+        // Someone who chose Cancel gets it back.
+        focus(cancel);
+        remember(dialog.window);
+        focus(dialog.window);
+        restore(dialog.window);
+        assert_eq!(unsafe { GetFocus() }, cancel);
     }
 
     #[test]
@@ -146,7 +192,7 @@ mod tests {
     #[test]
     fn activation_returns_the_focus_to_the_control_that_had_it() {
         let dialog = TestDialog::new();
-        let tab = dialog.button("Tab", WS_TABSTOP);
+        let tab = dialog.button("Tab", TAB);
         let password = dialog.button("Password", WS_TABSTOP);
 
         focus(password);

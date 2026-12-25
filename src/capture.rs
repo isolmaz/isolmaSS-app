@@ -337,8 +337,9 @@ unsafe extern "system" fn collect_monitor(
     BOOL(1)
 }
 
-/// Every attached display, in virtual-screen coordinates.
-fn display_monitors(virtual_screen: Rect) -> Vec<Monitor> {
+/// Every attached display, in virtual-screen coordinates; `virtual_screen` as the only one when
+/// Windows lists none.
+pub fn display_monitors(virtual_screen: Rect) -> Vec<Monitor> {
     let mut monitors: Vec<Monitor> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(

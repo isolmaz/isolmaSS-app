@@ -124,7 +124,7 @@ impl OverlayState {
     fn drag_in_session(&mut self, hwnd: HWND, pt: (i32, i32), shift: bool) {
         if self.thickness_drag.is_some() {
             self.drag_thickness(hwnd, pt);
-        } else if let Some(drag) = self.dragging_selection {
+        } else if let Some(drag) = self.dragging_selection.take() {
             self.drag_region(hwnd, drag, pt);
         } else if self.dragging_object.is_some() {
             if self.drag_object(pt).is_some() {
@@ -159,12 +159,13 @@ impl OverlayState {
         }
     }
 
-    /// Moves or resizes the finished region.
+    /// Moves or resizes the finished region and goes on with `drag`.
     fn drag_region(&mut self, hwnd: HWND, drag: DragSelectionState, pt: (i32, i32)) {
         if let Some(region) = self.committed_selection {
             match drag.action {
                 DragSelectionAction::Move => {
-                    self.move_region(region, pt.0 - drag.last_pos.0, pt.1 - drag.last_pos.1);
+                    let (dx, dy) = (pt.0 - drag.last_pos.0, pt.1 - drag.last_pos.1);
+                    self.move_region(region, dx, dy, &drag.covered);
                 }
                 DragSelectionAction::Resize(zone) => {
                     let edge = grabbed_edge(&self.capture, pt, drag.grab);
@@ -271,6 +272,7 @@ impl OverlayState {
     fn press_in_session(&mut self, hwnd: HWND, pt: (i32, i32), shift: bool) {
         if self.thickness_input.take().is_some() {
             set_overlay_text_editing(false);
+            self.redraw(hwnd);
         }
         // The picker takes the whole capture, not only the selection, and leaves the
         // selection and annotations alone.
@@ -338,7 +340,8 @@ impl OverlayState {
         action: DragSelectionAction,
         pt: (i32, i32),
     ) {
-        self.dragging_selection = Some(DragSelectionState::new(region, action, pt));
+        let drag = DragSelectionState::new(region, action, pt, &self.objects);
+        self.dragging_selection = Some(drag);
         self.selected_id = None;
         self.redraw(hwnd);
     }
@@ -542,6 +545,7 @@ impl OverlayState {
                     before,
                     after,
                     shift,
+                    covered: drag.covered,
                 });
             }
         } else if let Some(drag) = self.dragging_object.take() {

@@ -232,6 +232,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Connected. You can now use Upload.",
         "Bağlantı kuruldu. Artık “Yükle” düğmesini kullanabilirsiniz.",
     ),
+    (
+        "An image and its link are deleted after {} days, or earlier once {} newer images are uploaded. You can change both in Cloudflare › Limits.",
+        "Bir görsel, bağlantısıyla birlikte {} gün sonra silinir; ondan sonra {} yeni görsel yüklenirse daha erken silinir. Her ikisini de Cloudflare › Sınırlar bölümünden değiştirebilirsiniz.",
+    ),
     ("Connecting", "Bağlanıyor"),
     ("Connection", "Bağlantı"),
     ("Continue with Cloudflare", "Cloudflare ile devam et"),
@@ -775,6 +779,20 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Press keys · Esc cancels", "Tuşlara basın · Esc iptal"),
     ("Purple", "Mor"),
     ("Quit requested", "Çıkış istendi"),
+    ("isolmaSS stays open", "isolmaSS açık kalıyor"),
+    (
+        "A pinned screenshot could not be saved. Save or close it, then quit again.",
+        "Sabitlenen bir ekran görüntüsü kaydedilemedi. Görüntüyü kaydedin veya kapatın, ardından yeniden çıkın.",
+    ),
+    (
+        "A pinned screenshot could not be saved. Save or close it to install.",
+        "Sabitlenen bir ekran görüntüsü kaydedilemedi. Kurulum için görüntüyü kaydedin veya kapatın.",
+    ),
+    ("Close the open window first", "Önce açık pencereyi kapatın"),
+    (
+        "isolmaSS does this as soon as its open window is closed.",
+        "isolmaSS, açık penceresi kapanır kapanmaz bunu yapacak.",
+    ),
     ("Reading the text…", "Metin okunuyor…"),
     ("Recent screenshots", "Son ekran görüntüleri"),
     ("Record shortcut", "Kısayol ata"),
@@ -1288,6 +1306,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Worker'da değişiklik yapılmadı.",
     ),
     (
+        "The Worker keeps its code, keys, images and settings, but its workers.dev address is switched on.",
+        "Worker'ın kodu, anahtarları, görselleri ve ayarları değişmedi; ancak workers.dev adresi açık durumda.",
+    ),
+    (
         "It is not known whether the Worker was deleted. This computer stays connected to it; choose Delete Worker again to make sure.",
         "Worker'ın silinip silinmediği bilinmiyor. Bu bilgisayarın bağlantısı duruyor; emin olmak için yeniden “Worker'ı sil” düğmesine basın.",
     ),
@@ -1308,6 +1330,19 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Reconnecting keeps the Worker's images, links and settings and gives it new keys for this computer. Another computer that uses the same Worker loses access to it.",
         "Yeniden bağlanınca Worker'ın görselleri, bağlantıları ve ayarları kalır; Worker bu bilgisayar için yeni anahtarlar alır. Aynı Worker'ı kullanan başka bir bilgisayar erişimini kaybeder.",
     ),
+    (
+        "If you use a password for new uploads, set it again afterwards in Cloudflare › Connection: this computer cannot read it, and until then new uploads have none.",
+        "Yeni yüklemeler için parola kullanıyorsanız sonrasında Cloudflare › Bağlantı bölümünden yeniden belirleyin: Bu bilgisayar parolayı okuyamıyor ve o zamana kadar yeni yüklemeler parolasız olur.",
+    ),
+    (
+        "New uploads have no password: anyone with the link can open the image. If you used a password before, set it again in Cloudflare › Connection.",
+        "Yeni yüklemeler parolasız: Bağlantıya sahip olan herkes görseli açabilir. Daha önce parola kullandıysanız Cloudflare › Bağlantı bölümünden yeniden belirleyin.",
+    ),
+    (
+        "The password for new uploads is deleted from this computer too. Set it again after you connect again.",
+        "Yeni yüklemelerin parolası da bu bilgisayardan silinir. Yeniden bağlandıktan sonra parolayı tekrar belirleyin.",
+    ),
+    ("The connection is repaired.", "Bağlantı onarıldı."),
     ("Reconnect to this Worker", "Bu Worker'a yeniden bağlan"),
     ("Create a new Worker", "Yeni Worker oluştur"),
     ("{} · last changed {}", "{} · son değişiklik {}"),
@@ -1684,6 +1719,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Upload cancelled", "Yükleme iptal edildi"),
     (
+        "The screenshot is not uploaded, and it is not saved anywhere else.",
+        "Ekran görüntüsü yüklenmedi ve başka hiçbir yerde kayıtlı değil.",
+    ),
+    (
         "The image may have reached your Worker all the same. Check Cloudflare › Images.",
         "Görsel yine de Worker'ınıza ulaşmış olabilir. Cloudflare › Görseller bölümünü denetleyin.",
     ),
@@ -1702,11 +1741,23 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "It was not uploaded, and it is not saved anywhere else.",
         "Yüklenmedi ve başka hiçbir yerde kayıtlı değil.",
     ),
+    (
+        "It is not saved on this computer, and it is not certain that it reached your Worker. Check Cloudflare › Images first.",
+        "Bu bilgisayarda kayıtlı değil ve Worker'ınıza ulaşıp ulaşmadığı kesin değil. Önce Cloudflare › Görseller bölümünü denetleyin.",
+    ),
     ("Discard", "Görüntüyü sil"),
     ("Link copied", "Bağlantı kopyalandı"),
     ("Go to the &pin", "Sabitlenen görüntüye &geç"),
     ("Go to the next &pin", "Sonraki sabitlenen görüntüye &geç"),
     ("Close &all pins", "&Tüm sabitlenenleri kapat"),
+    (
+        "It could not be saved, and it is not saved anywhere else.",
+        "Kaydedilemedi ve başka hiçbir yerde kayıtlı değil.",
+    ),
+    (
+        "A screenshot is being saved.",
+        "Bir ekran görüntüsü kaydediliyor.",
+    ),
     ("&Copy last link", "Son &bağlantıyı kopyala"),
     ("&Retry failed upload", "Başarısız &yüklemeyi tekrar dene"),
     (
@@ -1732,6 +1783,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "Your Worker's storage is full. Delete images in Cloudflare › Images or shorten retention.",
         "Worker'ınızın depolama alanı dolu. Cloudflare › Görseller bölümünden görselleri silin veya saklama süresini kısaltın.",
+    ),
+    (
+        "Today's upload limit is reached, or your Worker's storage is full. The limit resets at {}; raise it in Cloudflare › Limits, or delete images in Cloudflare › Images.",
+        "Bugünkü yükleme sınırına ulaşıldı ya da Worker'ınızın depolama alanı dolu. Sınır saat {} itibarıyla sıfırlanır; sınırı Cloudflare › Sınırlar bölümünden artırın veya Cloudflare › Görseller bölümünden görselleri silin.",
     ),
     (
         "Cloudflare is temporarily unavailable. Try again in a minute.",

@@ -1189,6 +1189,48 @@ fn a_redaction_keeps_covering_its_pixels_when_the_selection_is_nudged_and_undone
 }
 
 #[test]
+fn text_under_a_redaction_or_a_blur_stays_there_when_the_selection_is_nudged() {
+    let window = TestWindow::new();
+    let cover = Rect::new(280, 280, 480, 340);
+    let text = AnnotationKind::Text {
+        pos: (300, 290),
+        text: "secret".to_string(),
+        color: [0, 0, 0, 255],
+        font_size: 22,
+        background: false,
+    };
+    for kind in [
+        AnnotationKind::Redact { rect: cover },
+        AnnotationKind::Blur {
+            rect: cover,
+            block_size: DEFAULT_BLUR_BLOCK,
+        },
+    ] {
+        let mut state = state_with_rectangle();
+        state.objects.push(AnnotationObject::new(50, text.clone()));
+        state.objects.push(AnnotationObject::new(51, kind));
+        for _ in 0..3 {
+            press(&mut state, &window, UP, SHIFT);
+        }
+        press(&mut state, &window, LEFT, 0);
+        let moved = Rect::new(149, 120, 249, 220);
+        assert_eq!(rectangle_of(&state.objects[0]), moved);
+        assert_eq!(state.objects[1].kind, text);
+
+        // The four presses are one step, in both directions.
+        press(&mut state, &window, key('z'), CTRL);
+        assert_eq!(
+            rectangle_of(&state.objects[0]),
+            Rect::new(150, 150, 250, 250)
+        );
+        assert_eq!(state.objects[1].kind, text);
+        press(&mut state, &window, key('y'), CTRL);
+        assert_eq!(rectangle_of(&state.objects[0]), moved);
+        assert_eq!(state.objects[1].kind, text);
+    }
+}
+
+#[test]
 fn nudging_an_object_that_sticks_out_moves_it_only_the_way_that_was_asked_for() {
     let window = TestWindow::new();
     let mut state = state_with_rectangle();
@@ -1212,12 +1254,13 @@ fn nudging_an_object_that_sticks_out_moves_it_only_the_way_that_was_asked_for() 
 fn state_in_gesture(gesture: impl FnOnce(&mut OverlayState)) -> OverlayState {
     let mut state = state_with_rectangle();
     let before = state.committed_selection().unwrap();
-    let shift = state.move_region(before, 20, 0);
+    let shift = state.move_region(before, 20, 0, &[]);
     let after = state.committed_selection().unwrap();
     state.history.record(EditCommand::Selection {
         before,
         after,
         shift,
+        covered: Vec::new(),
     });
     state.selected_id = Some(state.objects[0].id);
     gesture(&mut state);
@@ -1265,6 +1308,15 @@ fn keys_change_nothing_while_the_mouse_is_in_the_middle_of_a_gesture() {
         let selection = state.committed_selection();
         let kind = state.objects[0].kind.clone();
         let (tool, thickness) = (state.active_tool, state.active_thickness);
+        let typed = |state: &OverlayState| {
+            let text = state.text_edit().map(|edit| edit.text.clone());
+            (state.thickness_input.clone(), text)
+        };
+        let before = typed(&state);
+        for character in ['5', 'x'] {
+            state.handle_char(window.0, character as u32);
+        }
+        assert_eq!(typed(&state), before, "gesture {index}");
         for (vk, mods) in [
             (key('z'), CTRL),
             (key('y'), CTRL),

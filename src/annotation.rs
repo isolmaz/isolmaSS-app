@@ -593,18 +593,6 @@ impl AnnotationObject {
         }
     }
 
-    /// Moves this annotation along with the region it was drawn in. Blur and Redact stay:
-    /// they belong to the captured pixels they cover, and a moving region leaves those where
-    /// they are.
-    pub fn follow_region(&mut self, dx: i32, dy: i32) {
-        if !matches!(
-            self.kind,
-            AnnotationKind::Blur { .. } | AnnotationKind::Redact { .. }
-        ) {
-            self.translate(dx, dy);
-        }
-    }
-
     pub fn geometry_bounds(&self) -> Rect {
         match &self.kind {
             AnnotationKind::Rectangle { rect, .. }
@@ -1428,6 +1416,157 @@ pub fn snap_angle_45(start: (i32, i32), current: (i32, i32)) -> (i32, i32) {
     )
 }
 
+/// Whether the segment from `a` to `b` passes through `area` or touches its edge.
+fn segment_crosses(a: (f64, f64), b: (f64, f64), area: Rect) -> bool {
+    // The part of the segment, from 0 at `a` to 1 at `b`, that lies between the sides.
+    let mut part = (0.0_f64, 1.0_f64);
+    for (from, to, low, high) in [
+        (a.0, b.0, f64::from(area.left), f64::from(area.right)),
+        (a.1, b.1, f64::from(area.top), f64::from(area.bottom)),
+    ] {
+        let length = to - from;
+        if length == 0.0 {
+            if from < low || from > high {
+                return false;
+            }
+            continue;
+        }
+        let (one, other) = ((low - from) / length, (high - from) / length);
+        part = (part.0.max(one.min(other)), part.1.min(one.max(other)));
+    }
+    part.0 <= part.1
+}
+
+/// Whether the outline of the ellipse inscribed in `rect`, painted `reach` px to both sides, can
+/// touch `area`.
+fn ellipse_outline_crosses(rect: Rect, reach: i32, area: Rect) -> bool {
+    let radius_x = (f64::from(rect.width()) / 2.0).max(0.5);
+    let radius_y = (f64::from(rect.height()) / 2.0).max(0.5);
+    let centre_x = f64::from(rect.left + rect.right) / 2.0;
+    let centre_y = f64::from(rect.top + rect.bottom) / 2.0;
+    let (left, right) = (f64::from(area.left), f64::from(area.right));
+    let (top, bottom) = (f64::from(area.top), f64::from(area.bottom));
+    // How far out a point is: 0 in the centre, 1 on the outline.
+    let size = |dx: f64, dy: f64| (dx / radius_x).hypot(dy / radius_y);
+    let nearest = size(
+        centre_x.clamp(left, right) - centre_x,
+        centre_y.clamp(top, bottom) - centre_y,
+    );
+    let farthest = size(
+        (left - centre_x).abs().max((right - centre_x).abs()),
+        (top - centre_y).abs().max((bottom - centre_y).abs()),
+    );
+    // Scaling the ellipse by this share moves its outline by at least `reach` everywhere.
+    let band = f64::from(reach) / radius_x.min(radius_y);
+    nearest <= 1.0 + band && farthest >= 1.0 - band
+}
+
+/// Whether an annotation whose bounds meet `area` is painted on it, and not only around or beside
+/// it. In doubt it is: what a redaction hides must not come out from under it.
+fn paints_on(kind: &AnnotationKind, area: Rect) -> bool {
+    // For anti-aliasing and the half pixel by which strokes of an even width lie to one side.
+    const SPARE: i32 = 2;
+    let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let stroke = |a: (f64, f64), b: (f64, f64), reach: i32| {
+        segment_crosses(a, b, area.inflate(reach + SPARE, reach + SPARE))
+    };
+    let polyline = |points: &[(i32, i32)], reach: i32| {
+        points.len() < 2
+            || points
+                .windows(2)
+                .any(|pair| stroke(exact(pair[0]), exact(pair[1]), reach))
+    };
+    match kind {
+        AnnotationKind::Rectangle {
+            rect, thickness, ..
+        } => {
+            let inset = stroke_reach(*thickness) + SPARE;
+            rect.inflate(-inset, -inset).intersection(&area) != area
+        }
+        AnnotationKind::Ellipse {
+            rect, thickness, ..
+        } => ellipse_outline_crosses(*rect, stroke_reach(*thickness) + SPARE, area),
+        AnnotationKind::Arrow {
+            start,
+            end,
+            thickness,
+            ..
+        } => {
+            let reach = stroke_reach(*thickness);
+            let Some(arrow) = arrow_geometry(*start, *end, *thickness) else {
+                return stroke(exact(*start), exact(*end), reach);
+            };
+            let [tip, left, right] = arrow.head;
+            let edges = [(tip, left), (left, right), (right, tip)];
+            let area = area.inflate(SPARE, SPARE);
+            let corner = exact((area.left, area.top));
+            stroke(exact(*start), arrow.base, reach)
+                || edges
+                    .iter()
+                    .any(|&(from, to)| segment_crosses(from, to, area))
+                // Inside the head, where every edge passes on the same side.
+                || edges.iter().all(|&(from, to)| {
+                    (to.0 - from.0) * (corner.1 - from.1) > (to.1 - from.1) * (corner.0 - from.0)
+                })
+        }
+        AnnotationKind::Line {
+            start,
+            end,
+            thickness,
+            ..
+        } => stroke(exact(*start), exact(*end), stroke_reach(*thickness)),
+        AnnotationKind::Pen {
+            points, thickness, ..
+        } => polyline(points, stroke_reach(*thickness)),
+        // The marker radius of `bounds`.
+        AnnotationKind::Highlight {
+            points, thickness, ..
+        } => polyline(points, thickness.saturating_mul(2)),
+        AnnotationKind::Step { .. }
+        | AnnotationKind::Text { .. }
+        | AnnotationKind::Blur { .. }
+        | AnnotationKind::Redact { .. } => true,
+    }
+}
+
+/// The ids of the annotations that a blur or a redaction hides, if only in part. A redaction
+/// covers every annotation, a blur those that were added before it.
+pub fn covered_annotations(objects: &[AnnotationObject]) -> Vec<usize> {
+    let is_covered = |at: usize, object: &AnnotationObject| {
+        let bounds = object.bounds();
+        let hidden_by = |rect: &Rect| rect.intersects(&bounds) && paints_on(&object.kind, *rect);
+        objects
+            .iter()
+            .enumerate()
+            .any(|(above, cover)| match &cover.kind {
+                AnnotationKind::Redact { rect } => above != at && hidden_by(rect),
+                AnnotationKind::Blur { rect, .. } => above > at && hidden_by(rect),
+                _ => false,
+            })
+    };
+    objects
+        .iter()
+        .enumerate()
+        .filter(|(at, object)| is_covered(*at, object))
+        .map(|(_, object)| object.id)
+        .collect()
+}
+
+/// Moves the annotations along with the region they were drawn in. Blur and Redact stay: they
+/// belong to the captured pixels they cover, and a moving region leaves those where they are.
+/// The `covered` ones stay with them, because they would come out from under them.
+pub fn follow_region(objects: &mut [AnnotationObject], covered: &[usize], dx: i32, dy: i32) {
+    for object in objects {
+        let is_cover = matches!(
+            object.kind,
+            AnnotationKind::Blur { .. } | AnnotationKind::Redact { .. }
+        );
+        if !is_cover && !covered.contains(&object.id) {
+            object.translate(dx, dy);
+        }
+    }
+}
+
 /// Command for Undo/Redo history.
 #[derive(Debug, Clone)]
 pub enum EditCommand {
@@ -1441,9 +1580,10 @@ pub enum EditCommand {
     Selection {
         before: Rect,
         after: Rect,
-        /// How far the annotations that follow the region moved with it
-        /// ([`AnnotationObject::follow_region`]).
+        /// How far the annotations that follow the region moved with it ([`follow_region`]).
         shift: (i32, i32),
+        /// The ones that stayed because they were covered when the move began.
+        covered: Vec<usize>,
     },
     Modify {
         id: usize,
@@ -1518,11 +1658,29 @@ impl HistoryManager {
         self.record_merge_at(cmd, key, Instant::now());
     }
 
-    fn record_merge_at(&mut self, cmd: EditCommand, key: MergeKey, now: Instant) {
-        let recent = self.merge_marker.is_some_and(|(marker_key, at)| {
+    /// Whether an edit from `key` at `now` goes on with the run on top of the undo stack.
+    fn continues_run(&self, key: MergeKey, now: Instant) -> bool {
+        self.merge_marker.is_some_and(|(marker_key, at)| {
             marker_key == key && now.saturating_duration_since(at) < MERGE_WINDOW
-        });
-        if recent {
+        })
+    }
+
+    /// The annotations that stay put in the run of region nudges that a nudge at `now` goes on
+    /// with. They are those of its start, as in a drag, so that an annotation which passes a
+    /// redaction on the way is not left behind there.
+    pub fn covered_in_run(&self, now: Instant) -> Option<Vec<usize>> {
+        match self.undo_stack.last() {
+            Some(EditCommand::Selection { covered, .. })
+                if self.continues_run(MergeKey::Nudge, now) =>
+            {
+                Some(covered.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn record_merge_at(&mut self, cmd: EditCommand, key: MergeKey, now: Instant) {
+        if self.continues_run(key, now) {
             match (self.undo_stack.last_mut(), &cmd) {
                 (
                     Some(EditCommand::Modify { id, new_kind, .. }),
@@ -1538,13 +1696,19 @@ impl HistoryManager {
                     return;
                 }
                 (
-                    Some(EditCommand::Selection { after, shift, .. }),
+                    Some(EditCommand::Selection {
+                        after,
+                        shift,
+                        covered,
+                        ..
+                    }),
                     EditCommand::Selection {
                         after: latest,
                         shift: step,
+                        covered: still_covered,
                         ..
                     },
-                ) => {
+                ) if covered == still_covered => {
                     *after = *latest;
                     shift.0 += step.0;
                     shift.1 += step.1;
@@ -1602,15 +1766,15 @@ impl HistoryManager {
                 before,
                 after,
                 shift,
+                covered,
             } => {
-                for object in objects.iter_mut() {
-                    object.follow_region(-shift.0, -shift.1);
-                }
+                follow_region(objects, &covered, -shift.0, -shift.1);
                 self.selection_update = Some(before);
                 self.redo_stack.push(EditCommand::Selection {
                     before,
                     after,
                     shift,
+                    covered,
                 });
             }
             EditCommand::Modify {
@@ -1662,15 +1826,15 @@ impl HistoryManager {
                 before,
                 after,
                 shift,
+                covered,
             } => {
-                for object in objects.iter_mut() {
-                    object.follow_region(shift.0, shift.1);
-                }
+                follow_region(objects, &covered, shift.0, shift.1);
                 self.selection_update = Some(after);
                 self.undo_stack.push(EditCommand::Selection {
                     before,
                     after,
                     shift,
+                    covered,
                 });
             }
             EditCommand::Modify {
@@ -1931,6 +2095,7 @@ mod tests {
             before,
             after,
             shift: (20, 5),
+            covered: Vec::new(),
         });
         assert!(history.undo(&mut objects));
         assert_eq!(history.take_selection_update(), Some(before));
@@ -2094,6 +2259,7 @@ mod tests {
                 before,
                 after: Rect::new(1, 0, 51, 50),
                 shift: (1, 0),
+                covered: Vec::new(),
             },
             MergeKey::Nudge,
             t0,
@@ -2103,6 +2269,7 @@ mod tests {
                 before: Rect::new(1, 0, 51, 50),
                 after: Rect::new(2, 1, 52, 51),
                 shift: (1, 1),
+                covered: Vec::new(),
             },
             MergeKey::Nudge,
             t0 + Duration::from_millis(50),
@@ -2132,6 +2299,7 @@ mod tests {
                 before.bottom + shift.1,
             ),
             shift,
+            covered: Vec::new(),
         }
     }
 
@@ -2139,9 +2307,9 @@ mod tests {
     fn only_blur_and_redact_stay_behind_when_the_region_moves() {
         let rect = Rect::new(10, 10, 30, 20);
         for fixed in [redact_kind(rect), blur_kind(rect)] {
-            let mut object = object(fixed.clone());
-            object.follow_region(7, -3);
-            assert_eq!(object.kind, fixed);
+            let mut objects = [object(fixed.clone())];
+            follow_region(&mut objects, &[], 7, -3);
+            assert_eq!(objects[0].kind, fixed);
         }
         for kind in [
             rectangle_kind(rect, 2),
@@ -2151,12 +2319,165 @@ mod tests {
             step_kind((20, 20), 10),
             text_kind((5, 5), "a", 20),
         ] {
-            let mut moved = object(kind.clone());
+            let mut moved = [object(kind.clone())];
             let mut expected = object(kind);
-            moved.follow_region(7, -3);
+            follow_region(&mut moved, &[], 7, -3);
             expected.translate(7, -3);
-            assert_eq!(moved.kind, expected.kind);
+            assert_eq!(moved[0].kind, expected.kind);
         }
+    }
+
+    #[test]
+    fn a_redaction_covers_every_annotation_it_touches_and_a_blur_the_earlier_ones() {
+        let numbered = |kinds: Vec<AnnotationKind>| -> Vec<AnnotationObject> {
+            kinds
+                .into_iter()
+                .enumerate()
+                .map(|(index, kind)| AnnotationObject::new(index + 1, kind))
+                .collect()
+        };
+        let cover = Rect::new(100, 100, 300, 160);
+        let under = text_kind((120, 110), "secret", 20);
+        let beside = text_kind((120, 300), "public", 20);
+        let edge = rectangle_kind(Rect::new(60, 90, 101, 120), 2);
+
+        let redacted = numbered(vec![
+            under.clone(),
+            beside.clone(),
+            redact_kind(cover),
+            under.clone(),
+            edge.clone(),
+        ]);
+        assert_eq!(covered_annotations(&redacted), [1, 4, 5]);
+        let blurred = numbered(vec![under.clone(), beside, blur_kind(cover), under, edge]);
+        assert_eq!(
+            covered_annotations(&blurred),
+            [1],
+            "the later ones are on top"
+        );
+    }
+
+    /// Whether a redaction of `cover` covers a drawing of this kind.
+    fn is_covered_by(cover: Rect, kind: AnnotationKind) -> bool {
+        let redaction = AnnotationObject::new(2, redact_kind(cover));
+        !covered_annotations(&[object(kind), redaction]).is_empty()
+    }
+
+    #[test]
+    fn a_drawing_around_or_beside_a_redaction_is_not_covered() {
+        let cover = Rect::new(200, 200, 260, 240);
+        let diagonal = [(160, 230), (200, 270), (240, 310)];
+        for kind in [
+            // Hollow shapes with the box inside.
+            rectangle_kind(Rect::new(150, 150, 320, 300), 4),
+            ellipse_kind(Rect::new(100, 100, 360, 340), 4),
+            // The corner of the bounds is on the box, the stroke is not.
+            ellipse_kind(Rect::new(250, 230, 450, 430), 4),
+            arrow_kind(diagonal[0], diagonal[2], 4),
+            line_kind(diagonal[0], diagonal[2], 4),
+            pen_kind(&diagonal, 4),
+            highlight_kind(&diagonal, 4),
+            // `bounds` allows more than half the width of the stroke.
+            pen_kind(&[(190, 250), (270, 250)], 12),
+        ] {
+            let bounds = object(kind.clone()).bounds();
+            assert!(bounds.intersects(&cover), "{kind:?}");
+            assert!(!is_covered_by(cover, kind.clone()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_with_paint_on_a_redaction_is_covered() {
+        let cover = Rect::new(200, 200, 260, 240);
+        for kind in [
+            rectangle_kind(Rect::new(230, 150, 400, 300), 2),
+            // Only half the width of its stroke is on the box.
+            rectangle_kind(Rect::new(196, 196, 264, 244), 8),
+            rectangle_kind(Rect::new(210, 210, 214, 214), 4),
+            ellipse_kind(Rect::new(230, 150, 400, 300), 2),
+            ellipse_kind(Rect::new(210, 210, 210, 230), 2),
+            arrow_kind((160, 190), (300, 250), 2),
+            // One corner of the head.
+            arrow_kind((192, 100), (192, 220), 4),
+            // Too short for a head.
+            arrow_kind((210, 210), (211, 210), 2),
+            line_kind((160, 190), (300, 250), 2),
+            line_kind((230, 100), (230, 300), 2),
+            pen_kind(&[(100, 100), (100, 220), (300, 220)], 2),
+            pen_kind(&[(210, 210)], 2),
+            highlight_kind(&[(190, 250), (270, 250)], 12),
+            step_kind((230, 220), 12),
+        ] {
+            assert!(is_covered_by(cover, kind.clone()), "{kind:?}");
+        }
+        // A small box inside the head of a wide arrow, beside its shaft.
+        let in_the_head = Rect::new(418, 248, 424, 254);
+        let wide = arrow_kind((100, 220), (500, 220), 40);
+        assert!(is_covered_by(in_the_head, wide.clone()));
+        assert!(!is_covered_by(Rect::new(418, 274, 424, 280), wide));
+    }
+
+    #[test]
+    fn covered_annotations_stay_under_their_box_when_moves_are_undone_and_redone() {
+        let start = Rect::new(0, 0, 400, 400);
+        let mut objects = vec![
+            AnnotationObject::new(1, text_kind((120, 110), "secret", 20)),
+            AnnotationObject::new(2, text_kind((120, 300), "public", 20)),
+            AnnotationObject::new(3, redact_kind(Rect::new(100, 100, 300, 160))),
+        ];
+        let original = objects.clone();
+        let covered = covered_annotations(&objects);
+        follow_region(&mut objects, &covered, 0, -150);
+        assert_eq!(objects[0], original[0]);
+        assert_eq!(
+            objects[1].kind,
+            text_kind((120, 150), "public", 20),
+            "the other text follows, here to the box"
+        );
+        let moved = objects.clone();
+        let mut history = HistoryManager::default();
+        history.record(EditCommand::Selection {
+            before: start,
+            after: Rect::new(0, -150, 400, 250),
+            shift: (0, -150),
+            covered,
+        });
+
+        assert!(history.undo(&mut objects));
+        assert_eq!(objects, original);
+        assert!(history.redo(&mut objects));
+        assert_eq!(objects, moved);
+        assert!(history.undo(&mut objects));
+        assert_eq!(objects, original);
+    }
+
+    #[test]
+    fn a_run_of_region_nudges_keeps_the_covered_annotations_of_its_start() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_millis(50);
+        let region_nudge = |left: i32, covered: &[usize]| EditCommand::Selection {
+            before: Rect::new(left, 0, left + 50, 50),
+            after: Rect::new(left + 1, 0, left + 51, 50),
+            shift: (1, 0),
+            covered: covered.to_vec(),
+        };
+        let mut history = HistoryManager::default();
+        assert_eq!(history.covered_in_run(t0), None);
+        history.record_merge_at(region_nudge(0, &[4]), MergeKey::Nudge, t0);
+        assert_eq!(history.covered_in_run(soon), Some(vec![4]));
+        assert_eq!(history.covered_in_run(t0 + MERGE_WINDOW), None);
+
+        // One undo step moves one set of annotations.
+        history.record_merge_at(region_nudge(1, &[4]), MergeKey::Nudge, soon);
+        history.record_merge_at(region_nudge(2, &[]), MergeKey::Nudge, soon);
+        assert_eq!(undo_steps(&mut history, &mut Vec::new()), 2);
+
+        history.record_merge_at(nudge(7, 0, 1), MergeKey::Nudge, t0);
+        assert_eq!(
+            history.covered_in_run(soon),
+            None,
+            "an annotation was nudged"
+        );
     }
 
     #[test]
