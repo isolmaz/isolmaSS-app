@@ -2,7 +2,7 @@
 //! the dialogs. Every decision lives in `updater.rs` and `updater/job.rs`, which the unit tests
 //! exercise against loopback servers and temporary folders; this file only hands them their
 //! production inputs. It needs the internet and a live desktop, so it is excluded from the
-//! coverage gate (scripts/coverage-exclude.txt) and exercised by `isolmass --smoke-test`.
+//! coverage gate (scripts/coverage-exclude.txt) and checked by hand before a release.
 
 use super::job::{
     Event, PromptOpen, Step, download_failure_status, next_step, remove_staged_update,

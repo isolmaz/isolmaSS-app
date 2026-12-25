@@ -117,19 +117,19 @@ All shortcuts, settings and file locations: [docs/GUIDE.md](docs/GUIDE.md). The 
 
 ## Build and contribute
 
-Windows x64, Visual Studio C++ Build Tools, Rust 1.98.0 and NSIS.
+Windows x64, Visual Studio C++ Build Tools, Rust 1.98.0 and NSIS 3.10.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1   # fmt, clippy, Worker syntax
 cmd /c package.bat
 ```
 
-Tests are not run locally: GitHub Actions (`.github/workflows/ci.yml`) runs fmt, Clippy, the tests for the changed modules, the Worker checks and a build on every push to `main` and every pull request, and the **Release check** workflow runs the full suite with coverage before a release. Packaging, signing and releases stay local. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Tests are not run locally: GitHub Actions (`.github/workflows/ci.yml`) runs fmt, Clippy, tests, the Worker checks, a build and an installer test on every push to `main` and every pull request. Pull requests run the tests of the changed modules and of those that use them, `main` runs all tests, and the **Release check** workflow adds coverage before a release. Release packages, signing and releases stay local. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```text
 src/          Rust app: capture, overlay editor, toolbar, annotations, settings, tray, updater, upload
 cloudflare/   The per-user share Worker (SQLite Durable Object)
-scripts/      Local checks and update signing
+scripts/      Local checks, CI tests, release packaging and update signing
 resources/    Icon, manifest, pinned update public key
 docs/         Guide, Cloudflare reference, README media
 ```

@@ -19,7 +19,16 @@ Bug reports and pull requests are welcome.
 
    Locally this is only `cargo fmt --check`, Clippy with warnings as errors (`cargo clippy --all-targets --locked -- -D warnings`) and `node --check cloudflare/worker.mjs`.
 
-   CI (`.github/workflows/ci.yml`, on pushes to `main` and pull requests against any branch) runs small separate jobs: `fmt`, `clippy`, `worker`, a `build` job that uploads an unsigned `isolmass-<short sha>` artifact for reviewers, and `test`. `scripts/ci-test-plan.ps1` picks the `test` jobs from the files the pull request changes: `src/<module>.rs` or `src/<module>/…` runs the `<module>::` tests, any changed Rust source also runs `i18n::` (it scans all sources), and changes to `Cargo.toml`, `Cargo.lock`, `.cargo/`, `build.rs`, `rust-toolchain.toml`, `resources/`, `src/main.rs`, `src/theme.rs`, `src/drawing.rs`, the workflows or the plan script run every module. Changes under `cloudflare/` run the `worker` job; a change to `cloudflare/worker.mjs` also runs `cloudflare_oauth::` and `cloud_settings_window::`, which test the source the app embeds. The workflows must stay free of secrets, packaging, signing and release steps.
+   CI (`.github/workflows/ci.yml`, on pushes to `main` and pull requests against any branch) runs small separate jobs: `fmt`, `clippy`, `worker`, a `build` job that uploads an unsigned `isolmass-<short sha>` artifact for reviewers, `installer` and `test`. A push to `main` runs the complete test suite. For a pull request `scripts/ci-test-plan.ps1` picks the `test` jobs from the changed files:
+
+   - `src/<module>.rs` or `src/<module>/…` runs the `<module>::` tests and those of every module whose source refers to `crate::<module>`. Modules without tests get no job.
+   - Any changed Rust source also runs `i18n::`, which scans all sources.
+   - Changes to `Cargo.toml`, `Cargo.lock`, `.cargo/`, `build.rs`, `rust-toolchain.toml`, `resources/`, `src/main.rs`, the workflows or the plan script run the complete suite in one job (`all`). So does a change that selects more than half of the modules with tests.
+   - Changes under `cloudflare/` run the `worker` job; a change to `cloudflare/worker.mjs` also runs the modules that embed it.
+
+   The `installer` job compiles `installer.nsi` with the executable of the `build` job and runs `scripts/installer-test.ps1`, which installs, updates, repairs and uninstalls on the runner. Extend that script when you change the installer. The workflows must stay free of secrets, signing and release steps. They may build an installer only to test it, never as an artifact.
+
+   Dependabot opens grouped weekly pull requests for crates, the Worker's development packages and the actions. A crate update also needs [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
    If a test fails in CI, re-run just that test locally by name:
 

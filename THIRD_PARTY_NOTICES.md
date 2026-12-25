@@ -126,6 +126,41 @@ MIT License
     SOFTWARE
 ```
 
+## Rust standard library 1.98.0
+
+The executable contains the parts of the Rust standard library that it uses, from the toolchain pinned in `rust-toolchain.toml`. The library is available under MIT or Apache-2.0; the MIT option is used. Its Unicode tables (Copyright © 1991-2024 Unicode, Inc.) are under the Unicode License V3 reproduced above. For this target it includes the crates hashbrown, rustc-demangle and cfg-if under the same MIT terms. The complete notices for all platforms are in `share/doc/rust/COPYRIGHT-library.html` of the toolchain.
+
+```text
+Copyright (c) The Rust Project Developers (see https://thanks.rust-lang.org)
+Copyright (c) 2019 The Crossbeam Project Developers
+Copyright (c) 2014 Alex Crichton
+Copyright (c) 2016 Amanieu d'Antras
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
 ## NSIS 3.10 installer components
 
 The installer uses unmodified NSIS 3.10, its System plug-in, LZMA compression module and Modern UI 2. The following notices are copied from the NSIS distribution. The upstream COPYING file also describes compression modules not selected by this installer. These components retain their original licenses independently of the application MIT license.

@@ -1,0 +1,33 @@
+# Weekly update pull requests, grouped so that few are open at a time. A crate update also needs
+# THIRD_PARTY_NOTICES.md. Security updates follow the repository settings.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      # Any release of these crates can change the API, so they get a pull request of their own.
+      windows:
+        patterns: ['windows*']
+      crates:
+        patterns: ['*']
+
+  - package-ecosystem: npm
+    directory: /cloudflare
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      worker-tests:
+        patterns: ['*']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ['*']
