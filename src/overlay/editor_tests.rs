@@ -712,6 +712,11 @@ fn an_editor_moved_onto_another_display_works_where_it_is_seen() {
     state.select_whole_monitor(window.0, (1500, 100));
     assert_eq!(state.committed_selection(), Some(BESIDE));
 
+    // The points of a gesture are those of the window, which stays where it is meanwhile.
+    state.begin_test_rectangle_gesture((1500, 100), (1600, 200));
+    assert_eq!(state.place_window(&left), Rect::new(-480, 0, 3360, 1080));
+    state.drawing_shape = None;
+
     // The display comes back, and the window with it.
     let both = monitors(&[PRIMARY, BESIDE]);
     assert_eq!(state.place_window(&both), captured);

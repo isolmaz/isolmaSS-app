@@ -1,9 +1,10 @@
 //! Saves off the UI thread. A full disk cache or a slow network folder holds up only the save
 //! itself; saves run one after another, in the order they were asked for.
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -47,6 +48,16 @@ impl SaveJob {
         self.outcome
             .recv()
             .unwrap_or_else(|error| Err(error.to_string()))
+    }
+
+    /// Like [`Self::finish`], but `None` if the save is still running at `deadline`.
+    pub fn finish_by(&self, deadline: Instant) -> Option<Outcome> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.outcome.recv_timeout(left) {
+            Ok(outcome) => Some(outcome),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(error) => Some(Err(error.to_string())),
+        }
     }
 }
 

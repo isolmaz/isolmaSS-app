@@ -10,11 +10,14 @@ use crate::capture::Rect;
 use crate::overlay::EditorLink;
 use crate::save::{Destination, SaveJob};
 use crate::settings::SaveFormat;
+use crate::upload::StagedImage;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -552,39 +555,109 @@ fn finish_save(hwnd: HWND, state: &State) {
     }
 }
 
-/// Saves the image of a pin that has the only copy, for the end of the session.
-fn rescue(state: &State) {
-    if state.custody.get() != Custody::OnlyCopy {
-        return;
+/// A pin at the end of the session.
+struct Leaving {
+    state: Rc<State>,
+    /// Nothing but the pin has the image, and no running save may change that.
+    only_copy: bool,
+    /// Whether the image is lost if the running saves fail.
+    depends_on_saves: bool,
+    staged: Option<StagedImage>,
+}
+
+impl Leaving {
+    /// Writes an image at risk to the staging folder, which is on this computer.
+    fn stage(state: Rc<State>, staging: &Path) -> Self {
+        let custody = state.custody.get();
+        let only_copy = custody == Custody::OnlyCopy;
+        let depends_on_saves = custody == Custody::Glance && !state.saves.borrow().is_empty();
+        let staged = (only_copy || depends_on_saves)
+            .then(|| StagedImage::new(staging, &state.image))
+            .and_then(|staged| {
+                staged
+                    .inspect_err(|error| crate::diagnostics::record("pin rescue", error))
+                    .ok()
+            });
+        if staged.is_some() {
+            state.custody.set(Custody::Saved);
+        }
+        Self {
+            state,
+            only_copy,
+            depends_on_saves,
+            staged,
+        }
     }
-    match crate::upload::rescue_pin(&state.image) {
-        Ok(_) => state.custody.set(Custody::Saved),
-        Err(error) => crate::diagnostics::record("pin rescue", &error),
+
+    /// Saves the image in the screenshots folder, which can be on a slow network drive.
+    fn rescue(&mut self) {
+        if let Some(staged) = self.staged.take() {
+            staged.save();
+            return;
+        }
+        let image = &self.state.image;
+        let destination = Destination::screenshot(&image.save_directory, image.format);
+        self.state
+            .custody
+            .set(match image.save(&destination, image.format) {
+                Ok(_) => Custody::Saved,
+                Err(error) => {
+                    crate::diagnostics::record("pin rescue", &error);
+                    Custody::OnlyCopy
+                }
+            });
+    }
+
+    /// Gives the running saves until `deadline`, and saves the image if they fail. A staged
+    /// image stays where it is when the time is up.
+    fn wait(mut self, deadline: Instant) {
+        loop {
+            let next = self.state.saves.borrow_mut().pop_front();
+            let Some(save) = next else {
+                break;
+            };
+            match save.job.finish_by(deadline) {
+                Some(Ok(_)) => {
+                    self.depends_on_saves = false;
+                    self.state.custody.set(Custody::Saved);
+                    if let Some(staged) = self.staged.take() {
+                        staged.discard();
+                    }
+                }
+                Some(Err(error)) => crate::diagnostics::record("Save failed", &error),
+                None => {
+                    self.state.saves.borrow_mut().push_front(save);
+                    return;
+                }
+            }
+        }
+        if self.depends_on_saves {
+            self.rescue();
+        }
     }
 }
 
-/// The session ends, and the process with it. The images that only a pin has are saved first;
-/// then the running saves get their time, and the image of one that fails is saved as well.
-pub fn end_session() {
-    let pins: Vec<Rc<State>> = PINS
+/// The session ends, and the process with it. Windows can end it at any time, so the images
+/// that only pins have first go to a folder on this computer; those of cards are there. Then
+/// they are saved in the screenshots folder, and running saves get until `deadline`.
+pub fn end_session(deadline: Instant) {
+    end_session_within(&crate::upload::staging_directory(), deadline);
+}
+
+/// [`end_session`] with `staging` as the staging folder.
+fn end_session_within(staging: &Path, deadline: Instant) {
+    let mut pins: Vec<Leaving> = PINS
         .with(|pins| pins.borrow().clone())
         .into_iter()
         .filter_map(|pin| state_of(HWND(pin as *mut _)))
+        .map(|state| Leaving::stage(state, staging))
         .collect();
-    for state in &pins {
-        rescue(state);
+    crate::toast::rescue_cards();
+    for pin in pins.iter_mut().filter(|pin| pin.only_copy) {
+        pin.rescue();
     }
-    for state in &pins {
-        let next = || state.saves.borrow_mut().pop_front();
-        while let Some(save) = next() {
-            // An editor that asked for the save goes with the session too.
-            let failure = save.job.finish().err().map(|error| {
-                crate::diagnostics::record("Save failed", &error);
-                FailureReport::RevealedPin
-            });
-            state.custody.set(state.custody.get().after_save(failure));
-        }
-        rescue(state);
+    for pin in pins {
+        pin.wait(deadline);
     }
 }
 
@@ -743,8 +816,7 @@ unsafe extern "system" fn wnd_proc(
         // card or pin saves the images of all of them.
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                crate::toast::rescue_cards();
-                end_session();
+                end_session(crate::toast::session_deadline());
             }
             LRESULT(0)
         }
@@ -815,8 +887,7 @@ mod tests {
     use crate::settings::test_env::{Sandbox, TempDir};
     use crate::toast::tests::TestCard;
     use crate::upload::tests::prepared;
-    use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use windows::Win32::System::Shutdown::ShutdownBlockReasonQuery;
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows::core::PWSTR;
@@ -947,6 +1018,68 @@ mod tests {
         assert_eq!(screenshots(&folder), 3, "each image once");
         destroy(unsaved);
         destroy(saving);
+    }
+
+    #[test]
+    fn a_save_that_does_not_end_holds_up_the_session_only_until_the_deadline() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_session_end_stuck");
+        let (folder, staging) = (dir.path().join("shots"), dir.path().join("staging"));
+        let pin = hidden_pin(&folder);
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let job = SaveJob::start(pin, WM_SAVED, move || {
+            let _ = stuck.recv();
+            Err("the drive is gone".to_string())
+        });
+        let state = state_of(pin).expect("the state of the pin");
+        state.saves.borrow_mut().push_back(Save {
+            job: job.expect("a save thread"),
+            notify: false,
+            editor: None,
+        });
+
+        for _ in 0..2 {
+            end_session_within(&staging, Instant::now() + Duration::from_millis(20));
+            assert_eq!(screenshots(&staging), 1, "the image is safe, once");
+        }
+        assert_eq!(state.saves.borrow().len(), 1, "the save still runs");
+        drop(release);
+        destroy(pin);
+    }
+
+    #[test]
+    fn a_saved_pin_leaves_no_second_copy_at_the_end_of_the_session() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_session_end_saved");
+        let (folder, staging) = (dir.path().join("shots"), dir.path().join("staging"));
+        let pin = hidden_pin(&folder);
+        let destination = Destination::Chosen(dir.path().join("chosen.png"));
+        start_save(pin, destination, SaveFormat::Png, false, None).expect("a running save");
+        end_session_within(&staging, Instant::now() + Duration::from_secs(5));
+        assert_eq!(custody_of(pin), Custody::Saved);
+        assert!(dir.path().join("chosen.png").exists());
+        assert_eq!((screenshots(&folder), screenshots(&staging)), (0, 0));
+        destroy(pin);
+    }
+
+    #[test]
+    fn without_a_staging_folder_a_pin_goes_straight_to_the_screenshots() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_session_end_unstaged");
+        let folder = dir.path().join("shots");
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"x").expect("a file in the way");
+        let (saved, lost) = (hidden_pin(&folder), hidden_pin(&blocked));
+        for pin in [saved, lost] {
+            let state = state_of(pin).expect("the state of the pin");
+            state.custody.set(Custody::OnlyCopy);
+        }
+        end_session_within(&blocked, Instant::now());
+        assert_eq!(screenshots(&folder), 1);
+        assert_eq!(custody_of(saved), Custody::Saved);
+        assert_eq!(custody_of(lost), Custody::OnlyCopy, "no folder took it");
+        destroy(saved);
+        destroy(lost);
     }
 
     #[test]

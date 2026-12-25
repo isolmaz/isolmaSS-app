@@ -1867,7 +1867,9 @@ impl OverlayState {
     /// or beside it when the region would be out of sight there.
     fn place_window(&mut self, monitors: &[Monitor]) -> Rect {
         self.displays = Some(monitors.to_vec());
-        self.window_offset = (0, 0);
+        if !self.has_active_gesture() {
+            self.window_offset = (0, 0);
+        }
         self.window_offset = self.wanted_offset();
         self.window_area()
     }

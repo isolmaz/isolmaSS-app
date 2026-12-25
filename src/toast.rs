@@ -56,7 +56,7 @@ const FADE_OUT_MS: u32 = 100;
 const SLIDE_PX: i32 = 8;
 /// `WM_MOUSELEAVE`, delivered after `TrackMouseEvent(TME_LEAVE)`.
 const WM_MOUSELEAVE: u32 = 0x02A3;
-/// How long a shutdown or sign-out waits for all running uploads together.
+/// How long a shutdown or sign-out waits for all running saves and uploads together.
 const SESSION_END_WAIT: Duration = Duration::from_secs(20);
 
 thread_local! {
@@ -726,18 +726,23 @@ pub fn rescue_cards() {
     }
 }
 
+/// When the end of the session stops waiting for saves and uploads. It is set by the first card
+/// or pin that asks.
+pub fn session_deadline() -> Instant {
+    SESSION_DEADLINE.get().unwrap_or_else(|| {
+        let deadline = Instant::now() + SESSION_END_WAIT;
+        SESSION_DEADLINE.set(Some(deadline));
+        deadline
+    })
+}
+
 /// Windows is shutting down or the user is signing out, and the process ends when this
 /// returns. Windows tells one window after the other and may stop waiting at any time, so the
 /// first card or pin makes the screenshots of all of them safe; then a running upload, or the
 /// withdrawal of a cancelled one, gets a limited time.
 fn end_session(hwnd: HWND) {
-    rescue_cards();
-    crate::pin::end_session();
-    let deadline = SESSION_DEADLINE.get().unwrap_or_else(|| {
-        let deadline = Instant::now() + SESSION_END_WAIT;
-        SESSION_DEADLINE.set(Some(deadline));
-        deadline
-    });
+    let deadline = session_deadline();
+    crate::pin::end_session(deadline);
     while let Some(state) = state_of(hwnd) {
         let left = deadline.saturating_duration_since(Instant::now());
         let Some(Ok(result)) = state.job.as_ref().map(|job| job.results.recv_timeout(left)) else {
