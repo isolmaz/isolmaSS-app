@@ -52,7 +52,8 @@ enum Look {
     Toolbar(Toolbar, Option<String>),
     /// The size readout, and whether the pointer is on it.
     Readout((i32, i32), bool),
-    Notice(String),
+    /// The text of the notice and its card.
+    Notice(String, Rect),
     Magnifier(Magnifier),
 }
 
@@ -406,7 +407,7 @@ impl OverlayState {
                 add(panel(bounds), Look::Readout(size, self.readout_is_lit()));
             }
             if let (Some(text), Some(bounds)) = (self.notice_text(), self.notice_rect) {
-                add(panel(bounds), Look::Notice(text.to_owned()));
+                add(panel(bounds), Look::Notice(text.to_owned(), bounds));
             }
         }
         if let Some(magnifier) = self.magnifier() {
@@ -441,7 +442,7 @@ impl OverlayState {
             (Look::TextBox(_), Some(edit)) => self.render_text_chrome(buffer, region, edit),
             (Look::Toolbar(toolbar, digits), _) => toolbar.render(self.mem_dc, digits.as_deref()),
             (Look::Readout(..), _) => self.render_capture_hud(),
-            (Look::Notice(_), _) => self.render_notice(),
+            (Look::Notice(text, bounds), _) => self.render_notice(text, *bounds),
             (Look::Magnifier(magnifier), _) => {
                 magnifier.render(self.mem_dc, buffer, &self.capture);
             }

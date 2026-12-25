@@ -656,9 +656,12 @@ pub fn is_auto_repeat(lparam: isize) -> bool {
 /// When a trigger key was pressed, from the `GetTickCount` time of its message.
 /// Delivering it to the capture thread takes a moment, so captures are timed from the
 /// key press itself; a tick further back than five seconds (a stale or wrapped one)
-/// counts as five seconds ago.
+/// counts as five seconds ago, and 0, a message without a time, as now.
 fn trigger_instant(tick: u32) -> Instant {
     let now = Instant::now();
+    if tick == 0 {
+        return now;
+    }
     let age = unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
         .wrapping_sub(tick)
         .min(5_000);
@@ -863,17 +866,10 @@ pub unsafe fn process_keyboard_hook(
     if is_down {
         if mods_match {
             let was_down = SNAPSHOT_HANDLED.swap(true, Ordering::SeqCst);
-            if !was_down {
-                // First keydown: dispatch capture event to listener channel
-                let event_tx = hook_state().as_ref().map(|state| state.event_tx.clone());
-                if let Some(tx) = event_tx {
-                    let pressed = if kb.time != 0 {
-                        trigger_instant(kb.time)
-                    } else {
-                        Instant::now()
-                    };
-                    trigger_capture(&tx, pressed);
-                }
+            let event_tx = hook_state().as_ref().map(|state| state.event_tx.clone());
+            // First keydown: dispatch capture event to listener channel
+            if !was_down && let Some(tx) = event_tx {
+                trigger_capture(&tx, trigger_instant(kb.time));
             }
             // Return 1 to swallow keystroke: Windows Shell & Snipping Tool will NEVER receive it!
             return LRESULT(1);
@@ -1253,6 +1249,11 @@ mod tests {
         let given_up = note(&saved).expect("it is not active");
         assert!(!given_up.contains("Ctrl+Shift+L"), "{given_up}");
 
+        // The previous shortcut starts again after all.
+        listener_started(saved.clone(), None);
+        assert_eq!(note(&saved), None, "it captures again");
+
+        listener_stopped();
         poison(&LISTENER);
         listener_started(saved.clone(), None);
         assert!(is_running(&saved), "a panic elsewhere does not end this");

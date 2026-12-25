@@ -633,6 +633,34 @@ fn a_double_click_opens_a_text_and_is_otherwise_a_second_press() {
     assert!(!editor.state.has_active_gesture());
 }
 
+#[test]
+fn a_double_click_on_the_toolbar_does_not_open_a_text_below_it() {
+    for shown in [true, false] {
+        let mut editor = Editor::new(with_toolbar());
+        let at = editor.button(ToolbarItem::Thickness);
+        editor.state.active_tool = ToolKind::Select;
+        editor.state.objects = vec![AnnotationObject::new(
+            5,
+            AnnotationKind::Text {
+                pos: (at.0 - 10, at.1 - 10),
+                text: "abc".to_string(),
+                color: [0, 0, 0, 255],
+                font_size: 22,
+                background: false,
+            },
+        )];
+        if !shown {
+            editor.state.toolbar = None;
+        }
+        editor.mouse(WM_LBUTTONDBLCLK, at);
+        assert_eq!(
+            editor.state.text_edit().is_some(),
+            !shown,
+            "toolbar {shown}"
+        );
+    }
+}
+
 // ---- the toolbar --------------------------------------------------------------------
 
 #[test]
@@ -1116,6 +1144,11 @@ fn after_a_display_went_away_the_window_goes_where_the_region_is_seen() {
     assert_eq!(settled(&mut editor), (0, 3840));
     editor.ctrl('Z');
     assert_eq!(editor.state.committed_selection(), Some(region));
+    assert_eq!(settled(&mut editor), (-480, 3360));
+
+    // The region is back before the window has gone anywhere.
+    editor.state.step_back(window);
+    editor.ctrl('Z');
     assert_eq!(settled(&mut editor), (-480, 3360));
 
     // A new region is drawn where it is seen, so the window neither moves under the pointer nor
