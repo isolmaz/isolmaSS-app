@@ -317,18 +317,31 @@ fn place_after_display_change(hwnd: HWND) {
         state.place_window(&monitors)
     });
     if let Some(area) = area {
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                area.left,
-                area.top,
-                area.width(),
-                area.height(),
-                SWP_NOACTIVATE,
-            );
-        }
+        move_window(hwnd, area);
         with_state(hwnd, |state| state.displays_changed(hwnd));
+    }
+}
+
+/// Puts the window where the region can be seen, after that was cleared, came back or changed.
+fn place_after_region_change(hwnd: HWND) {
+    if let Some(area) = with_state(hwnd, OverlayState::place_again).flatten() {
+        move_window(hwnd, area);
+        // The toolbar goes by the display that the region is on.
+        with_state(hwnd, |state| state.redraw(hwnd));
+    }
+}
+
+fn move_window(hwnd: HWND, area: Rect) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            area.left,
+            area.top,
+            area.width(),
+            area.height(),
+            SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -433,6 +446,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
         WM_DISPLAYCHANGE => post_request(hwnd, WM_EDITOR_DISPLAYS),
         WM_EDITOR_DISPLAYS => place_after_display_change(hwnd),
+        WM_EDITOR_PLACE => place_after_region_change(hwnd),
         WM_DPICHANGED => {
             with_state(hwnd, |state| {
                 state.dpi = (wparam.0 & 0xffff) as u32;

@@ -552,6 +552,42 @@ fn finish_save(hwnd: HWND, state: &State) {
     }
 }
 
+/// Saves the image of a pin that has the only copy, for the end of the session.
+fn rescue(state: &State) {
+    if state.custody.get() != Custody::OnlyCopy {
+        return;
+    }
+    match crate::upload::rescue_pin(&state.image) {
+        Ok(_) => state.custody.set(Custody::Saved),
+        Err(error) => crate::diagnostics::record("pin rescue", &error),
+    }
+}
+
+/// The session ends, and the process with it. The images that only a pin has are saved first;
+/// then the running saves get their time, and the image of one that fails is saved as well.
+pub fn end_session() {
+    let pins: Vec<Rc<State>> = PINS
+        .with(|pins| pins.borrow().clone())
+        .into_iter()
+        .filter_map(|pin| state_of(HWND(pin as *mut _)))
+        .collect();
+    for state in &pins {
+        rescue(state);
+    }
+    for state in &pins {
+        let next = || state.saves.borrow_mut().pop_front();
+        while let Some(save) = next() {
+            // An editor that asked for the save goes with the session too.
+            let failure = save.job.finish().err().map(|error| {
+                crate::diagnostics::record("Save failed", &error);
+                FailureReport::RevealedPin
+            });
+            state.custody.set(state.custody.get().after_save(failure));
+        }
+        rescue(state);
+    }
+}
+
 /// Shows a hidden pin above everything else, also an editor opened meanwhile.
 fn reveal(hwnd: HWND) {
     unsafe {
@@ -703,11 +739,12 @@ unsafe extern "system" fn wnd_proc(
             finish_save(hwnd, &state);
             LRESULT(0)
         }
-        // The session ends and the process with it: let the files be written first.
+        // Windows tells one window after the other and may stop waiting at any time, so the first
+        // card or pin saves the images of all of them.
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                let saves = std::mem::take(&mut *state.saves.borrow_mut());
-                drop(saves);
+                crate::toast::rescue_cards();
+                end_session();
             }
             LRESULT(0)
         }
@@ -775,13 +812,17 @@ fn register() -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::test_env::Sandbox;
+    use crate::settings::test_env::{Sandbox, TempDir};
+    use crate::toast::tests::TestCard;
+    use crate::upload::tests::prepared;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
     use windows::Win32::System::Shutdown::ShutdownBlockReasonQuery;
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows::core::PWSTR;
 
-    /// A pin that stays hidden.
-    fn hidden_pin() -> HWND {
+    /// A pin that stays hidden, taken while `folder` was the screenshots folder.
+    fn hidden_pin(folder: &Path) -> HWND {
         let image = PinImage {
             pixels: vec![200; 2 * 2 * 4],
             width: 2,
@@ -789,8 +830,22 @@ mod tests {
             origin: (0, 0),
             format: SaveFormat::Png,
             jpeg_quality: 90,
+            save_directory: folder.to_owned(),
         };
         create(image).expect("a pin window")
+    }
+
+    fn custody_of(pin: HWND) -> Custody {
+        state_of(pin).expect("the state of the pin").custody.get()
+    }
+
+    /// How many finished screenshots `folder` has.
+    fn screenshots(folder: &Path) -> usize {
+        let is_image = |file: &std::fs::DirEntry| {
+            let path = file.path();
+            path.extension().is_some_and(|extension| extension == "png")
+        };
+        std::fs::read_dir(folder).map_or(0, |files| files.flatten().filter(is_image).count())
     }
 
     fn is_open(pin: HWND) -> bool {
@@ -812,8 +867,8 @@ mod tests {
 
     #[test]
     fn a_pin_with_the_only_copy_holds_back_the_quit_until_it_is_gone() {
-        let _sandbox = Sandbox::new("pin_unsaved");
-        let pin = hidden_pin();
+        let sandbox = Sandbox::new("pin_unsaved");
+        let pin = hidden_pin(sandbox.path());
         let state = state_of(pin).expect("the state of the pin");
         assert!(!has_unsaved());
         state.custody.set(Custody::OnlyCopy);
@@ -826,7 +881,7 @@ mod tests {
     #[test]
     fn a_running_save_keeps_a_closed_pin_open_and_windows_waiting() {
         let sandbox = Sandbox::new("pin_closed_while_saving");
-        let pin = hidden_pin();
+        let pin = hidden_pin(sandbox.path());
         let state = state_of(pin).expect("the state of the pin");
         state.custody.set(Custody::OnlyCopy);
         assert!(!holds_back_sign_out(pin));
@@ -852,9 +907,73 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_the_session_saves_every_only_copy_before_it_waits_for_a_save() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_session_end");
+        // Where the card saves too.
+        let folder = dir.path().join("shots");
+        let _card = TestCard::open(prepared(&dir, SaveFormat::Png, None, b"an image"));
+        let unsaved = hidden_pin(&folder);
+        let state = state_of(unsaved).expect("the state of the pin");
+        state.custody.set(Custody::OnlyCopy);
+        let saving = hidden_pin(&folder);
+        // Stands for a save to a drive that is gone. It fails once the images of the card and the
+        // other pin are safe, and gives up on that after a while.
+        let watched = folder.clone();
+        let in_time = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&in_time);
+        let job = SaveJob::start(saving, WM_SAVED, move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while screenshots(&watched) < 2 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            seen.store(screenshots(&watched) == 2, Ordering::Release);
+            Err("the drive is gone".to_string())
+        });
+        let state = state_of(saving).expect("the state of the pin");
+        state.saves.borrow_mut().push_back(Save {
+            job: job.expect("a save thread"),
+            notify: false,
+            editor: None,
+        });
+
+        send(saving, WM_ENDSESSION, 1, 0);
+        assert!(in_time.load(Ordering::Acquire));
+        assert_eq!(screenshots(&folder), 3, "the image of the failed save too");
+        for pin in [saving, unsaved] {
+            assert_eq!(custody_of(pin), Custody::Saved);
+            send(pin, WM_ENDSESSION, 1, 0);
+        }
+        assert_eq!(screenshots(&folder), 3, "each image once");
+        destroy(unsaved);
+        destroy(saving);
+    }
+
+    #[test]
+    fn a_card_that_hears_first_of_the_end_of_the_session_saves_the_pins_too() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_session_end_card");
+        let folder = dir.path().join("shots");
+        let card = TestCard::open(prepared(&dir, SaveFormat::Png, None, b"an image"));
+        let (unsaved, glance) = (hidden_pin(&folder), hidden_pin(&folder));
+        let state = state_of(unsaved).expect("the state of the pin");
+        state.custody.set(Custody::OnlyCopy);
+        card.end_session();
+        assert_eq!(custody_of(unsaved), Custody::Saved);
+        assert_eq!(custody_of(glance), Custody::Glance);
+        assert_eq!(
+            screenshots(&folder),
+            2,
+            "nobody asked for a file of the other"
+        );
+        destroy(unsaved);
+        destroy(glance);
+    }
+
+    #[test]
     fn only_a_new_press_of_escape_closes_a_pin() {
-        let _sandbox = Sandbox::new("pin_escape");
-        let pin = hidden_pin();
+        let sandbox = Sandbox::new("pin_escape");
+        let pin = hidden_pin(sandbox.path());
         let escape = usize::from(VK_ESCAPE.0);
         send(pin, WM_KEYDOWN, escape, 1 << 30);
         assert!(

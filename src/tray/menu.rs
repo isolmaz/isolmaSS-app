@@ -23,6 +23,19 @@ const FOCUS_PIN: usize = 112;
 const CLOSE_PINS: usize = 113;
 const EXIT: usize = 200;
 
+/// What the user picked. The menu runs none of it: while it is open it holds captures and further
+/// menus back, and a question that opens then would do so until it is answered.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Choice {
+    /// For the main loop, which runs commands only after an open window has closed.
+    Command(TrayCommand),
+    // These do not wait for an open window: a link must not reach the clipboard that late.
+    CopyLastLink,
+    RetryUpload,
+    FocusPin,
+    ClosePins,
+}
+
 struct PopupMenu(HMENU);
 
 impl Drop for PopupMenu {
@@ -80,7 +93,7 @@ pub(super) fn show(
     point: POINT,
     recent: Vec<PathBuf>,
     hotkey: &str,
-) -> Result<Option<TrayCommand>> {
+) -> Result<Option<Choice>> {
     let _suspension = crate::hotkey::OverlayInputSuspension::new();
     let menu = PopupMenu(unsafe { CreatePopupMenu()? });
     let capture = if hotkey.is_empty() {
@@ -166,42 +179,51 @@ pub(super) fn show(
     .0 as usize;
     // The Win32 tray-menu contract needs one message after dismissing the popup.
     unsafe { PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0))? };
-    Ok(match selected {
-        CAPTURE => Some(TrayCommand::Capture(Instant::now())),
-        CAPTURE_LAST_REGION => Some(TrayCommand::CaptureLastRegion(Instant::now())),
-        // Done here rather than queued: the main loop runs commands only after an open
-        // window has closed, and a link must not reach the clipboard that late.
-        COPY_LAST_LINK => {
-            crate::toast::copy_last_link(owner);
-            None
+    Ok(choice_of(selected, &recent))
+}
+
+/// What the menu item with the id `selected` stands for; `recent` are the listed screenshots.
+fn choice_of(selected: usize, recent: &[PathBuf]) -> Option<Choice> {
+    let command = match selected {
+        COPY_LAST_LINK => return Some(Choice::CopyLastLink),
+        RETRY_UPLOAD => return Some(Choice::RetryUpload),
+        FOCUS_PIN => return Some(Choice::FocusPin),
+        CLOSE_PINS => return Some(Choice::ClosePins),
+        CAPTURE => TrayCommand::Capture(Instant::now()),
+        CAPTURE_LAST_REGION => TrayCommand::CaptureLastRegion(Instant::now()),
+        SETTINGS => TrayCommand::Settings,
+        OPEN_FOLDER => TrayCommand::OpenFolder,
+        CHECK_UPDATES => TrayCommand::CheckUpdates,
+        EXIT => TrayCommand::Exit,
+        RECENT_FIRST..=108 => {
+            let path = recent.get(selected - RECENT_FIRST)?;
+            TrayCommand::OpenRecent(path.clone())
         }
-        RETRY_UPLOAD => {
-            crate::toast::retry_failed_upload();
-            None
-        }
-        FOCUS_PIN => {
-            crate::pin::focus_next();
-            None
-        }
-        CLOSE_PINS => {
-            crate::pin::close_shown();
-            None
-        }
-        SETTINGS => Some(TrayCommand::Settings),
-        OPEN_FOLDER => Some(TrayCommand::OpenFolder),
-        CHECK_UPDATES => Some(TrayCommand::CheckUpdates),
-        EXIT => Some(TrayCommand::Exit),
-        RECENT_FIRST..=108 => recent
-            .get(selected - RECENT_FIRST)
-            .cloned()
-            .map(TrayCommand::OpenRecent),
-        _ => None,
-    })
+        _ => return None,
+    };
+    Some(Choice::Command(command))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_item_is_handed_over_and_not_run_by_the_menu() {
+        let recent = [PathBuf::from(r"C:\Shots\one.png")];
+        let choice = |id| choice_of(id, &recent);
+        assert_eq!(choice(CLOSE_PINS), Some(Choice::ClosePins));
+        assert_eq!(choice(FOCUS_PIN), Some(Choice::FocusPin));
+        assert_eq!(choice(COPY_LAST_LINK), Some(Choice::CopyLastLink));
+        assert_eq!(choice(RETRY_UPLOAD), Some(Choice::RetryUpload));
+        let quit = Choice::Command(TrayCommand::Exit);
+        assert_eq!(choice(EXIT), Some(quit));
+        let [first] = recent.clone();
+        let open = Choice::Command(TrayCommand::OpenRecent(first));
+        assert_eq!(choice(RECENT_FIRST), Some(open));
+        assert_eq!(choice(RECENT_FIRST + 1), None, "not listed");
+        assert_eq!(choice(0), None, "dismissed");
+    }
 
     #[test]
     fn capture_last_region_is_grayed_out_until_a_region_exists() {

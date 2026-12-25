@@ -1,5 +1,6 @@
 use crate::settings::Settings;
 use crate::updater::UpdateInfo;
+use menu::Choice;
 use rules::{Busy, NoticeAction, Refusal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -572,13 +573,45 @@ impl Drop for MenuGuard {
     }
 }
 
-fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
-    // Tray callbacks are sent messages: ignore a second right-click while
-    // the system popup's modal menu loop is active.
+/// Runs `menu` with [`MENU_OPEN`] set; `None` when the menu is open already. Tray callbacks are
+/// sent messages, so a second right-click arrives in the modal loop of the first menu.
+fn while_menu_open<T>(menu: impl FnOnce() -> T) -> Option<T> {
     if MENU_OPEN.swap(true, Ordering::AcqRel) {
-        return;
+        return None;
     }
     let _guard = MenuGuard;
+    Some(menu())
+}
+
+fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
+    let choice = match while_menu_open(|| pick_from_menu(hwnd, anchor)) {
+        Some(Ok(Some(choice))) => choice,
+        Some(Err(error)) => {
+            crate::ui::error(
+                hwnd,
+                crate::i18n::t("Could not open the tray menu"),
+                &error.to_string(),
+            );
+            return;
+        }
+        Some(Ok(None)) | None => return,
+    };
+    match choice {
+        Choice::Command(TrayCommand::Capture(triggered)) => queue_capture(triggered),
+        Choice::Command(TrayCommand::CaptureLastRegion(triggered)) => {
+            queue_last_region_capture(triggered);
+        }
+        Choice::Command(TrayCommand::Settings) => request_settings(),
+        Choice::Command(command) => request(command),
+        Choice::CopyLastLink => crate::toast::copy_last_link(hwnd),
+        Choice::RetryUpload => crate::toast::retry_failed_upload(),
+        Choice::FocusPin => crate::pin::focus_next(),
+        Choice::ClosePins => crate::pin::close_shown(),
+    }
+}
+
+/// Shows the menu at `anchor`, or at the pointer, until the user has picked something from it.
+fn pick_from_menu(hwnd: HWND, anchor: Option<POINT>) -> Result<Option<Choice>> {
     let mut point = anchor.unwrap_or_default();
     if anchor.is_none() {
         unsafe {
@@ -596,18 +629,7 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         .unwrap_or_else(|error| error.into_inner())
         .clone()
         .unwrap_or(preferences.hotkey.description);
-    match menu::show(hwnd, point, crate::save::recent::list(), &active_hotkey) {
-        Ok(Some(TrayCommand::Capture(triggered))) => queue_capture(triggered),
-        Ok(Some(TrayCommand::CaptureLastRegion(triggered))) => queue_last_region_capture(triggered),
-        Ok(Some(TrayCommand::Settings)) => request_settings(),
-        Ok(Some(command)) => request(command),
-        Ok(None) => {}
-        Err(error) => crate::ui::error(
-            hwnd,
-            crate::i18n::t("Could not open the tray menu"),
-            &error.to_string(),
-        ),
-    }
+    menu::show(hwnd, point, crate::save::recent::list(), &active_hotkey)
 }
 
 fn register_tray_class() -> Result<()> {
@@ -847,6 +869,18 @@ mod tests {
         follow_notification();
         follow_notification();
         assert_eq!(take_commands(), [TrayCommand::ShowInFolder(path)]);
+    }
+
+    #[test]
+    fn the_menu_counts_as_open_only_until_something_was_picked() {
+        let _serial = lock(&TEST_STATE);
+        let second = while_menu_open(|| {
+            assert!(MENU_OPEN.load(Ordering::Acquire));
+            while_menu_open(|| ())
+        });
+        assert_eq!(second, Some(None), "one menu at a time");
+        assert!(!MENU_OPEN.load(Ordering::Acquire));
+        assert_eq!(while_menu_open(|| 1), Some(1));
     }
 
     #[test]

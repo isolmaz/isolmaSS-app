@@ -1085,6 +1085,53 @@ fn the_caret_hears_of_a_deactivation_after_the_handler_that_caused_it() {
 }
 
 #[test]
+fn after_a_display_went_away_the_window_goes_where_the_region_is_seen() {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let monitor = |left: i32| crate::capture::Monitor {
+        bounds: Rect::new(left, 0, left + 1920, 1080),
+        primary: left == 0,
+    };
+    // Left and right edge of the window once it is where it was asked to go.
+    let settled = |editor: &mut Editor| {
+        while editor.window.take(WM_EDITOR_PLACE).is_some() {
+            editor.send(WM_EDITOR_PLACE, 0, 0);
+        }
+        let mut area = WIN_RECT::default();
+        unsafe { GetWindowRect(editor.window.0, &mut area) }.expect("the window is open");
+        (area.left, area.right)
+    };
+    let mut capture = CaptureBuffer::dummy(3840, 1080);
+    capture.monitors = vec![monitor(0), monitor(1920)];
+    let mut state = OverlayState::create_test_state(Rc::new(capture));
+    state.active_tool = ToolKind::Select;
+    let region = Rect::new(2000, 100, 2400, 500);
+    state.set_selection_active(region);
+    state.place_window(&[monitor(0)]);
+    let mut editor = Editor::new(state);
+    let window = editor.window.0;
+
+    // Without the region the window shows the screenshot from its beginning again.
+    editor.state.step_back(window);
+    assert_eq!(editor.state.committed_selection(), None);
+    assert_eq!(settled(&mut editor), (0, 3840));
+    editor.ctrl('Z');
+    assert_eq!(editor.state.committed_selection(), Some(region));
+    assert_eq!(settled(&mut editor), (-480, 3360));
+
+    // A new region is drawn where it is seen, so the window neither moves under the pointer nor
+    // afterwards.
+    editor.press((700, 100));
+    editor.move_to((1000, 400));
+    assert_eq!(settled(&mut editor), (-480, 3360));
+    editor.release((1000, 400));
+    assert_eq!(
+        editor.state.committed_selection(),
+        Some(Rect::new(700, 100, 1000, 400))
+    );
+    assert_eq!(settled(&mut editor), (-480, 3360));
+}
+
+#[test]
 fn a_display_change_leaves_the_editor_where_it_was_captured() {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_DISPLAYCHANGE};
     let mut editor = Editor::new(selecting());

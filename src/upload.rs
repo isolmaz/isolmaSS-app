@@ -7,6 +7,7 @@ use crate::cloudflare_setup::{
     self, Answer, CloudCredentials, Failure, LimitWarning, LinkTerms, MAX_UPLOAD_BYTES,
     RequestBody, UploadProgress,
 };
+use crate::pin::PinImage;
 use crate::save::save_buffer_to_image;
 use crate::settings::{SaveFormat, Settings};
 use serde::Deserialize;
@@ -144,6 +145,32 @@ impl Prepared {
     pub fn rescue(&self) -> Result<PathBuf, String> {
         self.save().inspect_err(|_| self.file.keep_for_the_sweep())
     }
+}
+
+/// Saves the image of a pin that goes away with the session as [`Prepared::rescue`] does that of
+/// a card. Returns the screenshot or, if the screenshots folder does not take it, the file that
+/// stays in the staging folder for a day.
+pub fn rescue_pin(image: &PinImage) -> Result<PathBuf, String> {
+    rescue_pin_within(&staging_directory(), image)
+}
+
+/// [`rescue_pin`] with `staging` as the staging folder.
+fn rescue_pin_within(staging: &Path, image: &PinImage) -> Result<PathBuf, String> {
+    let (file, _) = encode(
+        staging,
+        &image.pixels,
+        image.width,
+        image.height,
+        &Rect::new(0, 0, image.width, image.height),
+        image.format,
+        image.jpeg_quality,
+    )?;
+    let saved = crate::save::save_encoded(&file.path, &image.save_directory, image.format);
+    Ok(saved.unwrap_or_else(|error| {
+        crate::diagnostics::record("pin rescue", &error);
+        file.keep_for_the_sweep();
+        file.path.clone()
+    }))
 }
 
 #[derive(Deserialize)]
@@ -716,6 +743,37 @@ pub(crate) mod tests {
         let encoded = upload.path().to_owned();
         drop(upload);
         assert!(!encoded.exists(), "the saved copy replaces it");
+    }
+
+    #[test]
+    fn a_pin_is_rescued_into_the_screenshots_folder_or_stays_in_the_staging_one() {
+        let _state = crate::save::recent::isolated();
+        let dir = TempDir::new("upload_pin_rescue");
+        let staging = dir.path().join("staging");
+        let mut image = PinImage {
+            pixels: vec![200; 4 * 2 * 4],
+            width: 4,
+            height: 2,
+            origin: (0, 0),
+            format: SaveFormat::Jpeg,
+            jpeg_quality: 90,
+            save_directory: dir.path().join("shots"),
+        };
+        let saved = rescue_pin_within(&staging, &image).expect("a screenshot");
+        assert_eq!(saved.parent(), Some(image.save_directory.as_path()));
+        assert_eq!(saved.extension().unwrap(), "jpg");
+        assert!(saved.exists());
+        let staged = std::fs::read_dir(&staging).expect("the staging folder");
+        assert_eq!(staged.count(), 0, "the saved copy replaces it");
+
+        // The folder's name is taken by a file.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        image.save_directory = blocked.clone();
+        let kept = rescue_pin_within(&staging, &image).expect("a file for a day");
+        assert_eq!(kept.parent(), Some(staging.as_path()));
+        assert!(kept.exists());
+        assert!(rescue_pin_within(&blocked, &image).is_err());
     }
 
     #[test]

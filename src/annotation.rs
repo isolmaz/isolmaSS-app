@@ -1416,17 +1416,131 @@ pub fn snap_angle_45(start: (i32, i32), current: (i32, i32)) -> (i32, i32) {
     )
 }
 
+/// Whether the segment from `a` to `b` passes through `area` or touches its edge.
+fn segment_crosses(a: (f64, f64), b: (f64, f64), area: Rect) -> bool {
+    // The part of the segment, from 0 at `a` to 1 at `b`, that lies between the sides.
+    let mut part = (0.0_f64, 1.0_f64);
+    for (from, to, low, high) in [
+        (a.0, b.0, f64::from(area.left), f64::from(area.right)),
+        (a.1, b.1, f64::from(area.top), f64::from(area.bottom)),
+    ] {
+        let length = to - from;
+        if length == 0.0 {
+            if from < low || from > high {
+                return false;
+            }
+            continue;
+        }
+        let (one, other) = ((low - from) / length, (high - from) / length);
+        part = (part.0.max(one.min(other)), part.1.min(one.max(other)));
+    }
+    part.0 <= part.1
+}
+
+/// Whether the outline of the ellipse inscribed in `rect`, painted `reach` px to both sides, can
+/// touch `area`.
+fn ellipse_outline_crosses(rect: Rect, reach: i32, area: Rect) -> bool {
+    let radius_x = (f64::from(rect.width()) / 2.0).max(0.5);
+    let radius_y = (f64::from(rect.height()) / 2.0).max(0.5);
+    let centre_x = f64::from(rect.left + rect.right) / 2.0;
+    let centre_y = f64::from(rect.top + rect.bottom) / 2.0;
+    let (left, right) = (f64::from(area.left), f64::from(area.right));
+    let (top, bottom) = (f64::from(area.top), f64::from(area.bottom));
+    // How far out a point is: 0 in the centre, 1 on the outline.
+    let size = |dx: f64, dy: f64| (dx / radius_x).hypot(dy / radius_y);
+    let nearest = size(
+        centre_x.clamp(left, right) - centre_x,
+        centre_y.clamp(top, bottom) - centre_y,
+    );
+    let farthest = size(
+        (left - centre_x).abs().max((right - centre_x).abs()),
+        (top - centre_y).abs().max((bottom - centre_y).abs()),
+    );
+    // Scaling the ellipse by this share moves its outline by at least `reach` everywhere.
+    let band = f64::from(reach) / radius_x.min(radius_y);
+    nearest <= 1.0 + band && farthest >= 1.0 - band
+}
+
+/// Whether an annotation whose bounds meet `area` is painted on it, and not only around or beside
+/// it. In doubt it is: what a redaction hides must not come out from under it.
+fn paints_on(kind: &AnnotationKind, area: Rect) -> bool {
+    // For anti-aliasing and the half pixel by which strokes of an even width lie to one side.
+    const SPARE: i32 = 2;
+    let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let stroke = |a: (f64, f64), b: (f64, f64), reach: i32| {
+        segment_crosses(a, b, area.inflate(reach + SPARE, reach + SPARE))
+    };
+    let polyline = |points: &[(i32, i32)], reach: i32| {
+        points.len() < 2
+            || points
+                .windows(2)
+                .any(|pair| stroke(exact(pair[0]), exact(pair[1]), reach))
+    };
+    match kind {
+        AnnotationKind::Rectangle {
+            rect, thickness, ..
+        } => {
+            let inset = stroke_reach(*thickness) + SPARE;
+            rect.inflate(-inset, -inset).intersection(&area) != area
+        }
+        AnnotationKind::Ellipse {
+            rect, thickness, ..
+        } => ellipse_outline_crosses(*rect, stroke_reach(*thickness) + SPARE, area),
+        AnnotationKind::Arrow {
+            start,
+            end,
+            thickness,
+            ..
+        } => {
+            let reach = stroke_reach(*thickness);
+            let Some(arrow) = arrow_geometry(*start, *end, *thickness) else {
+                return stroke(exact(*start), exact(*end), reach);
+            };
+            let [tip, left, right] = arrow.head;
+            let edges = [(tip, left), (left, right), (right, tip)];
+            let area = area.inflate(SPARE, SPARE);
+            let corner = exact((area.left, area.top));
+            stroke(exact(*start), arrow.base, reach)
+                || edges
+                    .iter()
+                    .any(|&(from, to)| segment_crosses(from, to, area))
+                // Inside the head, where every edge passes on the same side.
+                || edges.iter().all(|&(from, to)| {
+                    (to.0 - from.0) * (corner.1 - from.1) > (to.1 - from.1) * (corner.0 - from.0)
+                })
+        }
+        AnnotationKind::Line {
+            start,
+            end,
+            thickness,
+            ..
+        } => stroke(exact(*start), exact(*end), stroke_reach(*thickness)),
+        AnnotationKind::Pen {
+            points, thickness, ..
+        } => polyline(points, stroke_reach(*thickness)),
+        // The marker radius of `bounds`.
+        AnnotationKind::Highlight {
+            points, thickness, ..
+        } => polyline(points, thickness.saturating_mul(2)),
+        AnnotationKind::Step { .. }
+        | AnnotationKind::Text { .. }
+        | AnnotationKind::Blur { .. }
+        | AnnotationKind::Redact { .. } => true,
+    }
+}
+
 /// The ids of the annotations that a blur or a redaction hides, if only in part. A redaction
 /// covers every annotation, a blur those that were added before it.
 pub fn covered_annotations(objects: &[AnnotationObject]) -> Vec<usize> {
     let is_covered = |at: usize, object: &AnnotationObject| {
         let bounds = object.bounds();
+        let hidden_by = |rect: &Rect| rect.intersects(&bounds) && paints_on(&object.kind, *rect);
         objects
             .iter()
             .enumerate()
             .any(|(above, cover)| match &cover.kind {
-                AnnotationKind::Redact { rect } => above != at && rect.intersects(&bounds),
-                AnnotationKind::Blur { rect, .. } => above > at && rect.intersects(&bounds),
+                AnnotationKind::Redact { rect } => above != at && hidden_by(rect),
+                AnnotationKind::Blur { rect, .. } => above > at && hidden_by(rect),
                 _ => false,
             })
     };
@@ -2241,6 +2355,66 @@ mod tests {
             [1],
             "the later ones are on top"
         );
+    }
+
+    /// Whether a redaction of `cover` covers a drawing of this kind.
+    fn is_covered_by(cover: Rect, kind: AnnotationKind) -> bool {
+        let redaction = AnnotationObject::new(2, redact_kind(cover));
+        !covered_annotations(&[object(kind), redaction]).is_empty()
+    }
+
+    #[test]
+    fn a_drawing_around_or_beside_a_redaction_is_not_covered() {
+        let cover = Rect::new(200, 200, 260, 240);
+        let diagonal = [(160, 230), (200, 270), (240, 310)];
+        for kind in [
+            // Hollow shapes with the box inside.
+            rectangle_kind(Rect::new(150, 150, 320, 300), 4),
+            ellipse_kind(Rect::new(100, 100, 360, 340), 4),
+            // The corner of the bounds is on the box, the stroke is not.
+            ellipse_kind(Rect::new(250, 230, 450, 430), 4),
+            arrow_kind(diagonal[0], diagonal[2], 4),
+            line_kind(diagonal[0], diagonal[2], 4),
+            pen_kind(&diagonal, 4),
+            highlight_kind(&diagonal, 4),
+            // `bounds` allows more than half the width of the stroke.
+            pen_kind(&[(190, 250), (270, 250)], 12),
+        ] {
+            let bounds = object(kind.clone()).bounds();
+            assert!(bounds.intersects(&cover), "{kind:?}");
+            assert!(!is_covered_by(cover, kind.clone()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_with_paint_on_a_redaction_is_covered() {
+        let cover = Rect::new(200, 200, 260, 240);
+        for kind in [
+            rectangle_kind(Rect::new(230, 150, 400, 300), 2),
+            // Only half the width of its stroke is on the box.
+            rectangle_kind(Rect::new(196, 196, 264, 244), 8),
+            rectangle_kind(Rect::new(210, 210, 214, 214), 4),
+            ellipse_kind(Rect::new(230, 150, 400, 300), 2),
+            ellipse_kind(Rect::new(210, 210, 210, 230), 2),
+            arrow_kind((160, 190), (300, 250), 2),
+            // One corner of the head.
+            arrow_kind((192, 100), (192, 220), 4),
+            // Too short for a head.
+            arrow_kind((210, 210), (211, 210), 2),
+            line_kind((160, 190), (300, 250), 2),
+            line_kind((230, 100), (230, 300), 2),
+            pen_kind(&[(100, 100), (100, 220), (300, 220)], 2),
+            pen_kind(&[(210, 210)], 2),
+            highlight_kind(&[(190, 250), (270, 250)], 12),
+            step_kind((230, 220), 12),
+        ] {
+            assert!(is_covered_by(cover, kind.clone()), "{kind:?}");
+        }
+        // A small box inside the head of a wide arrow, beside its shaft.
+        let in_the_head = Rect::new(418, 248, 424, 254);
+        let wide = arrow_kind((100, 220), (500, 220), 40);
+        assert!(is_covered_by(in_the_head, wide.clone()));
+        assert!(!is_covered_by(Rect::new(418, 274, 424, 280), wide));
     }
 
     #[test]

@@ -16,8 +16,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 mod window;
 pub use window::{
-    close_all, close_shown, focus_next, has_unsaved, save, saving, show, show_unsaved, shown_count,
-    wait_until_closed,
+    close_all, close_shown, end_session, focus_next, has_unsaved, save, saving, show, show_unsaved,
+    shown_count, wait_until_closed,
 };
 
 /// Zoom limits and the levels the wheel steps through, in percent.
@@ -40,6 +40,8 @@ pub struct PinImage {
     /// The format Save as offers first.
     pub format: SaveFormat,
     pub jpeg_quality: u8,
+    /// The screenshots folder of the settings the image was taken with.
+    pub save_directory: PathBuf,
 }
 
 impl PinImage {
@@ -644,6 +646,7 @@ mod tests {
             origin: (0, 0),
             format: SaveFormat::Png,
             jpeg_quality: 90,
+            save_directory: dir.path().to_owned(),
         };
         let jpeg = Destination::Chosen(dir.path().join("shot.jpg"));
         let path = image.save(&jpeg, SaveFormat::Jpeg).expect("a saved image");

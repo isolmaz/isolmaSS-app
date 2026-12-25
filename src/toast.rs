@@ -717,16 +717,22 @@ fn rescue(state: &mut State) {
     }
 }
 
-/// Windows is shutting down or the user is signing out, and the process ends when this
-/// returns. Windows tells one card after the other and may stop waiting at any time, so the
-/// first one makes the screenshots of all cards safe; then a running upload, or the
-/// withdrawal of a cancelled one, gets a limited time.
-fn end_session(hwnd: HWND) {
+/// Saves the screenshots of all cards that exist nowhere else, for the end of the session.
+pub fn rescue_cards() {
     for card in open_cards() {
         if let Some(state) = state_of(card) {
             rescue(state);
         }
     }
+}
+
+/// Windows is shutting down or the user is signing out, and the process ends when this
+/// returns. Windows tells one window after the other and may stop waiting at any time, so the
+/// first card or pin makes the screenshots of all of them safe; then a running upload, or the
+/// withdrawal of a cancelled one, gets a limited time.
+fn end_session(hwnd: HWND) {
+    rescue_cards();
+    crate::pin::end_session();
     let deadline = SESSION_DEADLINE.get().unwrap_or_else(|| {
         let deadline = Instant::now() + SESSION_END_WAIT;
         SESSION_DEADLINE.set(Some(deadline));
@@ -1616,7 +1622,7 @@ fn register() -> windows::core::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::settings::SaveFormat;
     use crate::settings::test_env::{TempDir, lock};
@@ -1660,10 +1666,15 @@ mod tests {
     static REQUESTS: Mutex<()> = Mutex::new(());
 
     /// A card behind a window that is never shown, and without an upload.
-    struct TestCard(TestDialog);
+    pub(crate) struct TestCard(TestDialog);
 
     impl TestCard {
-        fn open(prepared: Prepared) -> Self {
+        /// Tells the card that the session ends.
+        pub(crate) fn end_session(&self) {
+            end_session(self.0.window);
+        }
+
+        pub(crate) fn open(prepared: Prepared) -> Self {
             let dialog = TestDialog::new();
             let state = Box::into_raw(Box::new(State {
                 card: prepared.card(),

@@ -96,6 +96,9 @@ const WM_EDITOR_MENU: u32 = 0x8000 + 306;
 const WM_EDITOR_ACTIVATED: u32 = 0x8000 + 307;
 /// The displays changed; posted, so that Windows has moved the windows before it is handled.
 const WM_EDITOR_DISPLAYS: u32 = 0x8000 + 308;
+/// The window has to move to show the region; posted, because moving it sends it messages, which
+/// must not arrive while a handler has the state borrowed.
+const WM_EDITOR_PLACE: u32 = 0x8000 + 309;
 const WM_EDITOR_PIN: u32 = 0x8000 + 330;
 /// Asks for the password and the expiry of an upload; posted because the dialog has a message
 /// loop of its own.
@@ -908,6 +911,8 @@ pub struct OverlayState {
     /// How far the window is from the area it was captured from: (0, 0) unless the display with
     /// the region is gone.
     window_offset: (i32, i32),
+    /// The connected monitors; `None` until they change while the editor is open.
+    displays: Option<Vec<Monitor>>,
     mode: OverlayMode,
     drag_start: Option<(i32, i32)>,
     committed_selection: Option<Rect>,
@@ -1439,6 +1444,7 @@ impl OverlayState {
         Self {
             capture,
             window_offset: (0, 0),
+            displays: None,
             mode: OverlayMode::Hovering,
             drag_start: None,
             committed_selection: None,
@@ -1858,18 +1864,55 @@ impl OverlayState {
     }
 
     /// The area for the window now that `monitors` are connected: the one it was captured from,
-    /// or beside it when the region would be out of sight there. Without a region it needs no
-    /// other place: every capture holds the top-left corner of the primary display, and that is
-    /// where Windows has its origin.
+    /// or beside it when the region would be out of sight there.
     fn place_window(&mut self, monitors: &[Monitor]) -> Rect {
-        self.window_offset = self
+        self.displays = Some(monitors.to_vec());
+        self.window_offset = (0, 0);
+        self.window_offset = self.wanted_offset();
+        self.window_area()
+    }
+
+    /// The area for the window after the region was cleared, came back or changed; `None` when
+    /// the window can stay where it is.
+    fn place_again(&mut self) -> Option<Rect> {
+        let wanted = self.wanted_offset();
+        if wanted == self.window_offset {
+            return None;
+        }
+        self.window_offset = wanted;
+        Some(self.window_area())
+    }
+
+    /// The `window_offset` that the region needs on the connected displays: the present one while
+    /// it shows the region, and during a gesture, whose points are those of the window. Without a
+    /// region that is none: every capture holds the top-left corner of the primary display, and
+    /// that is where Windows has its origin.
+    fn wanted_offset(&self) -> (i32, i32) {
+        let Some(displays) = &self.displays else {
+            return self.window_offset;
+        };
+        if self.has_active_gesture() {
+            return self.window_offset;
+        }
+        let Some(region) = self
             .committed_selection
             .filter(|_| self.mode == OverlayMode::SelectionActive)
-            .map_or((0, 0), |region| {
-                let region = self.capture.screen_rect(region);
-                offset_onto_screen(region, &self.capture.monitors, monitors)
-            });
-        self.window_area()
+        else {
+            return (0, 0);
+        };
+        let captured = self.capture.screen_rect(region);
+        let (dx, dy) = self.window_offset;
+        let present = Rect::new(
+            captured.left + dx,
+            captured.top + dy,
+            captured.right + dx,
+            captured.bottom + dy,
+        );
+        let before = &self.capture.monitors;
+        if shown_pixels(displays, present) >= shown_pixels(before, captured) {
+            return self.window_offset;
+        }
+        offset_onto_screen(captured, before, displays)
     }
 
     /// The displays changed while the editor is open, and the window was put in its place. The
@@ -2343,11 +2386,15 @@ impl OverlayState {
     }
 
     /// Asks for a new frame. Which part of the window it changes is only known once it has been
-    /// composed, so nothing is invalidated here; `WM_PAINT` comes regardless.
+    /// composed, so nothing is invalidated here; `WM_PAINT` comes regardless. The region can have
+    /// been cleared or restored, so the window may belong elsewhere.
     fn redraw(&mut self, hwnd: HWND) {
         self.scene_dirty = true;
         unsafe {
             let _ = RedrawWindow(hwnd, None, HRGN::default(), RDW_INTERNALPAINT);
+        }
+        if self.wanted_offset() != self.window_offset {
+            post_request(hwnd, WM_EDITOR_PLACE);
         }
     }
 
@@ -2472,6 +2519,7 @@ impl OverlayState {
             origin: (window.left + placed.left, window.top + placed.top),
             format: self.settings.save_format,
             jpeg_quality: self.settings.jpeg_quality,
+            save_directory: self.settings.save_directory.clone(),
         })
     }
 
