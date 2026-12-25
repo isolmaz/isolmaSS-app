@@ -20,13 +20,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCSTR, PCWSTR, w};
 
-/// Pins the theme preference for one test and restores the follow-Windows default.
+/// Pins the theme preference for one test, without a contrast theme, and restores the
+/// follow-Windows default.
 pub(crate) struct ForcedTheme;
 
 impl ForcedTheme {
     pub(crate) fn new(preference: ThemePreference) -> Self {
         set_preference(preference);
+        CONTRAST.store(1, Ordering::Release);
         Self
+    }
+
+    /// The same with a contrast theme switched on; its colors are those of this Windows.
+    pub(crate) fn with_contrast(preference: ThemePreference) -> Self {
+        let forced = Self::new(preference);
+        CONTRAST.store(2, Ordering::Release);
+        forced
     }
 }
 
@@ -65,22 +74,15 @@ fn color_setting_change_matches_only_the_immersive_color_area() {
 // Tokens
 // ---------------------------------------------------------------------------
 
-fn luminance(color: COLORREF) -> f64 {
-    let channel = |value: u32| {
-        let value = f64::from(value & 0xff) / 255.0;
-        if value <= 0.03928 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(color.0) + 0.7152 * channel(color.0 >> 8) + 0.0722 * channel(color.0 >> 16)
-}
-
-/// WCAG contrast ratio between two colours.
-fn contrast(a: COLORREF, b: COLORREF) -> f64 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+#[test]
+fn contrast_ratios_follow_wcag() {
+    let (black, white) = (rgb(0x000000), rgb(0xFFFFFF));
+    assert!((contrast(black, white) - 21.0).abs() < 1e-9);
+    assert!((contrast(white, black) - 21.0).abs() < 1e-9);
+    assert!((contrast(white, white) - 1.0).abs() < 1e-9);
+    // The grey that WCAG tools give as the lightest one readable on white.
+    assert!(contrast(rgb(0x767676), white) >= 4.5);
+    assert!(contrast(rgb(0x777777), white) < 4.5);
 }
 
 const BOTH: [Theme; 2] = [Theme::Light, Theme::Dark];
@@ -110,6 +112,10 @@ fn text_and_accent_ink_stay_readable_on_every_surface_in_both_themes() {
         for fill in [tokens.accent, tokens.accent_hover, tokens.accent_pressed] {
             assert!(contrast(tokens.accent_text, fill) >= 4.5, "{theme:?}");
         }
+        assert!(
+            contrast(tokens.selection_text, tokens.selection) >= 4.5,
+            "{theme:?}"
+        );
         assert!(
             contrast(tokens.focus_inner, tokens.text) >= 7.0,
             "{theme:?}"
@@ -160,6 +166,188 @@ fn neutral_surfaces_are_distinct_and_the_themes_mirror_each_other() {
     assert!(luminance(light.page) > luminance(light.text));
     assert!(luminance(dark.page) < luminance(dark.text));
     assert!(luminance(light.page) > luminance(dark.page));
+}
+
+// ---------------------------------------------------------------------------
+// Contrast themes
+// ---------------------------------------------------------------------------
+
+/// A dark contrast theme, a light one, and one whose selection color works only as a background.
+fn contrast_themes() -> [SystemColors; 3] {
+    let dark = SystemColors {
+        window: rgb(0x202020),
+        window_text: rgb(0xFFFFFF),
+        highlight: rgb(0x8EE3F0),
+        highlight_text: rgb(0x263B50),
+        hot_light: rgb(0x75E9FC),
+        gray_text: rgb(0xA6A6A6),
+    };
+    let light = SystemColors {
+        window: rgb(0xFFFAEF),
+        window_text: rgb(0x3D3D3D),
+        highlight: rgb(0x903909),
+        highlight_text: rgb(0xFFF5E3),
+        hot_light: rgb(0x1C5E75),
+        gray_text: rgb(0x676767),
+    };
+    let dim_selection = SystemColors {
+        window: rgb(0x000000),
+        window_text: rgb(0xFFFF00),
+        highlight: rgb(0x0000FF),
+        highlight_text: rgb(0xFFFFFF),
+        hot_light: rgb(0x8080FF),
+        gray_text: rgb(0x00FF00),
+    };
+    [dark, light, dim_selection]
+}
+
+#[test]
+fn a_contrast_theme_keeps_every_text_readable_on_every_surface() {
+    for (index, colors) in contrast_themes().iter().enumerate() {
+        let tokens = contrast_tokens(colors);
+        for surface in [
+            tokens.page,
+            tokens.card,
+            tokens.control_fill,
+            tokens.control_hover,
+            tokens.subtle_hover,
+            tokens.subtle_pressed,
+            tokens.accent_tint,
+        ] {
+            for (name, ink) in [
+                ("text", tokens.text),
+                ("text_secondary", tokens.text_secondary),
+                ("text_disabled", tokens.text_disabled),
+                ("accent_ink", tokens.accent_ink),
+                ("critical", tokens.critical),
+                ("stroke", tokens.stroke),
+            ] {
+                let ratio = contrast(ink, surface);
+                assert!(ratio >= 4.5, "theme {index} {name}: {ratio:.2}");
+            }
+        }
+        for (ink, fill) in [
+            (tokens.accent_text, tokens.accent),
+            (tokens.accent_text, tokens.accent_hover),
+            (tokens.accent_text, tokens.accent_pressed),
+            (tokens.selection_text, tokens.selection),
+        ] {
+            assert!(contrast(ink, fill) >= 4.5, "theme {index}");
+        }
+        assert!(
+            contrast(tokens.focus_inner, tokens.text) >= 7.0,
+            "theme {index}: the two strokes of the focus visual differ"
+        );
+    }
+}
+
+#[test]
+fn a_contrast_theme_uses_only_the_colors_the_user_chose() {
+    for colors in contrast_themes() {
+        let tokens = contrast_tokens(&colors);
+        assert_eq!(tokens.card, colors.window);
+        assert_eq!(tokens.text, colors.window_text);
+        assert_eq!(tokens.text_disabled, colors.gray_text);
+        assert_eq!(
+            (tokens.accent, tokens.accent_text),
+            (colors.highlight, colors.highlight_text)
+        );
+        assert_eq!(
+            (tokens.selection, tokens.selection_text),
+            (colors.highlight, colors.highlight_text)
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_selection_color_is_not_used_as_ink() {
+    let [dark, light, dim_selection] = contrast_themes();
+    assert_eq!(contrast_tokens(&dark).accent_ink, dark.highlight);
+    assert_eq!(contrast_tokens(&light).accent_ink, light.highlight);
+    assert_eq!(
+        contrast_tokens(&dim_selection).accent_ink,
+        dim_selection.hot_light,
+        "the link color is the next choice"
+    );
+    let no_accent = SystemColors {
+        hot_light: rgb(0x0000C0),
+        ..dim_selection
+    };
+    assert_eq!(
+        contrast_tokens(&no_accent).accent_ink,
+        no_accent.window_text
+    );
+}
+
+#[test]
+fn a_contrast_theme_replaces_the_chosen_theme_while_it_is_on() {
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor};
+    let system = |index| COLORREF(unsafe { GetSysColor(index) });
+    for preference in [ThemePreference::Light, ThemePreference::Dark] {
+        let _state = ForcedTheme::with_contrast(preference);
+        assert_eq!(tokens().card, system(COLOR_WINDOW));
+        assert_eq!(tokens().text, system(COLOR_WINDOWTEXT));
+        assert!(!dark_controls(), "Windows styles the controls");
+
+        // Switched off again while the app runs.
+        CONTRAST.store(1, Ordering::Release);
+        assert_eq!(tokens().card, tokens_for(theme()).card);
+        assert_eq!(dark_controls(), preference == ThemePreference::Dark);
+    }
+}
+
+#[test]
+fn the_contrast_switch_and_the_text_size_are_read_once_until_windows_reports_a_change() {
+    let _state = ForcedTheme::new(ThemePreference::System);
+    invalidate_theme_cache();
+    let on = high_contrast();
+    assert_eq!(on, read_high_contrast());
+    assert_eq!(CONTRAST.load(Ordering::Acquire), if on { 2 } else { 1 });
+    let scale = text_scale();
+    assert_eq!(scale, text_size(ACCESSIBILITY_KEY));
+    assert_eq!(TEXT_SCALE.load(Ordering::Acquire), scale);
+
+    CONTRAST.store(2, Ordering::Release);
+    TEXT_SCALE.store(150, Ordering::Release);
+    assert!(high_contrast());
+    assert_eq!(text_scale(), 150);
+    assert_eq!(text_dpi(96, 480, 1920), 144);
+    invalidate_theme_cache();
+    assert_eq!(high_contrast(), on);
+    assert_eq!(text_scale(), scale);
+}
+
+// ---------------------------------------------------------------------------
+// Text size
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_text_size_is_read_in_percent_and_kept_in_the_range_of_windows() {
+    let key = TestKey::new("text-size");
+    assert_eq!(text_size(&key.0), 100, "the user never changed it");
+    for (stored, percent) in [(100, 100), (150, 150), (225, 225), (0, 100), (9_000, 225)] {
+        key.set_dword("TextScaleFactor", stored);
+        assert_eq!(text_size(&key.0), percent, "{stored}");
+    }
+}
+
+#[test]
+fn larger_text_enlarges_the_dialog_as_far_as_the_screen_is_wide() {
+    const WIDTH: i32 = 480;
+    assert_eq!(enlarged_dpi(96, 100, WIDTH, 1900), 96);
+    assert_eq!(enlarged_dpi(96, 150, WIDTH, 1900), 144);
+    assert_eq!(enlarged_dpi(144, 200, WIDTH, 1900), 288);
+    for (dpi, percent, room) in [(240, 225, 1900), (240, 150, 1900), (120, 225, 1000)] {
+        let enlarged = enlarged_dpi(dpi, percent, WIDTH, room);
+        assert!(enlarged > dpi, "{dpi}: larger text is not ignored");
+        assert!(
+            WIDTH * enlarged as i32 / 96 <= room,
+            "{dpi}: {enlarged} DPI does not fit"
+        );
+    }
+    // The display scale itself is never reduced, even when the screen is too narrow.
+    assert_eq!(enlarged_dpi(240, 225, WIDTH, 1000), 240);
+    assert_eq!(enlarged_dpi(96, 225, WIDTH, -5), 96);
 }
 
 #[test]
@@ -648,11 +836,16 @@ fn window_theme_sets_the_title_bar_backdrop_and_children() {
 
 #[test]
 fn window_theme_reports_attributes_dwm_rejects() {
-    DWM_DARK_LOGGED.store(false, Ordering::Relaxed);
-    DWM_BACKDROP_LOGGED.store(false, Ordering::Relaxed);
+    let flags = [
+        &DWM_DARK_LOGGED,
+        &DWM_BACKDROP_LOGGED,
+        &CONTROL_THEME_LOGGED,
+    ];
+    for flag in flags {
+        flag.store(false, Ordering::Relaxed);
+    }
     unsafe { apply_window_theme(HWND(0x1234 as *mut c_void), true, true) };
-    assert!(DWM_DARK_LOGGED.load(Ordering::Relaxed));
-    assert!(DWM_BACKDROP_LOGGED.load(Ordering::Relaxed));
-    DWM_DARK_LOGGED.store(false, Ordering::Relaxed);
-    DWM_BACKDROP_LOGGED.store(false, Ordering::Relaxed);
+    for flag in flags {
+        assert!(flag.swap(false, Ordering::Relaxed));
+    }
 }

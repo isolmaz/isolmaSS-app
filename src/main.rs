@@ -51,7 +51,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  isolmass                   Run tray daemon with configured capture shortcut");
     println!(
-        "  isolmass --fix-printscreen Apply registry fix to disable Windows Snipping Tool on PrtScn"
+        "  isolmass --fix-printscreen Turn off the Windows option that opens the Snipping Tool with PrintScreen"
     );
     println!("  isolmass --smoke-test      Run Windows behavior and package verification");
     println!("  isolmass --test-capture    Alias for --smoke-test");
@@ -307,6 +307,44 @@ fn capture(triggered: Instant, last_region: bool) {
     }
     tray::capture_finished();
 }
+
+/// Offers Start with Windows with a notification, which takes no focus and is shown only once.
+fn offer_startup(settings: &mut Settings) {
+    // Noted first: an offer that cannot be noted would come back after every capture.
+    match Settings::mark_startup_offered() {
+        Ok(()) => {
+            settings.startup_offered = true;
+            tray::show_startup_offer();
+        }
+        Err(error) => diagnostics::record("startup offer", &error.to_string()),
+    }
+}
+
+/// Asks the user who clicked the offer and switches Start with Windows on.
+fn confirm_startup(settings: &mut Settings) {
+    let title = i18n::t("Start with Windows");
+    if settings.start_with_windows
+        || !ui::confirm(
+            tray::window_handle(),
+            title,
+            i18n::t(
+                "Start isolmaSS whenever you sign in to Windows? You can switch this off in Settings › General.",
+            ),
+        )
+    {
+        return;
+    }
+    let mut latest = settings.clone();
+    latest.start_with_windows = true;
+    match settings_window::save_settings(&mut latest) {
+        Ok(()) => {
+            *settings = latest;
+            tray::refresh_preferences(settings);
+        }
+        Err(error) => ui::error(tray::window_handle(), title, &error),
+    }
+}
+
 /// Exercises the installed executable's normal startup dependencies before setup commits.
 fn run_health_check() -> Result<(), Box<dyn std::error::Error>> {
     let Some(instance) = instance::acquire()? else {
@@ -403,6 +441,10 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
     // Wakes this loop so that a scheduled update check starts without other input.
     const UPDATE_TIMER: usize = 42;
     const UPDATE_TICK_MS: u32 = 5 * 60_000;
+    // Offers Start with Windows this long after a screenshot was copied, saved or uploaded, when
+    // the messages about that are gone.
+    const OFFER_TIMER: usize = 45;
+    const OFFER_DELAY_MS: u32 = 15_000;
     if unsafe { SetTimer(tray::window_handle(), UPDATE_TIMER, UPDATE_TICK_MS, None) } == 0 {
         diagnostics::record("update", "Could not start the update schedule.");
     }
@@ -432,6 +474,19 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                 tray::end_countdown();
                 capture(triggered, last_region);
                 reload = true;
+            }
+        }
+        // The timer repeats while an upload or a delayed capture is under way.
+        if msg.message == WM_TIMER
+            && msg.wParam.0 == OFFER_TIMER
+            && !tray::capture_pending()
+            && !toast::upload_in_flight()
+        {
+            unsafe {
+                let _ = KillTimer(tray::window_handle(), OFFER_TIMER);
+            }
+            if settings.startup_offer_due() && !exit_requested {
+                offer_startup(&mut settings);
             }
         }
         for command in tray::take_commands() {
@@ -551,6 +606,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                         );
                     }
                 }
+                TrayCommand::OfferStartup => confirm_startup(&mut settings),
                 TrayCommand::Exit => {
                     unsafe {
                         let _ = KillTimer(tray::window_handle(), CAPTURE_TIMER);
@@ -584,6 +640,14 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                         &i18n::tf("The current settings are kept. {}", &[&error]),
                     );
                 }
+            }
+            // A further capture starts the delay again.
+            if settings.startup_offer_due()
+                && capture::last_region().is_some()
+                && unsafe { SetTimer(tray::window_handle(), OFFER_TIMER, OFFER_DELAY_MS, None) }
+                    == 0
+            {
+                diagnostics::record("startup offer", "Could not start the timer.");
             }
         }
         if running && !exit_requested {
@@ -679,14 +743,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "[isolmaSS] Applying Windows registry fix to suppress Snipping Tool on PrintScreen..."
                 );
-                if hotkey::disable_windows_snipping_tool_hotkey() {
+                if hotkey::set_windows_print_screen_option(false).is_ok() {
                     println!(
                         "[isolmaSS] SUCCESS: Set HKCU\\Control Panel\\Keyboard -> PrintScreenKeyForSnippingEnabled = 0."
                     );
                     println!(
-                        "[isolmaSS] Windows Snipping Tool is permanently disabled from capturing PrintScreen."
+                        "[isolmaSS] The Windows option that opens the Snipping Tool with PrintScreen is off. Settings > General switches it on again."
                     );
-                    println!("[isolmaSS] PrintScreen is now dedicated exclusively to isolmaSS.");
                 } else {
                     eprintln!(
                         "[isolmaSS] ERROR: Failed to update Windows registry value PrintScreenKeyForSnippingEnabled."

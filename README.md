@@ -90,7 +90,7 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 
 | Key | Action |
 |---|---|
-| PrintScreen | Capture (configurable, with optional delay) |
+| PrintScreen | Capture (configurable, with optional delay; [if the Snipping Tool opens instead](docs/GUIDE.md#settings)) |
 | V R E A L P T H N B M | Select, frame, ellipse, arrow, line, pen, text, highlighter, steps, blur, redact |
 | I | Pick a color from the capture and copy its hex code |
 | Ctrl+A | Select the whole monitor under the pointer |

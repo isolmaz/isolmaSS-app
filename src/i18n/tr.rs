@@ -249,6 +249,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Cloudflare anahtarları etkinleştirilemedi: {}",
     ),
     (
+        "Could not change the Windows setting",
+        "Windows ayarı değiştirilemedi",
+    ),
+    (
         "Could not check existing Worker names (HTTP {}).",
         "Mevcut Worker adları denetlenemedi (HTTP {}).",
     ),
@@ -338,9 +342,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Could not load the pinned update key: {}",
         "Sabitlenmiş güncelleme anahtarı yüklenemedi: {}",
     ),
+    ("Could not load the settings: {}", "Ayarlar yüklenemedi: {}"),
     (
         "Could not locate isolmaSS.exe: {}",
         "isolmaSS.exe bulunamadı: {}",
+    ),
+    (
+        "Could not lock the settings for writing: {}",
+        "Ayarlar yazmak için kilitlenemedi: {}",
     ),
     (
         "Could not open Cloudflare setup",
@@ -625,6 +634,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("JPEG quality", "JPEG kalitesi"),
     (
+        "Keep isolmaSS ready after a restart?",
+        "isolmaSS yeniden başlatmadan sonra da hazır olsun mu?",
+    ),
+    (
         "Keyboard hook could not be installed: {}",
         "Klavye kancası kurulamadı: {}",
     ),
@@ -716,6 +729,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "None of the authorized accounts give you Workers access. Connect again and pick an account where you can use Workers on the Cloudflare consent page; if it persists, make sure the app's OAuth client is public.",
         "İzin verilen hesapların hiçbirinde Workers yetkiniz yok. Cloudflare izin sayfasında Workers kullanabildiğiniz hesabı seçerek yeniden bağlanın; sorun sürerse uygulamanın OAuth istemcisinin herkese açık (public) olduğundan emin olun.",
     ),
+    (
+        "Not active: {} Capture from the tray icon, or save to try again.",
+        "Etkin değil: {} Bildirim alanı simgesinden yakalayın veya yeniden denemek için kaydedin.",
+    ),
+    (
+        "Not active: {} This session captures with {}. Save to try again.",
+        "Etkin değil: {} Bu oturumda {} ile yakalayabilirsiniz. Yeniden denemek için kaydedin.",
+    ),
     ("Not connected", "Bağlı değil"),
     (
         "Not connected · The screenshot stays on this computer.",
@@ -806,6 +827,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Settings", "Ayarlar"),
     (
+        "Settings cannot be saved because %APPDATA% is unavailable.",
+        "%APPDATA% kullanılamadığı için ayarlar kaydedilemiyor.",
+    ),
+    (
         "Settings could not be loaded because %APPDATA% is unavailable.",
         "%APPDATA% kullanılamadığı için ayarlar yüklenemedi.",
     ),
@@ -832,6 +857,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Skip this version", "Bu sürümü atla"),
     ("Snap to windows", "Pencerelere yapış"),
+    (
+        "Start isolmaSS whenever you sign in to Windows? You can switch this off in Settings › General.",
+        "Windows oturumunu her açtığınızda isolmaSS başlatılsın mı? Bunu Ayarlar › Genel bölümünden kapatabilirsiniz.",
+    ),
     ("Start with Windows", "Windows ile başlat"),
     ("Stop new uploads", "Yeni yüklemeleri durdur"),
     ("Stopped", "İşlem durdu"),
@@ -848,6 +877,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The Cloudflare address changed. Connect this computer again before uploading.",
         "Cloudflare adresi değişti. Yüklemeden önce bu bilgisayarı yeniden bağlayın.",
+    ),
+    (
+        "The Cloudflare address must be https:// and a host name, with nothing after it.",
+        "Cloudflare adresi yalnızca https:// ve bir sunucu adından oluşmalıdır.",
     ),
     (
         "The Cloudflare address, keys or image password is invalid.",
@@ -910,6 +943,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Görüntü kodlanamadı (GDI+ durumu {}).",
     ),
     (
+        "The JPEG quality must be between 1 and 100.",
+        "JPEG kalitesi 1 ile 100 arasında olmalıdır.",
+    ),
+    (
+        "The Windows option that opens the Snipping Tool with PrintScreen is off.",
+        "Windows'un PrintScreen ile Ekran Alıntısı Aracı'nı açan seçeneği kapalı.",
+    ),
+    (
         "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online.",
         "Worker hesabınıza kuruldu ve bu bilgisayarla eşleştirildi. workers.dev adresinin etkinleşmesi birkaç dakika sürebilir.",
     ),
@@ -942,6 +983,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Geçerli ayarlar korunuyor. {}",
     ),
     (
+        "The delay must not exceed 5 seconds.",
+        "Gecikme 5 saniyeyi aşmamalıdır.",
+    ),
+    (
         "The downloaded installer does not match its signed SHA-256 digest.",
         "İndirilen kurulum dosyası imzalı SHA-256 özetiyle eşleşmiyor.",
     ),
@@ -972,6 +1017,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The key file has no folder.",
         "Anahtar dosyasının klasörü yok.",
+    ),
+    (
+        "The line width must be between 1 and 64 pixels.",
+        "Çizgi kalınlığı 1 ile 64 piksel arasında olmalıdır.",
     ),
     (
         "The link could not be opened in the browser.",
@@ -1022,6 +1071,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Sürüm etiketi geçerli bir sürüm numarası değil.",
     ),
     (
+        "The remembered update version is not valid.",
+        "Kayıtlı güncelleme sürümü geçerli değil.",
+    ),
+    (
         "The required permissions were not granted on the Cloudflare consent screen ({}). Connect again and approve all permissions.",
         "Cloudflare izin ekranında gerekli izinler verilmedi ({}). Yeniden bağlanıp tüm izinleri onaylayın.",
     ),
@@ -1050,8 +1103,28 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Ekran görüntüsü seçimi boş veya geçersiz.",
     ),
     (
+        "The screenshots folder is a file. Choose a folder.",
+        "Ekran görüntüleri klasörü olarak bir dosya seçilmiş. Bir klasör seçin.",
+    ),
+    (
+        "The screenshots folder must be a full path that starts with a drive or a network share.",
+        "Ekran görüntüleri klasörü, bir sürücü veya ağ paylaşımıyla başlayan tam bir yol olmalıdır.",
+    ),
+    (
         "The selection changed meanwhile. Run the redaction again.",
         "Bu sırada seçim değişti. Karartmayı yeniden çalıştırın.",
+    ),
+    (
+        "The settings file is damaged ({}) and could not be backed up: {}",
+        "Ayarlar dosyası bozuk ({}) ve yedeklenemedi: {}",
+    ),
+    (
+        "The settings file is damaged. A copy is at {}, but resetting the settings failed: {}",
+        "Ayarlar dosyası bozuk. Bir kopyası {} konumunda, ancak ayarlar sıfırlanamadı: {}",
+    ),
+    (
+        "The settings file is larger than 64 KiB.",
+        "Ayarlar dosyası 64 KiB sınırını aşıyor.",
     ),
     (
         "The shortcut '{}' could not be registered: {}",
@@ -1060,6 +1133,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The shortcut '{}' is already registered by Windows or another application.",
         "'{}' kısayolu Windows veya başka bir uygulama tarafından zaten kullanılıyor.",
+    ),
+    (
+        "The shortcut is not supported. Record another one.",
+        "Bu kısayol desteklenmiyor. Başka bir kısayol atayın.",
     ),
     (
         "The signed installer is ready. Save or close Settings; isolmaSS will install and reopen.",
@@ -1154,6 +1231,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Tools", "Araçlar"),
     ("Total storage (MB)", "Toplam depolama alanı (MB)"),
     ("Try again", "Tekrar dene"),
+    ("Turn off in Windows", "Windows'ta kapat"),
+    ("Turn on in Windows", "Windows'ta aç"),
     ("Undo", "Geri al"),
     (
         "Unexpected release information URL.",
@@ -1348,8 +1427,16 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "{} Bildirim alanı simgesinden yakalayın veya Ayarlar'dan başka bir kısayol seçin.",
     ),
     (
+        "{} Startup restoration also failed: {}",
+        "{} Başlangıç kaydı da geri yüklenemedi: {}",
+    ),
+    (
         "{} Your computer could not resolve {}. Try again in a few seconds; if it persists, check the DNS servers of your network adapter (especially unreachable IPv6 DNS addresses).",
         "{} Bilgisayarınız {} adresini çözemedi. Birkaç saniye sonra tekrar deneyin; sürerse ağ bağdaştırıcınızdaki DNS sunucularını (özellikle erişilemeyen IPv6 DNS adreslerini) denetleyin.",
+    ),
+    (
+        "{} also types a character, and no app receives that character while the shortcut is active. Record a shortcut with Ctrl, Alt or Win.",
+        "{} aynı zamanda bir karakter yazar ve kısayol etkinken bu karakter hiçbir uygulamaya ulaşmaz. Ctrl, Alt veya Win içeren bir kısayol atayın.",
     ),
     ("{} image", "{} görüntüsü"),
     (
@@ -1382,6 +1469,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Yükleme tamamlandıktan sonra isolmaSS sonlanacak.",
     ),
     ("Windows language", "Windows dili"),
+    (
+        "Windows opens its Snipping Tool with PrintScreen too. It can come up instead of isolmaSS, mainly over apps that run as administrator.",
+        "Windows da PrintScreen ile kendi Ekran Alıntısı Aracı'nı açar. Özellikle yönetici olarak çalışan uygulamaların üzerinde isolmaSS yerine o açılabilir.",
+    ),
     (
         "Applies at once. Cancel restores the previous language.",
         "Hemen uygulanır. İptal önceki dili geri getirir.",
@@ -1483,8 +1574,16 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Seçenekler için buraya tıklayın veya daha sonra bildirim alanı menüsünden Güncellemeleri denetle'yi seçin.",
     ),
     (
+        "Click here to start it with Windows. Settings › General offers it at any time.",
+        "Windows ile başlatmak için buraya tıklayın. Bu seçenek Ayarlar › Genel bölümünde her zaman var.",
+    ),
+    (
         "This portable copy does not update itself. The download page has the new portable ZIP and the release notes.",
         "Bu taşınabilir kopya kendini güncellemez. Yeni taşınabilir ZIP ve sürüm notları indirme sayfasındadır.",
+    ),
+    (
+        "This shortcut is not active. Save to start it; until then, capture from the tray icon.",
+        "Bu kısayol etkin değil. Etkinleştirmek için kaydedin; o zamana kadar bildirim alanı simgesinden yakalayın.",
     ),
     ("Open download page", "İndirme sayfasını aç"),
     ("Release notes", "Sürüm notları"),

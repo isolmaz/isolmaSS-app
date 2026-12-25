@@ -8,6 +8,9 @@ use windows::Win32::Foundation::{
     BOOL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{
     _LI_METRIC, LIM_LARGE, LIM_SMALL, LoadIconMetric, LoadIconWithScaleDown,
@@ -46,6 +49,8 @@ pub enum TrayCommand {
     /// Opens the folder of this file with the file selected.
     ShowInFolder(PathBuf),
     OpenFolder,
+    /// Asks whether to start with Windows.
+    OfferStartup,
     Exit,
 }
 
@@ -453,6 +458,12 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+            if crate::hotkey::hook_needs_renewal(msg, wparam.0) {
+                crate::hotkey::refresh_listener();
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
             queue_command(TrayCommand::Exit);
             if crate::hotkey::is_overlay_active()
@@ -494,6 +505,7 @@ fn follow_notification() {
     match rules::notice_clicked() {
         Some(NoticeAction::ShowFile(path)) => queue_command(TrayCommand::ShowInFolder(path)),
         Some(NoticeAction::OfferUpdate(update)) => crate::updater::offer(update),
+        Some(NoticeAction::OfferStartup) => queue_command(TrayCommand::OfferStartup),
         None => {}
     }
 }
@@ -653,6 +665,11 @@ impl TrayManager {
         TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         ICON_FAILURES.store(0, Ordering::Release);
         ensure_tray_icon(hwnd);
+        // Reports the unlocking of the session, after which the keyboard hook is renewed.
+        if let Err(error) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
+        {
+            crate::diagnostics::record("session changes", &error.to_string());
+        }
         Ok(Self { hwnd })
     }
 }
@@ -661,6 +678,7 @@ impl Drop for TrayManager {
     fn drop(&mut self) {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon_identity(self.hwnd));
+            let _ = WTSUnRegisterSessionNotification(self.hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
         ICON_SHOWN.store(false, Ordering::Release);
@@ -732,6 +750,18 @@ pub fn show_update_offer(update: UpdateInfo) -> bool {
         false,
         Some(NoticeAction::OfferUpdate(update)),
     )
+}
+
+/// Offers to start with Windows; a click asks for the decision.
+pub fn show_startup_offer() {
+    notify(
+        crate::i18n::t("Keep isolmaSS ready after a restart?"),
+        crate::i18n::t(
+            "Click here to start it with Windows. Settings › General offers it at any time.",
+        ),
+        false,
+        Some(NoticeAction::OfferStartup),
+    );
 }
 
 fn notify(title: &str, message: &str, user_requested: bool, action: Option<NoticeAction>) -> bool {
@@ -820,6 +850,15 @@ mod tests {
         follow_notification();
         follow_notification();
         assert_eq!(take_commands(), [TrayCommand::ShowInFolder(path)]);
+    }
+
+    #[test]
+    fn a_click_on_the_startup_offer_only_asks() {
+        let _serial = lock(&TEST_STATE);
+        take_commands();
+        rules::notice_shown(Some(NoticeAction::OfferStartup));
+        follow_notification();
+        assert_eq!(take_commands(), [TrayCommand::OfferStartup]);
     }
 
     #[test]

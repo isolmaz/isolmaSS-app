@@ -4,10 +4,12 @@
 //! shortcuts are parsed and matched, is decided in the parent module.
 use super::{
     HOOK_STATE, HOTKEY_ID, HookState, HotkeyConfig, ListenerError, OVERLAY_ACTIVE, OVERLAY_HWND,
-    OVERLAY_IME_COMPOSING, OVERLAY_LOCAL_HOOK, OVERLAY_TEXT_EDITING, SNAPSHOT_HANDLED, TARGET_MODS,
-    TARGET_VK, low_level_keyboard_proc, overlay_opened, trigger_capture, trigger_instant,
+    OVERLAY_IME_COMPOSING, OVERLAY_LOCAL_HOOK, OVERLAY_TEXT_EDITING, RECORDED_KEY,
+    SNAPSHOT_HANDLED, TARGET_MODS, TARGET_VK, forget_held_keys, listener_started, listener_stopped,
+    low_level_keyboard_proc, overlay_opened, set_recording_window, trigger_capture,
+    trigger_instant,
 };
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -19,14 +21,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, HHOOK, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_QUIT,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_QUIT,
 };
 
-/// Disables the Windows Snipping Tool from intercepting the PrintScreen key
-/// by setting HKCU\Control Panel\Keyboard -> PrintScreenKeyForSnippingEnabled = 0 (REG_DWORD).
-pub fn disable_windows_snipping_tool_hotkey() -> bool {
+/// Asks the listener thread to install its keyboard hook again.
+const WM_RENEW_HOOK: u32 = WM_APP + 140;
+/// The thread of the running listener, 0 for none.
+static LISTENER_THREAD: AtomicU32 = AtomicU32::new(0);
+/// The hook that only serves shortcut recording, 0 for none.
+static RECORDING_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+/// Switches the Windows option that opens the Snipping Tool with PrintScreen:
+/// HKCU\Control Panel\Keyboard -> PrintScreenKeyForSnippingEnabled (REG_DWORD, 1 = on).
+pub fn set_windows_print_screen_option(enabled: bool) -> windows::core::Result<()> {
     use windows::Win32::System::Registry::*;
-    let value = 0u32;
+    let value = u32::from(enabled);
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -36,7 +45,58 @@ pub fn disable_windows_snipping_tool_hotkey() -> bool {
             Some((&value as *const u32).cast()),
             4,
         )
-        .is_ok()
+        .ok()
+    }
+}
+
+/// Installs the low-level keyboard hook on the calling thread, which has to pump messages.
+fn install_hook() -> windows::core::Result<HHOOK> {
+    unsafe {
+        let instance =
+            GetModuleHandleW(None).map_or_else(|_| HINSTANCE::default(), HINSTANCE::from);
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), instance, 0)
+    }
+}
+
+/// Renews the listener's keyboard hook (see [`super::hook_needs_renewal`]) and tries again to
+/// register a PrintScreen shortcut that Windows held.
+pub fn refresh_listener() {
+    let thread = LISTENER_THREAD.load(Ordering::SeqCst);
+    if thread != 0
+        && let Err(error) =
+            unsafe { PostThreadMessageW(thread, WM_RENEW_HOOK, WPARAM(0), LPARAM(0)) }
+    {
+        crate::diagnostics::record("hotkey", &error.to_string());
+    }
+}
+
+/// Starts recording a shortcut in `window`. Only a hook sees PrintScreen and the shortcuts of other
+/// programs; when neither the listener nor the editor has one, it is installed until
+/// [`finish_recording`].
+pub fn start_recording(window: HWND) {
+    RECORDED_KEY.store(0, Ordering::SeqCst);
+    let hooked = super::hook_state().is_some()
+        || OVERLAY_LOCAL_HOOK.load(Ordering::SeqCst) != 0
+        || RECORDING_HOOK.load(Ordering::SeqCst) != 0;
+    if !hooked {
+        match install_hook() {
+            Ok(hook) => RECORDING_HOOK.store(hook.0 as isize, Ordering::SeqCst),
+            // Plain key messages still record what no other program takes.
+            Err(error) => crate::diagnostics::record("hotkey", &error.to_string()),
+        }
+    }
+    set_recording_window(Some(window));
+}
+
+/// Ends recording for good, when the window that records goes away.
+pub fn finish_recording() {
+    set_recording_window(None);
+    RECORDED_KEY.store(0, Ordering::SeqCst);
+    let hook = RECORDING_HOOK.swap(0, Ordering::SeqCst);
+    if hook != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(hook as *mut _));
+        }
     }
 }
 
@@ -53,16 +113,7 @@ pub fn register_overlay(hwnd: HWND) -> windows::core::Result<()> {
         .is_some();
 
     if !has_hook {
-        let hinstance = unsafe {
-            GetModuleHandleW(None)
-                .ok()
-                .map(|h| HINSTANCE(h.0))
-                .unwrap_or_default()
-        };
-        let hook_handle: windows::core::Result<HHOOK> = unsafe {
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
-        };
-        let hook = match hook_handle {
+        let hook = match install_hook() {
             Ok(hook) => hook,
             Err(error) => {
                 unregister_overlay();
@@ -91,8 +142,25 @@ pub fn unregister_overlay() {
 
 /// Active hotkey handle with thread cleanup and hook removal on Drop.
 struct ListenerResources(HHOOK);
+
+impl ListenerResources {
+    /// Puts a new hook in place before the old one, which Windows may have dropped, goes.
+    fn renew(&mut self) {
+        match install_hook() {
+            Ok(hook) => {
+                let old = std::mem::replace(&mut self.0, hook);
+                let _ = unsafe { UnhookWindowsHookEx(old) };
+                forget_held_keys();
+            }
+            Err(error) => crate::diagnostics::record("hotkey", &error.to_string()),
+        }
+    }
+}
+
 impl Drop for ListenerResources {
     fn drop(&mut self) {
+        LISTENER_THREAD.store(0, Ordering::SeqCst);
+        listener_stopped();
         unsafe {
             let _ = UnhookWindowsHookEx(self.0);
             let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID);
@@ -149,6 +217,27 @@ impl Drop for HotkeyHandle {
 /// Starts the global hotkey listener on a dedicated Win32 message-loop thread.
 /// Returns a Receiver for hotkey trigger events and a HotkeyHandle that unregisters on drop.
 pub fn start_hotkey_listener(
+    config: HotkeyConfig,
+) -> Result<(Receiver<Instant>, HotkeyHandle), ListenerError> {
+    let started = listen(config.clone());
+    listener_started(config, started.as_ref().err().cloned());
+    started
+}
+
+/// Registers `requested_config` with the system, as the hook alone does not get keys that are
+/// pressed while a window with administrator rights is in front.
+fn register(requested_config: &HotkeyConfig) -> windows::core::Result<()> {
+    unsafe {
+        RegisterHotKey(
+            HWND::default(),
+            HOTKEY_ID,
+            HOT_KEY_MODIFIERS(requested_config.modifiers),
+            requested_config.vk,
+        )
+    }
+}
+
+fn listen(
     requested_config: HotkeyConfig,
 ) -> Result<(Receiver<Instant>, HotkeyHandle), ListenerError> {
     let (event_tx, event_rx) = sync_channel::<Instant>(1);
@@ -196,18 +285,7 @@ pub fn start_hotkey_listener(
         TARGET_MODS.store(requested_config.modifiers, Ordering::SeqCst);
         SNAPSHOT_HANDLED.store(false, Ordering::SeqCst);
 
-        let hinstance = unsafe {
-            GetModuleHandleW(None)
-                .ok()
-                .map(|h| HINSTANCE(h.0))
-                .unwrap_or_default()
-        };
-
-        let hook_handle: windows::core::Result<HHOOK> = unsafe {
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
-        };
-
-        let hook = match hook_handle {
+        let hook = match install_hook() {
             Ok(hook) => hook,
             Err(error) => {
                 TARGET_VK.store(0, Ordering::SeqCst);
@@ -222,53 +300,31 @@ pub fn start_hotkey_listener(
                 return;
             }
         };
-        let _resources = ListenerResources(hook);
+        let mut resources = ListenerResources(hook);
 
-        let active_desc = if is_snapshot {
-            // Low-level hook is primary for PrintScreen.
-            // Attempt RegisterHotKey as well:
-            let reg_ok = unsafe {
-                RegisterHotKey(
-                    HWND::default(),
-                    HOTKEY_ID,
-                    HOT_KEY_MODIFIERS(requested_config.modifiers),
-                    requested_config.vk,
-                )
-            }
-            .is_ok();
-
-            if !reg_ok {
+        let mut registered = match register(&requested_config) {
+            Ok(()) => true,
+            // The low-level hook is primary for PrintScreen: it intercepts VK_SNAPSHOT and
+            // consumes it, so no fallback is needed.
+            Err(_) if is_snapshot => {
                 crate::diagnostics::record(
                     "hotkey",
-                    &format!(
-                        "RegisterHotKey for '{}' held by OS; WH_KEYBOARD_LL hook active, Snipping Tool suppressed.",
-                        requested_config.description
-                    ),
+                    "Windows or another program holds PrintScreen; the keyboard hook serves it.",
                 );
+                false
             }
-            // Do not switch to fallback: WH_KEYBOARD_LL intercepts VK_SNAPSHOT and consumes it!
-            requested_config.description.clone()
-        } else {
-            // Non-snapshot key: RegisterHotKey is primary
-            let registered = unsafe {
-                RegisterHotKey(
-                    HWND::default(),
-                    HOTKEY_ID,
-                    HOT_KEY_MODIFIERS(requested_config.modifiers),
-                    requested_config.vk,
-                )
-            };
-            if let Err(error) = registered {
+            // For any other key RegisterHotKey is primary.
+            Err(error) => {
                 let _ = ready_tx.send(Err(ListenerError::from_registration(
                     &requested_config.description,
                     &error,
                 )));
                 return;
             }
-            requested_config.description.clone()
         };
 
-        let _ = ready_tx.send(Ok((thread_id, active_desc)));
+        LISTENER_THREAD.store(thread_id, Ordering::SeqCst);
+        let _ = ready_tx.send(Ok((thread_id, requested_config.description.clone())));
 
         // Wait on shutdown and input together: no polling or detached listener on a lost quit message.
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -300,6 +356,11 @@ pub fn start_hotkey_listener(
                 }
                 if msg.message == WM_HOTKEY {
                     trigger_capture(&event_tx, trigger_instant(msg.time));
+                }
+                if msg.message == WM_RENEW_HOOK {
+                    resources.renew();
+                    // The option of Windows that held PrintScreen can be off by now.
+                    registered = registered || register(&requested_config).is_ok();
                 }
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);

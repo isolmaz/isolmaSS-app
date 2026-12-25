@@ -3,11 +3,12 @@
 //! typography follow Windows 11 Fluent; the accent is the isolmaSS brand
 //! amber (with its ink).
 //!
-//! The light/dark choice follows Windows unless the user picks one; the
-//! system theme is read from the registry once and cached until
-//! [`invalidate_theme_cache`] runs (window procs call it from `WM_SETTINGCHANGE`).
+//! The light/dark choice follows Windows unless the user picks one. A Windows
+//! contrast theme replaces both with its own colors. These system settings and
+//! the text size are read once and cached until [`invalidate_theme_cache`] runs
+//! (window procs call it from `WM_SETTINGCHANGE`).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
 
 /// Current system theme, derived from `AppsUseLightTheme`.
@@ -215,6 +216,9 @@ pub struct Tokens {
     /// Ghost and toolbar buttons under the pointer, and while pressed.
     pub subtle_hover: COLORREF,
     pub subtle_pressed: COLORREF,
+    /// Background and text of the selected item in a list.
+    pub selection: COLORREF,
+    pub selection_text: COLORREF,
     /// Failure text and glyphs on `page`/`card`.
     pub critical: COLORREF,
     /// Inner stroke of the focus visual; contrasts with `text`, the outer stroke.
@@ -241,6 +245,10 @@ const ACCENT_PRESSED: COLORREF = rgb(0xD98A06);
 
 // Cached theme: 0 = unread, 1 = light, 2 = dark.
 static THEME: AtomicU8 = AtomicU8::new(0);
+// Cached contrast theme switch: 0 = unread, 1 = off, 2 = on.
+static CONTRAST: AtomicU8 = AtomicU8::new(0);
+// Cached text size in percent; 0 = unread.
+static TEXT_SCALE: AtomicU32 = AtomicU32::new(0);
 static REGISTRY_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 // One-shot diagnostics flags for the backdrop/DWM helpers below.
 static BACKDROP_CHECK_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -306,7 +314,16 @@ pub fn theme() -> Theme {
 
 /// The full token set for the current theme.
 pub fn tokens() -> Tokens {
-    tokens_for(theme())
+    if high_contrast() {
+        contrast_tokens(&SystemColors::read())
+    } else {
+        tokens_for(theme())
+    }
+}
+
+/// Whether native controls take their dark style. A contrast theme brings its own controls.
+pub fn dark_controls() -> bool {
+    !high_contrast() && theme() == Theme::Dark
 }
 
 /// The full token set for an explicit theme (used by paint code that must
@@ -331,6 +348,8 @@ pub const fn tokens_for(theme: Theme) -> Tokens {
             control_hover: rgb(0xF9F9F9),
             subtle_hover: rgb(0xF0F0F0),
             subtle_pressed: rgb(0xEAEAEA),
+            selection: rgb(0xF0F0F0),
+            selection_text: rgb(0x1A1A1A),
             critical: rgb(0xC42B1C),
             focus_inner: rgb(0xFFFFFF),
         },
@@ -351,10 +370,172 @@ pub const fn tokens_for(theme: Theme) -> Tokens {
             control_hover: rgb(0x323232),
             subtle_hover: rgb(0x383838),
             subtle_pressed: rgb(0x333333),
+            selection: rgb(0x383838),
+            selection_text: rgb(0xFFFFFF),
             critical: rgb(0xFF99A4),
             focus_inner: rgb(0x1A1A1A),
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Contrast themes (Windows Settings › Accessibility).
+// ---------------------------------------------------------------------------
+
+/// Whether a Windows contrast theme is on.
+fn high_contrast() -> bool {
+    match CONTRAST.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = read_high_contrast();
+            CONTRAST.store(if on { 2 } else { 1 }, Ordering::Release);
+            on
+        }
+    }
+}
+
+fn read_high_contrast() -> bool {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut info = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cbSize,
+            Some((&raw mut info).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_ok() && info.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+/// The Windows colors that a contrast theme sets.
+#[derive(Clone, Copy)]
+struct SystemColors {
+    window: COLORREF,
+    window_text: COLORREF,
+    highlight: COLORREF,
+    highlight_text: COLORREF,
+    hot_light: COLORREF,
+    gray_text: COLORREF,
+}
+
+impl SystemColors {
+    fn read() -> Self {
+        use windows::Win32::Graphics::Gdi::{
+            COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
+            COLOR_WINDOWTEXT, GetSysColor,
+        };
+        let color = |index| COLORREF(unsafe { GetSysColor(index) });
+        Self {
+            window: color(COLOR_WINDOW),
+            window_text: color(COLOR_WINDOWTEXT),
+            highlight: color(COLOR_HIGHLIGHT),
+            highlight_text: color(COLOR_HIGHLIGHTTEXT),
+            hot_light: color(COLOR_HOTLIGHT),
+            gray_text: color(COLOR_GRAYTEXT),
+        }
+    }
+}
+
+/// The contrast ratio that WCAG asks of text.
+const TEXT_CONTRAST: f64 = 4.5;
+
+/// Relative luminance of a color as WCAG defines it: 0 for black, 1 for white.
+fn luminance(color: COLORREF) -> f64 {
+    let channel = |value: u32| {
+        let value = f64::from(value & 0xff) / 255.0;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.0) + 0.7152 * channel(color.0 >> 8) + 0.0722 * channel(color.0 >> 16)
+}
+
+/// WCAG contrast ratio between two colors, from 1 to 21.
+fn contrast(a: COLORREF, b: COLORREF) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The token set of a contrast theme: every surface is the window color, every text and outline
+/// its text color, and selected or primary surfaces are the theme's selection pair.
+fn contrast_tokens(colors: &SystemColors) -> Tokens {
+    // A theme guarantees that its selection color is readable behind the selection text, not that
+    // it can be read on the window itself.
+    let ink = [colors.highlight, colors.hot_light]
+        .into_iter()
+        .find(|ink| contrast(*ink, colors.window) >= TEXT_CONTRAST)
+        .unwrap_or(colors.window_text);
+    Tokens {
+        page: colors.window,
+        card: colors.window,
+        stroke: colors.window_text,
+        text: colors.window_text,
+        text_secondary: colors.window_text,
+        text_disabled: colors.gray_text,
+        accent: colors.highlight,
+        accent_hover: colors.highlight,
+        accent_pressed: colors.highlight,
+        accent_text: colors.highlight_text,
+        accent_ink: ink,
+        accent_tint: colors.window,
+        control_fill: colors.window,
+        control_hover: colors.window,
+        subtle_hover: colors.window,
+        subtle_pressed: colors.window,
+        selection: colors.highlight,
+        selection_text: colors.highlight_text,
+        critical: colors.window_text,
+        focus_inner: colors.window,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text size (Windows Settings › Accessibility).
+// ---------------------------------------------------------------------------
+
+/// Where Windows keeps its text size setting, under `HKEY_CURRENT_USER`.
+const ACCESSIBILITY_KEY: &str = r"Software\Microsoft\Accessibility";
+
+/// Reads the text size in percent under `subkey`: 100 when it is missing, and never outside the
+/// range that Windows offers.
+fn text_size(subkey: &str) -> u32 {
+    read_dword(subkey, "TextScaleFactor")
+        .unwrap_or(100)
+        .clamp(100, 225)
+}
+
+/// The Windows text size in percent.
+fn text_scale() -> u32 {
+    match TEXT_SCALE.load(Ordering::Acquire) {
+        0 => {
+            let scale = text_size(ACCESSIBILITY_KEY);
+            TEXT_SCALE.store(scale, Ordering::Release);
+            scale
+        }
+        known => known,
+    }
+}
+
+/// The DPI at which a dialog lays itself out and draws, so that text and everything around it
+/// follow the Windows text size: `dpi` enlarged by it, but only as far as a dialog of `width`
+/// design pixels still fits into `room` device pixels.
+pub fn text_dpi(dpi: u32, width: i32, room: i32) -> u32 {
+    enlarged_dpi(dpi, text_scale(), width, room)
+}
+
+fn enlarged_dpi(dpi: u32, percent: u32, width: i32, room: i32) -> u32 {
+    let widest = (room.max(0) * 96 / width) as u32;
+    (dpi * percent / 100).min(widest).max(dpi)
 }
 
 // ---------------------------------------------------------------------------
@@ -480,12 +661,14 @@ pub const RADIUS_CONTROL: i32 = 4;
 pub const RADIUS_OVERLAY: i32 = 8;
 
 // ---------------------------------------------------------------------------
-// Cache control — live theme flips.
+// Cache control — live theme, contrast and text size changes.
 // ---------------------------------------------------------------------------
 
-/// Drops the theme cache so the next read hits the registry.
+/// Drops the cached system settings so the next read asks Windows again.
 pub fn invalidate_theme_cache() {
     THEME.store(0, Ordering::Release);
+    CONTRAST.store(0, Ordering::Release);
+    TEXT_SCALE.store(0, Ordering::Release);
 }
 
 // ---------------------------------------------------------------------------
@@ -612,9 +795,8 @@ pub unsafe fn apply_window_theme(hwnd: HWND, dark: bool, mica: bool) {
                 "DwmSetWindowAttribute failed for the system backdrop attribute",
             );
         }
-        if let Some(allow) = uxtheme().allow_dark_mode_for_window {
-            allow(hwnd, dark as i32);
-        }
+        // The window's own scroll bar.
+        apply_control_theme(hwnd, dark, false);
         let _ = windows::Win32::UI::WindowsAndMessaging::EnumChildWindows(
             hwnd,
             Some(theme_child),

@@ -123,7 +123,7 @@ fn run_session(
         };
         windows::core::Error::new(
             hresult,
-            format!("could not load settings for the capture overlay: {error}"),
+            crate::i18n::tf("Could not load the settings: {}", &[&error]),
         )
     })?;
     crate::i18n::set_preference(settings.language);
