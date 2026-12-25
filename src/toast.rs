@@ -1734,10 +1734,12 @@ mod tests {
                 })
             };
             let end = Instant::now() + Duration::from_secs(5);
-            while !saved() && Instant::now() < end {
+            // Seen once is enough: the file is renamed when it is complete.
+            let mut in_time = saved();
+            while !in_time && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
+                in_time = saved();
             }
-            let in_time = saved();
             drop(answer);
             in_time
         });
