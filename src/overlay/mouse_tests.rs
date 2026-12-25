@@ -697,7 +697,7 @@ fn the_mouse_wheel_changes_the_width_over_its_button_only() {
     assert_eq!(editor.state.active_thickness, 11);
     editor.wheel(button, 60);
     // Turned elsewhere, the wheel does nothing and the half notch is forgotten.
-    editor.wheel((300, 300), 120);
+    editor.wheel((120, 120), 120);
     editor.wheel(button, 60);
     assert_eq!(editor.state.active_thickness, 11);
 }

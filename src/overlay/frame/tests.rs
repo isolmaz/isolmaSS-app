@@ -431,7 +431,8 @@ fn a_long_random_session_never_shows_a_stale_pixel() {
 fn small_changes_draw_a_small_area() {
     let mut twins = Twins::new(session);
     twins.tool(ToolKind::Rectangle);
-    twins.drag((240, 100), (300, 150));
+    // Away from the toolbar and the readout, which would be drawn again with it.
+    twins.drag((232, 110), (262, 150));
     twins.drag((420, 250), (480, 300));
     assert!(twins.edit("nothing", |_, _| {}).is_empty());
 
@@ -452,7 +453,7 @@ fn small_changes_draw_a_small_area() {
 
     twins.move_to((370, 200));
     twins.key(TAB, 0);
-    let near = Rect::new(240, 100, 300, 150).inflate(24, 24);
+    let near = Rect::new(232, 110, 262, 150).inflate(24, 24);
     let drawn = twins.key(RIGHT, 0);
     assert_eq!(drawn.union(&near), near, "only the frame: {drawn:?}");
 }
