@@ -523,6 +523,18 @@ fn start_save(
 fn finish_save(hwnd: HWND, state: &State) {
     let finished = state.saves.borrow_mut().pop_front();
     let Some(save) = finished else {
+        // The end of the session took the save, and the user cancelled it.
+        unsafe {
+            let _ = ShutdownBlockReasonDestroy(hwnd);
+        }
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return;
+        }
+        if state.custody.get() == Custody::OnlyCopy {
+            reveal(hwnd);
+        } else {
+            destroy(hwnd);
+        }
         return;
     };
     // The end of the session can have taken the save that this message is about.
@@ -620,9 +632,6 @@ impl Leaving {
                     .inspect_err(|error| crate::diagnostics::record("session end", error))
                     .ok()
             });
-        if staged.is_some() {
-            state.custody.set(Custody::Saved);
-        }
         Self {
             state,
             at_risk,
@@ -669,7 +678,12 @@ impl Leaving {
                         staged.discard();
                     }
                 }
-                Some(Err(error)) => crate::diagnostics::record("Save failed", &error),
+                Some(Err(error)) => {
+                    crate::diagnostics::record("Save failed", &error);
+                    let failure = Some(FailureReport::RevealedPin);
+                    let custody = self.state.custody.get().after_save(failure);
+                    self.state.custody.set(custody);
+                }
                 None => {
                     self.state.saves.borrow_mut().push_front(save);
                     return None;
@@ -1138,6 +1152,25 @@ mod tests {
     }
 
     #[test]
+    fn an_image_that_is_only_staged_is_still_the_only_copy() {
+        let _recent = crate::save::recent::isolated();
+        let dir = TempDir::new("pin_session_end_only_staged");
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"x").expect("a file in the way");
+        let staging = dir.path().join("staging");
+        let (unsaved, saving) = (hidden_pin(&blocked), hidden_pin(&blocked));
+        let state = state_of(unsaved).expect("the state of the pin");
+        state.custody.set(Custody::OnlyCopy);
+        drop(add_stuck_save(saving));
+        end_session_within(&staging, Instant::now() + Duration::from_secs(5));
+        assert_eq!(screenshots(&staging), 2);
+        for pin in [unsaved, saving] {
+            assert_eq!(custody_of(pin), Custody::OnlyCopy);
+            destroy(pin);
+        }
+    }
+
+    #[test]
     fn a_session_that_ends_after_a_cancelled_attempt_saves_new_images_too() {
         let _recent = crate::save::recent::isolated();
         let dir = TempDir::new("pin_session_end_twice");
@@ -1176,7 +1209,9 @@ mod tests {
         assert_eq!(custody_of(pin), Custody::Saved);
         assert!(dir.path().join("chosen.png").exists());
         assert_eq!((screenshots(&folder), screenshots(&staging)), (0, 0));
-        destroy(pin);
+        // The user cancels the end of the session, and the message of the save arrives.
+        send(pin, WM_SAVED, 0, 0);
+        assert!(!is_open(pin), "nothing is left to do for a hidden pin");
     }
 
     #[test]
