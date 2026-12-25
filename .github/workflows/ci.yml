@@ -157,6 +157,9 @@ jobs:
       - name: cargo build
         run: cargo build --release --locked
 
+      - name: check executable dependencies
+        run: ./scripts/check-exe.ps1 -Path target/release/isolmass.exe
+
       - name: Name the artifact
         id: meta
         shell: pwsh
