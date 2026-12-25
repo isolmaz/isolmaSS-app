@@ -1358,11 +1358,30 @@ fn apply_theme(hwnd: HWND, state: &mut SettingsWindowState) {
     }
 }
 
+/// The setting that the control `id` changes as soon as it is used, by its name in the settings
+/// file.
+fn setting_of(id: i32) -> Option<&'static str> {
+    Some(match id {
+        ID_COLOR_FIRST..=ID_COLOR_LAST => "default_color",
+        ID_WINDOW_SNAP => "enable_window_snap",
+        ID_CLOSE_AFTER_ACTION => "close_after_action",
+        ID_START_WITH_WINDOWS => "start_with_windows",
+        ID_NOTIFY_AFTER_SAVE => "notify_after_save",
+        ID_CHECK_UPDATES => "check_updates_automatically",
+        ID_THEME => "theme_preference",
+        ID_DELAY => "capture_delay_ms",
+        ID_FORMAT => "save_format",
+        ID_QUALITY => "jpeg_quality",
+        _ => return None,
+    })
+}
+
 /// A combo box selection changed.
 fn apply_selection(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
     let Some(value) = combo_value(hwnd, id) else {
         return;
     };
+    state.settings.chosen.extend(setting_of(id));
     match id {
         ID_DELAY => state.settings.capture_delay_ms = value.clamp(0, u32::MAX as i64) as u32,
         ID_FORMAT => {
@@ -1398,9 +1417,23 @@ fn language_list_open(hwnd: HWND) -> bool {
 /// Takes the language drop-down entry `value` as the chosen language and posts the
 /// switch, which runs after the message that reported the choice.
 fn choose_language(hwnd: HWND, state: &mut SettingsWindowState, value: i64) {
-    state.settings.language = language_from_choice(value);
+    let language = language_from_choice(value);
+    // The list also closes without a choice.
+    if language != state.settings.language {
+        state.settings.language = language;
+        state.settings.chosen.insert("language");
+    }
     unsafe {
         let _ = PostMessageW(hwnd, WM_LANGUAGE_CHANGED, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Takes the line width `value` from the slider or the field, which also reports the text that
+/// the window itself puts there.
+fn choose_thickness(state: &mut SettingsWindowState, value: i32) {
+    if value != state.settings.default_thickness {
+        state.settings.default_thickness = value;
+        state.settings.chosen.insert("default_thickness");
     }
 }
 
@@ -1567,6 +1600,7 @@ fn clear_note(hwnd: HWND, id: i32) {
 }
 
 fn apply_button_action(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
+    state.settings.chosen.extend(setting_of(id));
     match id {
         ID_OPEN_CLOUD => {
             match crate::cloud_settings_window::show(&state.settings, hwnd) {
@@ -1597,6 +1631,8 @@ fn apply_button_action(hwnd: HWND, state: &mut SettingsWindowState, id: i32) {
                 Ok(Some(color)) => {
                     state.settings.default_color = color;
                     state.settings.last_custom_color = color;
+                    let changed = ["default_color", "last_custom_color"];
+                    state.settings.chosen.extend(changed);
                 }
                 Ok(None) => {}
                 Err(error) => crate::ui::error(
@@ -1806,7 +1842,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let value =
                     unsafe { SendMessageW(slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32 }
                         .clamp(1, 64);
-                state.settings.default_thickness = value;
+                choose_thickness(state, value);
                 state.updating_thickness = true;
                 set_text(hwnd, ID_THICKNESS_EDIT, &value.to_string());
                 state.updating_thickness = false;
@@ -1836,7 +1872,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         String::from_utf16_lossy(&digits[..length.max(0) as usize]).parse::<i32>()
                         && (1..=64).contains(&value)
                     {
-                        state.settings.default_thickness = value;
+                        choose_thickness(state, value);
                         clear_note(hwnd, ID_THICKNESS_NOTE);
                         if let Some(slider) = control(hwnd, ID_THICKNESS_SLIDER) {
                             unsafe {
@@ -1883,6 +1919,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_BROWSE => match choose_folder(hwnd) {
                     Ok(Some(path)) => {
                         state.settings.save_directory = path;
+                        state.settings.chosen.insert("save_directory");
                         update_folder_label(hwnd, &state.settings.save_directory);
                     }
                     Ok(None) => {}
@@ -2250,6 +2287,7 @@ fn record_shortcut(hwnd: HWND, state: &mut SettingsWindowState, vk: u32, modifie
     };
     if refusal.is_none() {
         state.settings.hotkey = candidate;
+        state.settings.chosen.insert("hotkey");
     }
     end_recording(hwnd, state);
     show_shortcut_notes(hwnd, state, refusal);
@@ -2359,6 +2397,35 @@ mod tests {
             assert!(!text.is_empty());
         }
         assert_ne!(off.1, on.1, "the button names what it does");
+    }
+
+    #[test]
+    fn controls_name_the_stored_settings_they_change() {
+        let stored = serde_json::to_value(Settings::default()).expect("the stored form");
+        let names: Vec<&str> = ALL_CONTROLS
+            .iter()
+            .copied()
+            .chain(ID_COLOR_FIRST..=ID_COLOR_LAST)
+            .filter_map(setting_of)
+            .collect();
+        for name in &names {
+            assert!(stored.get(name).is_some(), "{name} is not in the file");
+        }
+        for (id, name) in [
+            (ID_COLOR_LAST, "default_color"),
+            (ID_CLOSE_AFTER_ACTION, "close_after_action"),
+            (ID_FORMAT, "save_format"),
+            (ID_THEME, "theme_preference"),
+        ] {
+            assert_eq!(setting_of(id), Some(name));
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(
+            setting_of(ID_COLOR_CUSTOM),
+            None,
+            "its dialog can be cancelled"
+        );
+        assert_eq!(setting_of(ID_CANCEL), None);
     }
 
     #[test]

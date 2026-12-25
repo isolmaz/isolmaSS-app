@@ -75,7 +75,7 @@ impl OverlayState {
                 });
             place_capture_hud(
                 selection,
-                selection_work_viewport(&self.capture, selection),
+                selection_work_viewport(self.window_area(), selection),
                 self.dpi,
                 &obstacles,
             )
@@ -101,7 +101,7 @@ impl OverlayState {
                     (width, scale(30)),
                     toolbar.action_bounds,
                     selection,
-                    selection_work_viewport(&self.capture, selection),
+                    selection_work_viewport(self.window_area(), selection),
                     &[
                         toolbar.tool_bounds,
                         toolbar.wheel_bounds.unwrap_or_default(),
@@ -317,7 +317,7 @@ impl OverlayState {
     /// scale of the monitor that holds the selection.
     pub(super) fn place_chrome(&mut self) {
         if let Some(target) = self.hud_target() {
-            self.dpi = selection_monitor_dpi(&self.capture, target, self.dpi);
+            self.dpi = selection_monitor_dpi(self.window_area(), target, self.dpi);
         }
         if self.mode == OverlayMode::SelectionActive
             && let Some(region) = self.committed_selection
@@ -370,7 +370,7 @@ impl OverlayState {
                     (self.active_tool == ToolKind::Text).then_some(self.settings.text_background)
                 }),
         };
-        let viewport = selection_work_viewport(&self.capture, sel);
+        let viewport = selection_work_viewport(self.window_area(), sel);
         let mut tb = Toolbar::layout(
             &sel,
             viewport,
@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn the_scene_follows_the_dpi_of_the_monitor_only_in_the_editor() {
-        let expected = selection_monitor_dpi(&scene().capture, SEL, 7);
+        let expected = selection_monitor_dpi(scene().window_area(), SEL, 7);
         let mut editor = scene();
         editor.dpi = 7;
         editor.composite_scene();

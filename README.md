@@ -117,7 +117,7 @@ All shortcuts, settings and file locations: [docs/GUIDE.md](docs/GUIDE.md). The 
 - Copy and Save never send anything. Upload goes only to the Worker in the Cloudflare account you chose.
 - Text recognition (Copy text, Redact emails and phone numbers) runs locally in Windows; the image never leaves your computer for it.
 - Worker keys are encrypted with Windows DPAPI; the Cloudflare sign-in token is never stored and is revoked when setup ends.
-- The default save folder is in your Windows Pictures folder. If OneDrive backs up that folder, it syncs your screenshots as well; choose another folder in Settings to keep them on this PC.
+- The default save folder is in your Windows Pictures folder. If OneDrive backs up that folder, it syncs your screenshots as well; to keep them on this PC, choose a folder in Settings that OneDrive does not back up.
 - At startup and about once a day, the app asks GitHub for the newest release, so GitHub sees your IP address; turn off **Check for updates automatically** in Settings to stop this.
 - Updates install only with your consent and only if the publisher signature verifies. See [SECURITY.md](SECURITY.md).
 

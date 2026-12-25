@@ -5,7 +5,7 @@
 //! coverage gate (scripts/coverage-exclude.txt) and checked by hand before a release.
 
 use super::job::{
-    Event, PromptOpen, Step, download_failure_status, next_step, remove_staged_update,
+    Event, PromptOpen, Step, announced, download_failure_status, next_step, remove_staged_update,
     request_download, schedule_checks, should_announce, stage_ready, start, startup_event,
     take_ready, uptime,
 };
@@ -133,7 +133,9 @@ fn announce(update: UpdateInfo) {
         }
     }
     let version = update.version.clone();
-    if crate::tray::show_update_offer(update)
+    let shown = crate::tray::show_update_offer(update);
+    announced(shown, uptime());
+    if shown
         && !installed
         && let Err(error) = crate::settings::Settings::mark_update_announced(&version)
     {
@@ -257,6 +259,14 @@ fn handle_event(owner: HWND, event: Event, allow_install: bool) {
         Event::Downloaded(Ok(path)) => {
             stage_ready(path);
             if allow_install {
+                if crate::pin::has_unsaved() {
+                    crate::tray::show_update_notification(
+                        crate::i18n::t("Update ready"),
+                        crate::i18n::t(
+                            "A pinned screenshot could not be saved. Save or close it to install.",
+                        ),
+                    );
+                }
                 return;
             }
             let message = crate::i18n::t("Verified. Save or close Settings to install.");
@@ -323,9 +333,10 @@ pub fn poll(owner: HWND, allow_install: bool) -> bool {
         }
         Step::Idle => {}
     }
-    // The installer's exit request would cut an upload or a save short; wait like for an open
-    // editor.
-    let busy = crate::toast::upload_in_flight() || crate::pin::saving();
+    // The installer's exit request would cut an upload or a save short, or take the only copy of
+    // an image along; wait like for an open editor.
+    let busy =
+        crate::toast::upload_in_flight() || crate::pin::saving() || crate::pin::has_unsaved();
     let Some(path) = take_ready(allow_install && !busy) else {
         return false;
     };

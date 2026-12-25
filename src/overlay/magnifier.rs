@@ -143,8 +143,8 @@ impl OverlayState {
     pub(super) fn magnifier(&self) -> Option<Magnifier> {
         let (x, y) = self.magnified_pixel()?;
         let pixel = Rect::new(x, y, x + 1, y + 1);
-        let monitor = selection_work_viewport(&self.capture, pixel);
-        let dpi = selection_monitor_dpi(&self.capture, pixel, self.dpi);
+        let monitor = selection_work_viewport(self.window_area(), pixel);
+        let dpi = selection_monitor_dpi(self.window_area(), pixel, self.dpi);
         Some(Magnifier::new((x, y), monitor, dpi))
     }
 }

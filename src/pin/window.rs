@@ -1,12 +1,13 @@
 //! The pin windows: creating them, painting the image, and the mouse and key handling that
 //! moves, zooms, copies, saves and closes them. Window glue that only a desktop can exercise;
-//! where a pin is, how it zooms, which keys it answers to, what its menu holds and where a
-//! failed save is reported is decided and tested in the parent module.
+//! where a pin is, how it zooms, which keys it answers to, what its menu holds, how it closes and
+//! where a failed save is reported is decided and tested in the parent module.
 use super::{
-    FailureReport, PinCommand, PinImage, PinView, command_for_id, command_for_key, menu_labels,
-    next_pin, wheel_steps,
+    Closing, Custody, FailureReport, PinCommand, PinImage, PinView, command_for_id,
+    command_for_key, menu_labels, next_pin, wheel_steps,
 };
 use crate::capture::Rect;
+use crate::overlay::EditorLink;
 use crate::save::{Destination, SaveJob};
 use crate::settings::SaveFormat;
 use std::cell::{Cell, RefCell};
@@ -23,12 +24,13 @@ use windows::Win32::Graphics::Gdi::{
     InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     PAINTSTRUCT, RGBQUAD, SRCCOPY, SetStretchBltMode, StretchDIBits,
 };
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL,
+    GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("isolmaSS_Pin");
 /// Posted by a [`SaveJob`] when it is done.
@@ -47,20 +49,26 @@ struct State {
     grab: Cell<Option<(i32, i32)>>,
     /// The running saves of the image, in the order they end.
     saves: RefCell<VecDeque<Save>>,
+    custody: Cell<Custody>,
+}
+
+impl State {
+    fn closing(&self) -> Closing {
+        self.custody.get().closing(!self.saves.borrow().is_empty())
+    }
 }
 
 struct Save {
     job: SaveJob,
     /// Show a notification when the file is written.
     notify: bool,
-    /// The editor that asked for it; null when the user saved from the pin.
-    editor: HWND,
+    /// The editor that asked for it; `None` when the user saved from the pin.
+    editor: Option<EditorLink>,
 }
 
 thread_local! { static PINS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) }; }
 // The pin that had the keyboard focus last.
 thread_local! { static LAST_FOCUSED: Cell<isize> = const { Cell::new(0) }; }
-static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Destroys a popup menu when dropped.
 struct Menu(HMENU);
@@ -83,17 +91,17 @@ pub fn show(image: PinImage) -> Result<(), String> {
     Ok(())
 }
 
-/// Saves `image` for the window `editor`, which can close right away. A hidden pin carries the
-/// image until the file is written; `notify` announces it then.
+/// Saves `image` for `editor`, which can close right away. A hidden pin carries the image until
+/// the file is written; `notify` announces it then.
 pub fn save(
     image: PinImage,
     destination: Destination,
     format: SaveFormat,
     notify: bool,
-    editor: HWND,
+    editor: EditorLink,
 ) -> Result<(), String> {
     let hwnd = create(image)?;
-    start_save(hwnd, destination, format, notify, editor).inspect_err(|_| destroy(hwnd))
+    start_save(hwnd, destination, format, notify, Some(editor)).inspect_err(|_| destroy(hwnd))
 }
 
 /// Whether a save is running.
@@ -104,9 +112,26 @@ pub fn saving() -> bool {
         .any(|state| !state.saves.borrow().is_empty())
 }
 
-/// Takes the note that a save failed and left the only copy of its image in a pin.
-pub fn take_failed_save() -> bool {
-    SAVE_FAILED.swap(false, Ordering::AcqRel)
+/// A pin whose image is lost when it goes. While the image is being saved again, [`saving`] tells.
+fn unsaved() -> Option<HWND> {
+    PINS.with(|pins| pins.borrow().clone())
+        .into_iter()
+        .map(|pin| HWND(pin as *mut _))
+        .find(|pin| {
+            state_of(*pin).is_some_and(|state| state.closing() == Closing::AfterConfirmation)
+        })
+}
+
+/// Whether a pin holds the only copy of its image.
+pub fn has_unsaved() -> bool {
+    unsaved().is_some()
+}
+
+/// Gives the keyboard to a pin that holds the only copy of its image.
+pub fn show_unsaved() {
+    if let Some(pin) = unsaved() {
+        give_keyboard(pin);
+    }
 }
 
 /// Creates the hidden window of a pin.
@@ -147,6 +172,7 @@ fn create(image: PinImage) -> Result<HWND, String> {
         wheel_remainder: Cell::new(0),
         grab: Cell::new(None),
         saves: RefCell::new(VecDeque::new()),
+        custody: Cell::default(),
     });
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state) as isize);
@@ -176,16 +202,22 @@ pub fn shown_count() -> usize {
 pub fn focus_next() {
     if let Some(pin) = next_pin(&shown(), LAST_FOCUSED.get()) {
         LAST_FOCUSED.set(pin);
-        // A dialog that a pin has open takes the keyboard for it.
-        crate::ui::bring_to_front(unsafe { GetLastActivePopup(HWND(pin as *mut _)) });
+        give_keyboard(HWND(pin as *mut _));
     }
 }
 
-/// Closes the pins on the screen as Esc does. An image that is still being saved is kept until
-/// that is done.
+/// Brings a pin to the front. A dialog that it has open takes the keyboard for it.
+fn give_keyboard(pin: HWND) {
+    crate::ui::bring_to_front(unsafe { GetLastActivePopup(pin) });
+}
+
+/// Closes the pins on the screen as Esc does.
 pub fn close_shown() {
     for pin in shown() {
-        close(HWND(pin as *mut _));
+        // While one pin asks, the user can close others, and Windows can reuse their handles.
+        if shown().contains(&pin) {
+            close(HWND(pin as *mut _));
+        }
     }
 }
 
@@ -353,6 +385,7 @@ fn paint(hwnd: HWND, state: &State) {
 
 /// Opens the right-click menu at the screen position `at`; the command picked, if any.
 fn pick_command(hwnd: HWND, at: (i32, i32)) -> Option<PinCommand> {
+    let _suspend = crate::hotkey::OverlayInputSuspension::new();
     let menu = Menu(unsafe { CreatePopupMenu() }.ok()?);
     for (index, label) in menu_labels().iter().enumerate() {
         let text: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
@@ -386,15 +419,32 @@ fn run(hwnd: HWND, command: PinCommand) {
     }
 }
 
-/// Closes the pin, or only hides it while the image is being saved: if that fails, it is needed
-/// again.
+/// Closes the pin in the way that keeps its image as long as that is needed.
 fn close(hwnd: HWND) {
-    if state_of(hwnd).is_some_and(|state| !state.saves.borrow().is_empty()) {
-        unsafe {
+    let Some(state) = state_of(hwnd) else {
+        return;
+    };
+    match state.closing() {
+        Closing::Now => destroy(hwnd),
+        Closing::AfterSave => unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
+        },
+        // A dialog over the pin disables it. That can be this question already.
+        Closing::AfterConfirmation if !unsafe { IsWindowEnabled(hwnd) }.as_bool() => {
+            give_keyboard(hwnd);
         }
-    } else {
-        destroy(hwnd);
+        Closing::AfterConfirmation => {
+            let discard = crate::ui::confirm_action(
+                hwnd,
+                crate::i18n::t("Discard this screenshot?"),
+                crate::i18n::t("It could not be saved, and it is not saved anywhere else."),
+                crate::i18n::t("Discard"),
+                true,
+            );
+            if discard {
+                destroy(hwnd);
+            }
+        }
     }
 }
 
@@ -427,7 +477,7 @@ fn save_as(hwnd: HWND) {
             return;
         }
     };
-    if let Err(error) = start_save(hwnd, destination, format, false, HWND::default()) {
+    if let Err(error) = start_save(hwnd, destination, format, false, None) {
         crate::ui::error(hwnd, crate::i18n::t("Save failed"), &error);
     }
 }
@@ -438,7 +488,7 @@ fn start_save(
     destination: Destination,
     format: SaveFormat,
     notify: bool,
-    editor: HWND,
+    editor: Option<EditorLink>,
 ) -> Result<(), String> {
     // The dialog runs a message loop; the pin may be gone by now.
     let Some(state) = state_of(hwnd) else {
@@ -451,6 +501,14 @@ fn start_save(
         notify,
         editor,
     });
+    // Windows shows this when a shutdown or sign-out has to wait in `WM_ENDSESSION`. Without a
+    // reason it ends an app that has no visible window after five seconds.
+    unsafe {
+        let _ = ShutdownBlockReasonCreate(
+            hwnd,
+            &HSTRING::from(crate::i18n::t("A screenshot is being saved.")),
+        );
+    }
     Ok(())
 }
 
@@ -461,24 +519,33 @@ fn finish_save(hwnd: HWND, state: &State) {
     let Some(save) = finished else {
         return;
     };
+    if state.saves.borrow().is_empty() {
+        unsafe {
+            let _ = ShutdownBlockReasonDestroy(hwnd);
+        }
+    }
     let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
-    match save.job.finish() {
-        Ok(path) if save.notify => crate::tray::show_saved_notification(&path),
-        Ok(_) => {}
-        Err(error) => {
+    let outcome = save.job.finish();
+    let failure = outcome.is_err().then(|| {
+        let editor = save.editor.as_ref().and_then(EditorLink::window);
+        FailureReport::of(editor, visible())
+    });
+    state.custody.set(state.custody.get().after_save(failure));
+    match (outcome, failure) {
+        (Err(error), Some(report)) => {
             let title = crate::i18n::t("Save failed");
-            let report = FailureReport::of(unsafe { IsWindow(save.editor) }.as_bool(), visible());
             let message = report.message(&error);
-            if report == FailureReport::Editor {
-                crate::overlay::OverlayState::show_action_error(save.editor, title, &message);
+            if let FailureReport::Editor(editor) = report {
+                crate::overlay::OverlayState::show_action_error(editor, title, &message);
             } else {
                 if report == FailureReport::RevealedPin {
-                    SAVE_FAILED.store(true, Ordering::Release);
                     reveal(hwnd);
                 }
                 crate::ui::error(hwnd, title, &message);
             }
         }
+        (Ok(path), _) if save.notify => crate::tray::show_saved_notification(&path),
+        _ => {}
     }
     if !visible() && state.saves.borrow().is_empty() {
         destroy(hwnd);
@@ -557,7 +624,8 @@ unsafe extern "system" fn wnd_proc(
             state.grab.set(None);
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
+        // `WM_CLOSE` is Alt+F4.
+        WM_LBUTTONDBLCLK | WM_CLOSE => {
             close(hwnd);
             LRESULT(0)
         }
@@ -645,7 +713,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            match command_for_key(wparam.0 as u32, ctrl) {
+            let repeated = crate::hotkey::is_auto_repeat(lparam.0);
+            match command_for_key(wparam.0 as u32, ctrl, repeated) {
                 Some(command) => {
                     run(hwnd, command);
                     LRESULT(0)
@@ -701,4 +770,98 @@ fn register() -> windows::core::Result<()> {
     }
     REGISTERED.store(true, Ordering::Release);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::test_env::Sandbox;
+    use windows::Win32::System::Shutdown::ShutdownBlockReasonQuery;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::core::PWSTR;
+
+    /// A pin that stays hidden.
+    fn hidden_pin() -> HWND {
+        let image = PinImage {
+            pixels: vec![200; 2 * 2 * 4],
+            width: 2,
+            height: 2,
+            origin: (0, 0),
+            format: SaveFormat::Png,
+            jpeg_quality: 90,
+        };
+        create(image).expect("a pin window")
+    }
+
+    fn is_open(pin: HWND) -> bool {
+        unsafe { IsWindow(pin) }.as_bool()
+    }
+
+    fn send(pin: HWND, message: u32, wparam: usize, lparam: isize) {
+        unsafe {
+            SendMessageW(pin, message, WPARAM(wparam), LPARAM(lparam));
+        }
+    }
+
+    /// Whether Windows knows a reason to wait for the pin at sign-out.
+    fn holds_back_sign_out(pin: HWND) -> bool {
+        let mut reason = [0u16; 256];
+        let mut length = reason.len() as u32;
+        unsafe { ShutdownBlockReasonQuery(pin, PWSTR(reason.as_mut_ptr()), &mut length) }.is_ok()
+    }
+
+    #[test]
+    fn a_pin_with_the_only_copy_holds_back_the_quit_until_it_is_gone() {
+        let _sandbox = Sandbox::new("pin_unsaved");
+        let pin = hidden_pin();
+        let state = state_of(pin).expect("the state of the pin");
+        assert!(!has_unsaved());
+        state.custody.set(Custody::OnlyCopy);
+        assert!(has_unsaved());
+        assert!(!saving());
+        destroy(pin);
+        assert!(!has_unsaved());
+    }
+
+    #[test]
+    fn a_running_save_keeps_a_closed_pin_open_and_windows_waiting() {
+        let sandbox = Sandbox::new("pin_closed_while_saving");
+        let pin = hidden_pin();
+        let state = state_of(pin).expect("the state of the pin");
+        state.custody.set(Custody::OnlyCopy);
+        assert!(!holds_back_sign_out(pin));
+        let file = sandbox.path().join("shot.png");
+        let destination = Destination::Chosen(file.clone());
+        start_save(pin, destination, SaveFormat::Png, false, None).expect("a save thread");
+        assert!(holds_back_sign_out(pin));
+        assert!(!has_unsaved(), "the save may still keep the image");
+
+        // Alt+F4.
+        send(pin, WM_CLOSE, 0, 0);
+        assert!(is_open(pin));
+        let mut msg = MSG::default();
+        while saving() {
+            unsafe {
+                assert!(GetMessageW(&mut msg, None, 0, 0).0 > 0, "the save reports");
+                DispatchMessageW(&msg);
+            }
+        }
+        assert!(file.exists());
+        assert_eq!(state.custody.get(), Custody::Saved);
+        assert!(!is_open(pin), "a hidden pin goes with its last save");
+    }
+
+    #[test]
+    fn only_a_new_press_of_escape_closes_a_pin() {
+        let _sandbox = Sandbox::new("pin_escape");
+        let pin = hidden_pin();
+        let escape = usize::from(VK_ESCAPE.0);
+        send(pin, WM_KEYDOWN, escape, 1 << 30);
+        assert!(
+            is_open(pin),
+            "the key was down before the pin had the keyboard"
+        );
+        send(pin, WM_KEYDOWN, escape, 0);
+        assert!(!is_open(pin));
+    }
 }

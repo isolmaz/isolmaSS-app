@@ -3,7 +3,7 @@
 //! is replaced, deleted or left, the status after loading and what closing the window means
 //! while something runs.
 use crate::cloudflare_oauth::{ExistingWorker, WORKER_VERSION};
-use crate::cloudflare_setup::{LimitWarning, local_date_time};
+use crate::cloudflare_setup::{LimitWarning, decimal_separator, local_date_time};
 use serde_json::{Map, Value};
 
 /// A number of the Limits tab.
@@ -53,18 +53,43 @@ impl Limit {
         let (min, max) = self.range;
         (min.div_ceil(self.unit), max / self.unit)
     }
+
+    /// The text of the field for the stored value `stored`. One between two units gets a decimal:
+    /// the Worker takes any number of bytes, and isolmaSS before 0.8.1 counts storage in MiB.
+    pub fn shown(&self, stored: u64) -> String {
+        if stored.is_multiple_of(self.unit) {
+            return (stored / self.unit).to_string();
+        }
+        let tenths = (stored.saturating_mul(10).saturating_add(self.unit / 2) / self.unit).max(1);
+        format!("{}{}{}", tenths / 10, decimal_separator(), tenths % 10)
+    }
+
+    /// The stored value among the Worker's `settings`, if the field still shows it as `text`.
+    fn unchanged(&self, settings: &Value, text: &str) -> Option<u64> {
+        let (min, max) = self.range;
+        settings[self.field]
+            .as_u64()
+            .filter(|&stored| (min..=max).contains(&stored) && self.shown(stored) == text)
+    }
 }
 
 /// The settings for the Worker from the texts of the limit fields, or the first field it would
-/// refuse, with the numbers it accepts.
-pub fn read_limits(texts: &[String; LIMITS.len()]) -> Result<Map<String, Value>, (usize, String)> {
+/// refuse, with the numbers it accepts. A field that still shows its value in `stored`, the
+/// settings the Worker has now, keeps that value exactly.
+pub fn read_limits(
+    texts: &[String; LIMITS.len()],
+    stored: &Value,
+) -> Result<Map<String, Value>, (usize, String)> {
     let mut settings = Map::new();
     for (index, (limit, text)) in LIMITS.iter().zip(texts).enumerate() {
         let (min, max) = limit.shown_range();
-        let number = text
-            .parse::<u64>()
-            .ok()
-            .filter(|number| (min..=max).contains(number))
+        let entered = || {
+            let number = text.parse::<u64>().ok()?;
+            (min..=max).contains(&number).then(|| number * limit.unit)
+        };
+        let value = limit
+            .unchanged(stored, text)
+            .or_else(entered)
             .ok_or_else(|| {
                 let label = limit_labels()[index];
                 let message = crate::i18n::tf(
@@ -73,7 +98,7 @@ pub fn read_limits(texts: &[String; LIMITS.len()]) -> Result<Map<String, Value>,
                 );
                 (index, message)
             })?;
-        settings.insert(limit.field.into(), (number * limit.unit).into());
+        settings.insert(limit.field.into(), value.into());
     }
     Ok(settings)
 }
@@ -158,10 +183,10 @@ impl ImageList {
     }
 
     /// Takes a deleted image out and returns where it was. The pages that are not loaded yet
-    /// move up by one with it.
+    /// move up by one with it, and the tray menu stops offering its link.
     pub fn remove(&mut self, id: &str) -> Option<usize> {
         let index = self.images.iter().position(|image| image.id == id)?;
-        self.images.remove(index);
+        crate::upload::forget_link(&self.images.remove(index).url);
         self.total = self.total.saturating_sub(1);
         self.next_offset = self.next_offset.map(|offset| offset.saturating_sub(1));
         Some(index)
@@ -287,12 +312,52 @@ pub fn replace_question(worker: &ExistingWorker) -> Option<String> {
     }
 }
 
-/// What to ask before this computer gets new keys for its Worker.
-pub fn repair_question(worker: &str) -> String {
-    crate::i18n::tf(
+/// What to know before a pairing on a computer that cannot read the password for new uploads,
+/// which no Worker holds.
+fn password_warning() -> &'static str {
+    crate::i18n::t(
+        "If you use a password for new uploads, set it again afterwards in Cloudflare › Connection: this computer cannot read it, and until then new uploads have none.",
+    )
+}
+
+/// What to know after such a pairing.
+fn password_reminder() -> &'static str {
+    crate::i18n::t(
+        "New uploads have no password: anyone with the link can open the image. If you used a password before, set it again in Cloudflare › Connection.",
+    )
+}
+
+/// The note next to the existing Workers of the account. `password_known`: this computer can
+/// read the password for new uploads, or that there is none.
+pub fn reconnect_note(password_known: bool) -> String {
+    let note = crate::i18n::t(
+        "Reconnecting keeps the Worker's images, links and settings and gives it new keys for this computer. Another computer that uses the same Worker loses access to it.",
+    );
+    if password_known {
+        note.to_owned()
+    } else {
+        format!("{note} {}", password_warning())
+    }
+}
+
+/// What to ask before this computer gets new keys for its Worker; `password_known` as for
+/// [`reconnect_note`].
+pub fn repair_question(worker: &str, password_known: bool) -> String {
+    let question = crate::i18n::tf(
         "The Worker {} gets new keys, which are stored on this computer. Its images, links and settings stay.\n\nA Worker accepts the keys of one computer only: another computer that uses this Worker loses access to it.",
         &[&worker],
-    )
+    );
+    if password_known {
+        question
+    } else {
+        format!("{question}\n\n{}", password_warning())
+    }
+}
+
+/// The message after a repair that could not keep the password for new uploads.
+pub fn repaired_without_password() -> String {
+    let repaired = crate::i18n::t("The connection is repaired.");
+    format!("{repaired}\n\n{}", password_reminder())
 }
 
 /// What to ask before the Worker is deleted. `images` is how many it stores, if that is known.
@@ -312,18 +377,61 @@ pub fn delete_question(worker: &str, images: Option<u64>) -> String {
 }
 
 /// What to ask before this computer is disconnected from the Worker at `origin`.
-pub fn disconnect_question(origin: &str) -> String {
-    crate::i18n::tf(
+/// `has_password`: a password for new uploads is stored with the keys.
+pub fn disconnect_question(origin: &str, has_password: bool) -> String {
+    let question = crate::i18n::tf(
         "Only the connection of this computer is removed. The Worker {} stays in your Cloudflare account, and existing links stay online until they expire.\n\nTo manage the images again later, connect and choose this Worker. To take everything offline, choose Delete Worker instead, or delete the Worker in the Cloudflare dashboard.",
         &[&origin.trim_start_matches("https://")],
-    )
+    );
+    if !has_password {
+        return question;
+    }
+    let password = crate::i18n::t(
+        "The password for new uploads is deleted from this computer too. Set it again after you connect again.",
+    );
+    format!("{question}\n\n{password}")
 }
 
-/// The message at the end of the guided setup. `ready`: the Worker answers; `uploads`: a
-/// screenshot is uploaded next; `unlisted`: a new Worker was created without knowing whether
-/// the account already had one.
-pub fn ready_message(ready: bool, uploads: bool, unlisted: bool) -> String {
-    let message = match (ready, uploads) {
+/// What opened the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opener {
+    Settings,
+    /// An upload that starts when the setup ends.
+    Upload,
+    /// An upload that asks for its password and expiry when the setup ends.
+    UploadOptions,
+}
+
+impl Opener {
+    /// Whether the opener goes on with the new connection when the setup ends. Closing the
+    /// window during the setup (`closed`) calls off the upload that asked for it.
+    pub fn goes_on(self, closed: bool) -> bool {
+        self == Self::Settings || !closed
+    }
+}
+
+/// The number of images a new Worker keeps, and the days it keeps them.
+const DEFAULT_KEPT: u64 = 50;
+const DEFAULT_RETENTION_DAYS: u64 = 30;
+
+/// How the guided setup ended.
+#[derive(Clone, Copy)]
+pub struct SetupEnd {
+    /// The Worker answers.
+    pub ready: bool,
+    /// A screenshot is uploaded next.
+    pub uploads: bool,
+    /// The Worker is new, so it has the default limits.
+    pub created: bool,
+    /// It was created without knowing whether the account already had one.
+    pub unlisted: bool,
+    /// The password for new uploads is as before; false when it could not be read.
+    pub password_known: bool,
+}
+
+/// The message at the end of the guided setup.
+pub fn ready_message(end: SetupEnd) -> String {
+    let message = match (end.ready, end.uploads) {
         (true, true) => crate::i18n::t("Connected. The screenshot is uploading now."),
         (true, false) => crate::i18n::t("Connected. You can now use Upload."),
         (false, true) => crate::i18n::t(
@@ -333,13 +441,25 @@ pub fn ready_message(ready: bool, uploads: bool, unlisted: bool) -> String {
             "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online.",
         ),
     };
-    if !unlisted {
-        return message.to_owned();
+    let mut parts = vec![message.to_owned()];
+    if !end.password_known {
+        parts.push(password_reminder().to_owned());
     }
-    let note = crate::i18n::t(
-        "The Workers in your account could not be listed, so a new one was created. If you want to use an earlier one, disconnect and connect again.",
-    );
-    format!("{message}\n\n{note}")
+    if end.created {
+        parts.push(crate::i18n::tf(
+            "An image and its link are deleted after {} days, or earlier once {} newer images are uploaded. You can change both in Cloudflare › Limits.",
+            &[&DEFAULT_RETENTION_DAYS, &DEFAULT_KEPT],
+        ));
+    }
+    if end.unlisted {
+        parts.push(
+            crate::i18n::t(
+                "The Workers in your account could not be listed, so a new one was created. If you want to use an earlier one, disconnect and connect again.",
+            )
+            .to_owned(),
+        );
+    }
+    parts.join("\n\n")
 }
 
 /// What the sign-in in the browser is for.
@@ -461,7 +581,7 @@ mod tests {
 
     #[test]
     fn the_defaults_of_the_worker_survive_loading_and_saving() {
-        let settings = read_limits(&texts(DEFAULTS)).expect("valid limits");
+        let settings = read_limits(&texts(DEFAULTS), &Value::Null).expect("valid limits");
         assert_eq!(
             Value::Object(settings),
             json!({
@@ -470,6 +590,48 @@ mod tests {
                 "retention_days": 30, "warning_percent": 90,
             })
         );
+    }
+
+    #[test]
+    fn a_limit_between_two_units_stays_as_it_is_until_its_field_changes() {
+        let stored = json!({
+            "max_active": 50, "daily_upload_limit": 20, "daily_view_limit": 1000,
+            "max_image_bytes": 1_500_000, "max_storage_bytes": 524_288_000,
+            "retention_days": 30, "warning_percent": 90,
+        });
+        let shown = || -> [String; LIMITS.len()] {
+            std::array::from_fn(|index| {
+                let limit = &LIMITS[index];
+                limit.shown(stored[limit.field].as_u64().expect(limit.field))
+            })
+        };
+        in_english(|| {
+            let mut fields = shown();
+            assert_eq!(
+                fields,
+                texts(["50", "20", "1000", "1.4", "524.3", "30", "90"])
+            );
+            let unchanged = read_limits(&fields, &stored).map(Value::Object);
+            assert_eq!(unchanged, Ok(stored.clone()));
+
+            fields[3] = "2".to_owned();
+            let changed = read_limits(&fields, &stored).expect("valid limits");
+            assert_eq!(changed["max_image_bytes"], 2 * 1024 * 1024);
+            assert_eq!(changed["max_storage_bytes"], 524_288_000);
+            assert_eq!(LIMITS[3].shown(1024), "0.1", "never shown as nothing");
+
+            // A stored value that the Worker would refuse is not sent back to it.
+            let refused = json!({"max_storage_bytes": 900_500_000});
+            fields[4] = LIMITS[4].shown(900_500_000);
+            assert!(matches!(read_limits(&fields, &refused), Err((4, _))));
+        });
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::Turkish);
+        let turkish = shown();
+        let unchanged = read_limits(&turkish, &stored).map(Value::Object);
+        set_preference(LanguagePreference::System);
+        assert_eq!(turkish[4], "524,3");
+        assert_eq!(unchanged, Ok(stored));
     }
 
     #[test]
@@ -488,7 +650,7 @@ mod tests {
                 let read = |text: String| {
                     let mut fields = texts(DEFAULTS);
                     fields[index] = text;
-                    read_limits(&fields)
+                    read_limits(&fields, &Value::Null)
                 };
                 let expected = format!(
                     "“{}” must be a whole number from {min} to {max}.",
@@ -582,6 +744,20 @@ mod tests {
         assert!(list.nothing_stored());
     }
 
+    #[test]
+    fn the_link_of_a_deleted_image_is_not_offered_any_more() {
+        use crate::upload::{last_link, remember_link};
+        let _last_link = lock(&crate::upload::tests::LAST_LINK_LOCK);
+        let mut list = ImageList::new(2);
+        list.append(&page(&[record(71, 0), record(72, 1)], None), ORIGIN);
+        let link = format!("{ORIGIN}/i/{}", id(71));
+        remember_link(&link);
+        list.remove(&id(72));
+        assert_eq!(last_link(), Some(link), "another image was deleted");
+        list.remove(&id(71));
+        assert_eq!(last_link(), None);
+    }
+
     /// [`ImageList::deletion_warning`] for new values of the two limits that delete images.
     fn warning(list: &ImageList, kept: &str, days: &str) -> Option<String> {
         let mut fields = texts(DEFAULTS);
@@ -589,7 +765,7 @@ mod tests {
         fields[5] = days.to_owned();
         // The lowest storage limit, which deletes nothing.
         fields[4] = "2".to_owned();
-        let settings = read_limits(&fields).expect("valid limits");
+        let settings = read_limits(&fields, &Value::Null).expect("valid limits");
         list.deletion_warning(&settings, 30, NOW)
     }
 
@@ -733,12 +909,51 @@ mod tests {
     #[test]
     fn a_repair_tells_that_another_computer_loses_access() {
         in_english(|| {
-            let question = repair_question("isolmass-share-abc");
+            let question = repair_question("isolmass-share-abc", true);
             assert!(question.contains("isolmass-share-abc"), "{question}");
             assert!(
                 question.contains("another computer that uses this Worker loses access"),
                 "{question}"
             );
+        });
+    }
+
+    #[test]
+    fn a_pairing_that_cannot_keep_the_password_says_so_before_and_after() {
+        in_english(|| {
+            let end = SetupEnd {
+                ready: true,
+                uploads: true,
+                created: false,
+                unlisted: false,
+                password_known: true,
+            };
+            let texts = |password_known: bool| {
+                let before = [
+                    reconnect_note(password_known),
+                    repair_question("isolmass-share-abc", password_known),
+                ];
+                let after = [true, false].map(|created| {
+                    ready_message(SetupEnd {
+                        created,
+                        password_known,
+                        ..end
+                    })
+                });
+                (before, after)
+            };
+            let (before, after) = texts(true);
+            for text in before.iter().chain(&after) {
+                assert!(!text.contains("password"), "{text}");
+            }
+            let (before, after) = texts(false);
+            for text in &before {
+                assert!(text.contains("set it again afterwards"), "{text}");
+            }
+            for text in after.iter().chain([&repaired_without_password()]) {
+                assert!(text.contains("New uploads have no password"), "{text}");
+                assert!(text.contains("Cloudflare › Connection"), "{text}");
+            }
         });
     }
 
@@ -765,7 +980,11 @@ mod tests {
     #[test]
     fn disconnecting_tells_that_links_stay_online_and_how_to_remove_them() {
         in_english(|| {
-            let question = disconnect_question(ORIGIN);
+            let question = disconnect_question(ORIGIN, false);
+            assert!(!question.contains("password"), "there is none");
+            let protected = disconnect_question(ORIGIN, true);
+            assert!(protected.starts_with(&question), "{protected}");
+            assert!(protected.contains("Set it again after"), "{protected}");
             for part in [
                 "isolmass-share-abc.example.workers.dev",
                 "existing links stay online until they expire",
@@ -781,19 +1000,67 @@ mod tests {
     #[test]
     fn the_end_of_the_setup_tells_what_happens_next() {
         in_english(|| {
-            let ready = ready_message(true, true, false);
+            let message = |ready: bool, uploads: bool| {
+                ready_message(SetupEnd {
+                    ready,
+                    uploads,
+                    created: false,
+                    unlisted: false,
+                    password_known: true,
+                })
+            };
+            let ready = message(true, true);
             assert_eq!(ready, "Connected. The screenshot is uploading now.");
-            let idle = ready_message(true, false, false);
+            let idle = message(true, false);
             assert_eq!(idle, "Connected. You can now use Upload.");
-            let trying = ready_message(false, true, false);
+            let trying = message(false, true);
             assert!(trying.contains("the upload is tried now"), "{trying}");
-            let waiting = ready_message(false, false, false);
+            let waiting = message(false, false);
             assert!(waiting.ends_with("to come online."), "{waiting}");
             // The user learns that there may be another Worker with older images.
-            let unlisted = ready_message(true, false, true);
+            let unlisted = ready_message(SetupEnd {
+                ready: true,
+                uploads: false,
+                created: true,
+                unlisted: true,
+                password_known: true,
+            });
             assert!(unlisted.starts_with(&idle), "{unlisted}");
             assert!(unlisted.contains("could not be listed"), "{unlisted}");
         });
+    }
+
+    #[test]
+    fn the_end_of_the_setup_names_the_limits_of_a_new_worker() {
+        in_english(|| {
+            for uploads in [true, false] {
+                let message = ready_message(SetupEnd {
+                    ready: true,
+                    uploads,
+                    created: true,
+                    unlisted: false,
+                    password_known: false,
+                });
+                assert!(message.contains("deleted after 30 days"), "{message}");
+                assert!(message.contains("once 50 newer images"), "{message}");
+            }
+        });
+        for (field, default) in [
+            ("max_active", DEFAULT_KEPT),
+            ("retention_days", DEFAULT_RETENTION_DAYS),
+        ] {
+            let column = format!("{field} INTEGER NOT NULL DEFAULT {default},");
+            assert!(WORKER.contains(&column), "{column}");
+        }
+    }
+
+    #[test]
+    fn closing_the_setup_calls_off_either_kind_of_upload_but_not_the_connection() {
+        for upload in [Opener::Upload, Opener::UploadOptions] {
+            assert!(upload.goes_on(false));
+            assert!(!upload.goes_on(true), "{upload:?}");
+        }
+        assert!(Opener::Settings.goes_on(true), "it shows the new address");
     }
 
     #[test]

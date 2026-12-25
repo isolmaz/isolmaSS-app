@@ -9,9 +9,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ACTIVATE, WM_DISPLAYCHANGE, WM_NCDESTROY,
 };
 
-/// Bit of `lParam` in a key message: the key was already down.
-const KEY_REPEATED: isize = 1 << 30;
-
 impl OverlayState {
     /// Starts the upload of the selection: the first one opens Cloudflare setup instead.
     /// The encoded image goes to the upload toast, which sends it from a background
@@ -87,7 +84,6 @@ impl HiddenOverlay {
 }
 impl Drop for HiddenOverlay {
     fn drop(&mut self) {
-        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         if !self.1 || !unsafe { IsWindow(self.0).as_bool() } {
             return;
         }
@@ -168,7 +164,6 @@ fn save_as(hwnd: HWND) {
     let Some(format) = format.flatten() else {
         return;
     };
-    let _suspension = crate::hotkey::OverlayInputSuspension::new();
     match crate::save::choose_output_path(hwnd, format) {
         Ok(Some(chosen)) => {
             with_state(hwnd, |state| state.save_selection(hwnd, Some(chosen)));
@@ -314,16 +309,24 @@ fn upload_with_options(hwnd: HWND) {
     });
 }
 
-/// Puts the window back over the area it was captured from: Windows moves and resizes windows
-/// when a display goes away or changes its resolution.
+/// Puts the window back over the area it was captured from, or where the region can be seen:
+/// Windows moves and resizes windows when a display goes away or changes its resolution.
 fn place_after_display_change(hwnd: HWND) {
     let area = with_state(hwnd, |state| {
-        let capture = &state.capture;
-        (capture.x, capture.y, capture.width, capture.height)
+        let monitors = crate::capture::display_monitors(state.window_area());
+        state.place_window(&monitors)
     });
-    if let Some((x, y, width, height)) = area {
+    if let Some(area) = area {
         unsafe {
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                area.left,
+                area.top,
+                area.width(),
+                area.height(),
+                SWP_NOACTIVATE,
+            );
         }
         with_state(hwnd, |state| state.displays_changed(hwnd));
     }
@@ -530,7 +533,7 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
         // menu and keeps Windows from entering its own menu mode.
         WM_KEYDOWN | WM_SYSKEYDOWN if msg == WM_KEYDOWN || wparam.0 == 0x79 => {
             let modifiers = crate::hotkey::message_modifiers();
-            let repeated = lparam.0 & KEY_REPEATED != 0;
+            let repeated = crate::hotkey::is_auto_repeat(lparam.0);
             let handled = with_state(hwnd, |state| {
                 state.handle_window_key(hwnd, wparam.0, modifiers, repeated)
             });

@@ -345,7 +345,7 @@ impl Toolbar {
         .find(|(tool, action)| contains(safe, *tool) && contains(safe, *action));
 
         let (tool_bounds, action_bounds) =
-            outside.or(beside).or(inside).or(flush).unwrap_or_else(|| {
+            outside.or(beside).or(flush).or(inside).unwrap_or_else(|| {
                 // Nothing keeps the selection free. Keep the complete L bounded to the selected
                 // monitor's work area rather than leaking onto another monitor.
                 make_l(true, true, safe.right, safe.bottom - action_height)
@@ -1410,19 +1410,22 @@ mod tests {
     #[test]
     fn a_selection_across_the_bottom_gets_the_l_above_it() {
         let viewport = Rect::new(0, 0, 1920, 1040);
-        let selection = Rect::new(0, 790, 1920, 1040);
-        let toolbar = layout(selection, viewport);
-        assert_eq!(
-            toolbar.action_bounds.bottom,
-            selection.top - Toolbar::GAP,
-            "the bar is next to the selection"
-        );
-        for panel in [toolbar.tool_bounds, toolbar.action_bounds] {
-            assert!(!panel.intersects(&selection), "{panel:?}");
-            assert_eq!(panel.right, viewport.right - Toolbar::OUTER_PAD);
-            assert_in_viewport(panel, viewport);
+        // The second one is tall enough for the L inside, which would cover a part of it.
+        for top in [790, 640] {
+            let selection = Rect::new(0, top, 1920, 1040);
+            let toolbar = layout(selection, viewport);
+            assert_eq!(
+                toolbar.action_bounds.bottom,
+                selection.top - Toolbar::GAP,
+                "the bar is next to the selection"
+            );
+            for panel in [toolbar.tool_bounds, toolbar.action_bounds] {
+                assert!(!panel.intersects(&selection), "{panel:?}");
+                assert_eq!(panel.right, viewport.right - Toolbar::OUTER_PAD);
+                assert_in_viewport(panel, viewport);
+            }
+            assert_exact_l_corner(&toolbar);
         }
-        assert_exact_l_corner(&toolbar);
     }
 
     #[test]

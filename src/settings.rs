@@ -5,6 +5,7 @@ use crate::save::default_save_directory;
 use crate::theme::ThemePreference;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{
@@ -96,6 +97,10 @@ pub struct Settings {
     /// They go back into the file until the user chooses something else.
     #[serde(skip)]
     pub(crate) unread: Map<String, Value>,
+    /// The settings that the user changed in this copy since it was saved, by their names in the
+    /// file. For these an `unread` value is replaced, also by the default.
+    #[serde(skip)]
+    pub(crate) chosen: BTreeSet<&'static str>,
 }
 
 impl Default for Settings {
@@ -124,6 +129,7 @@ impl Default for Settings {
             text_background: false,
             startup_offered: false,
             unread: Map::new(),
+            chosen: BTreeSet::new(),
         }
     }
 }
@@ -145,14 +151,22 @@ impl Settings {
         crate::hotkey::settings_path()
     }
 
-    /// Loads settings, returning a user-visible warning when recovery was required.
-    ///
+    /// Loads settings, returning a user-visible warning when recovery was required. The warning
+    /// is in the diagnostics already: a notification can stay unseen.
+    pub fn load_with_warning() -> std::io::Result<(Self, Option<String>)> {
+        let loaded = Self::load_or_recover()?;
+        if let Some(warning) = &loaded.1 {
+            crate::diagnostics::record("settings recovery", warning);
+        }
+        Ok(loaded)
+    }
+
     /// A missing file yields defaults, and so does a single value that cannot be
     /// used. A file that is not a JSON object at all is preserved once under the
     /// cross-process settings lock and then reset to defaults. Every other
     /// read error (sharing violation, permissions, AV lock) is propagated
     /// unchanged and never causes a write over the existing file.
-    pub fn load_with_warning() -> std::io::Result<(Self, Option<String>)> {
+    fn load_or_recover() -> std::io::Result<(Self, Option<String>)> {
         let Some(path) = Self::config_path() else {
             return Ok((
                 Self::default(),
@@ -207,13 +221,9 @@ impl Settings {
         }
     }
 
-    /// Loads settings from disk, recording any recovery warning to diagnostics.
+    /// Loads settings for a caller that has nobody to show a recovery warning to.
     pub fn load() -> std::io::Result<Self> {
-        let (settings, warning) = Self::load_with_warning()?;
-        if let Some(warning) = warning {
-            crate::diagnostics::record("settings recovery", &warning);
-        }
-        Ok(settings)
+        Self::load_with_warning().map(|(settings, _)| settings)
     }
 
     /// Saves settings through a same-directory temporary file and an atomic replacement.
@@ -408,8 +418,13 @@ impl Settings {
         !self.start_with_windows && !self.startup_offered
     }
 
-    /// Remembers that Start with Windows was offered.
-    pub fn mark_startup_offered() -> std::io::Result<()> {
+    /// Offers Start with Windows with `show`, which tells whether the user could see it. An offer
+    /// that was not shown stays due.
+    pub fn offer_startup(&mut self, show: impl FnOnce() -> bool) -> std::io::Result<()> {
+        if !show() {
+            return Ok(());
+        }
+        self.startup_offered = true;
         Self::change_stored(|latest| latest.startup_offered = true)
     }
 
@@ -434,16 +449,13 @@ impl Settings {
             return Ok(());
         }
         let (stored, warning) = Self::load_with_warning()?;
-        match warning {
-            Some(warning) => crate::diagnostics::record("settings recovery", &warning),
-            None => {
-                self.cloud_url = stored.cloud_url;
-                self.skipped_update_version = stored.skipped_update_version;
-                self.announced_update_version = stored.announced_update_version;
-                self.announced_worker_version = stored.announced_worker_version;
-                self.startup_offered = stored.startup_offered || stored.start_with_windows;
-                self.unread = stored.unread;
-            }
+        if warning.is_none() {
+            self.cloud_url = stored.cloud_url;
+            self.skipped_update_version = stored.skipped_update_version;
+            self.announced_update_version = stored.announced_update_version;
+            self.announced_worker_version = stored.announced_worker_version;
+            self.startup_offered = stored.startup_offered || stored.start_with_windows;
+            self.unread = stored.unread;
         }
         Ok(())
     }
@@ -454,9 +466,13 @@ impl Settings {
     pub fn save_merged(&mut self) -> std::io::Result<()> {
         let _lock = crate::instance::SettingsLock::acquire()?;
         self.adopt_stored_elsewhere()?;
+        self.unread
+            .retain(|key, _| !self.chosen.contains(key.as_str()));
         // Whoever switched it on once needs no offer after switching it off again.
         self.startup_offered |= self.start_with_windows;
-        self.save()
+        self.save()?;
+        self.chosen.clear();
+        Ok(())
     }
 
     /// A Cloudflare connection change merges into the latest on-disk preferences under
@@ -735,6 +751,7 @@ mod tests {
             text_background: true,
             startup_offered: true,
             unread: Map::new(),
+            chosen: BTreeSet::new(),
         }
     }
 
@@ -989,14 +1006,41 @@ mod tests {
     }
 
     #[test]
+    fn choosing_the_default_replaces_a_value_of_a_newer_version() {
+        let sandbox = Sandbox::new("settings_chosen_default");
+        let newer = [
+            ("last_tool", serde_json::json!("laser")),
+            ("save_format", serde_json::json!("avif")),
+        ];
+        store_with(&sandbox, &custom_settings(&sandbox), &newer);
+        let mut open = Settings::load().unwrap();
+        assert_eq!(open.save_format, SaveFormat::Png);
+        open.save_merged().expect("save without a choice");
+        assert_eq!(stored_value(&sandbox, "save_format"), "avif");
+
+        open.chosen.insert("save_format");
+        open.save_merged().expect("save");
+        assert_eq!(stored_value(&sandbox, "save_format"), "png");
+        assert_eq!(stored_value(&sandbox, "last_tool"), "laser");
+
+        // The choice was for that value, not for one that a newer version stores later.
+        store_with(&sandbox, &custom_settings(&sandbox), &newer);
+        open.save_merged().expect("save");
+        assert_eq!(stored_value(&sandbox, "save_format"), "avif");
+    }
+
+    #[test]
     fn starting_with_windows_is_offered_once_and_not_to_those_who_know_it() {
         let _sandbox = Sandbox::new("settings_startup_offer");
         let mut settings = Settings::default();
         assert!(settings.startup_offer_due());
         let mut outdated = settings.clone();
-        Settings::mark_startup_offered().expect("remember it");
-        settings = Settings::load().unwrap();
+        settings.offer_startup(|| false).expect("nothing to store");
+        assert!(settings.startup_offer_due(), "nobody saw it");
+        assert!(Settings::load().unwrap().startup_offer_due());
+        settings.offer_startup(|| true).expect("remember it");
         assert!(!settings.startup_offer_due());
+        assert!(!Settings::load().unwrap().startup_offer_due());
 
         // A window that was open meanwhile does not bring the offer back.
         outdated.save_merged().expect("save");

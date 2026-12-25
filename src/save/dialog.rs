@@ -22,6 +22,7 @@ pub fn choose_output_path(
         FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog,
         SIGDN_FILESYSPATH,
     };
+    let _suspend = crate::hotkey::OverlayInputSuspension::new();
     let dialog: IFileSaveDialog =
         unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
     let name: Vec<u16> = generate_screenshot_filename_for(format)

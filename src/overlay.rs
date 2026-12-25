@@ -1,8 +1,8 @@
 use crate::annotation::{
     AnnotationKind, AnnotationObject, AnnotationResizeHandle, EditCommand, HistoryManager,
-    MergeKey, ToolKind, snap_angle_45, snap_square,
+    MergeKey, ToolKind, covered_annotations, follow_region, snap_angle_45, snap_square,
 };
-use crate::capture::{CaptureBuffer, Rect, SelectionHitZone};
+use crate::capture::{CaptureBuffer, Monitor, Rect, SelectionHitZone};
 use crate::clipboard::copy_image;
 use crate::hotkey::{
     WM_OVERLAY_CHAR, WM_OVERLAY_KEYDOWN, register_overlay, set_overlay_ime_composing,
@@ -14,7 +14,7 @@ use crate::settings::{SaveFormat, Settings, show_settings_dialog};
 use crate::toolbar::{MORE_TOOLS, Toolbar, ToolbarAction, ToolbarButton, ToolbarItem};
 use crate::window_snap::{WindowInfo, get_visible_windows, snap_area};
 use std::ffi::c_void;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
     RECT as WIN_RECT, WPARAM,
@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow,
     EVENT_OBJECT_LIVEREGIONCHANGED, GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos,
     GetWindowLongPtrW, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindow, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
     OBJID_CLIENT, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_SHOW, SetCursor,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowTextW,
     ShowWindow, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
@@ -615,17 +615,52 @@ fn dragged_segment(
     ((end.0 - start.0).abs() >= 3 || (end.1 - start.1).abs() >= 3).then_some((start, end))
 }
 
-fn selection_screen_rect(capture: &CaptureBuffer, selection: Rect) -> WIN_RECT {
+/// How many pixels of `area` the `monitors` show.
+fn shown_pixels(monitors: &[Monitor], area: Rect) -> i64 {
+    monitors
+        .iter()
+        .map(|monitor| monitor.bounds.intersection(&area))
+        .map(|part| i64::from(part.width()) * i64::from(part.height()))
+        .sum()
+}
+
+/// How far the window has to move from the captured area for `region`, a rectangle of the screen
+/// that was captured with the monitors `before`, to be seen on those connected `now`. They may
+/// show as much of it as before. Otherwise it goes onto the one that shows most of it, else onto
+/// the primary one, with its top-left corner when it is larger.
+fn offset_onto_screen(region: Rect, before: &[Monitor], now: &[Monitor]) -> (i32, i32) {
+    if shown_pixels(now, region) >= shown_pixels(before, region) {
+        return (0, 0);
+    }
+    let shown_on = |monitor: &Monitor| shown_pixels(std::slice::from_ref(monitor), region);
+    let Some(target) = now
+        .iter()
+        .max_by_key(|monitor| (shown_on(monitor), monitor.primary))
+    else {
+        return (0, 0);
+    };
+    let onto = |start: i32, end: i32, low: i32, high: i32| {
+        start.min(high - (end - start)).max(low) - start
+    };
+    let target = target.bounds;
+    (
+        onto(region.left, region.right, target.left, target.right),
+        onto(region.top, region.bottom, target.top, target.bottom),
+    )
+}
+
+/// `selection`, in client coordinates of a window that covers `window`, on the screen.
+fn selection_screen_rect(window: Rect, selection: Rect) -> WIN_RECT {
     WIN_RECT {
-        left: selection.left + capture.x,
-        top: selection.top + capture.y,
-        right: selection.right + capture.x,
-        bottom: selection.bottom + capture.y,
+        left: selection.left + window.left,
+        top: selection.top + window.top,
+        right: selection.right + window.left,
+        bottom: selection.bottom + window.top,
     }
 }
 
-fn selection_monitor_dpi(capture: &CaptureBuffer, selection: Rect, fallback: u32) -> u32 {
-    let screen_selection = selection_screen_rect(capture, selection);
+fn selection_monitor_dpi(window: Rect, selection: Rect, fallback: u32) -> u32 {
+    let screen_selection = selection_screen_rect(window, selection);
     let monitor = unsafe { MonitorFromRect(&screen_selection, MONITOR_DEFAULTTONEAREST) };
     monitor_dpi(monitor, fallback)
 }
@@ -650,15 +685,15 @@ fn monitor_dpi(monitor: HMONITOR, fallback: u32) -> u32 {
     }
 }
 
-fn selection_work_viewport(capture: &CaptureBuffer, selection: Rect) -> Rect {
-    let screen_selection = selection_screen_rect(capture, selection);
+fn selection_work_viewport(window: Rect, selection: Rect) -> Rect {
+    let screen_selection = selection_screen_rect(window, selection);
     let monitor = unsafe { MonitorFromRect(&screen_selection, MONITOR_DEFAULTTONEAREST) };
-    monitor_work_viewport(monitor, capture)
+    monitor_work_viewport(monitor, window)
 }
 
-/// Work area of `monitor` in capture coordinates; the whole capture when Windows cannot report
-/// it or when the monitor was attached after the capture and lies outside of it.
-fn monitor_work_viewport(monitor: HMONITOR, capture: &CaptureBuffer) -> Rect {
+/// Work area of `monitor` in client coordinates of a window that covers `window`; all of it when
+/// Windows cannot report it or when the monitor was attached after the capture and lies outside.
+fn monitor_work_viewport(monitor: HMONITOR, window: Rect) -> Rect {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -668,14 +703,14 @@ fn monitor_work_viewport(monitor: HMONITOR, capture: &CaptureBuffer) -> Rect {
         let _ = GetMonitorInfoW(monitor, &mut info);
     }
     let work = Rect::new(
-        info.rcWork.left - capture.x,
-        info.rcWork.top - capture.y,
-        info.rcWork.right - capture.x,
-        info.rcWork.bottom - capture.y,
+        info.rcWork.left - window.left,
+        info.rcWork.top - window.top,
+        info.rcWork.right - window.left,
+        info.rcWork.bottom - window.top,
     )
-    .clamp(capture.width, capture.height);
+    .clamp(window.width(), window.height());
     if work.is_empty() {
-        Rect::new(0, 0, capture.width, capture.height)
+        Rect::new(0, 0, window.width(), window.height())
     } else {
         work
     }
@@ -722,26 +757,36 @@ enum DragSelectionAction {
     Resize(SelectionHitZone),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct DragSelectionState {
     original_selection: Rect,
     action: DragSelectionAction,
     last_pos: (i32, i32),
     /// Pointer offset from the grabbed edge at press time (resizes only).
     grab: (i32, i32),
+    /// The annotations that were covered at press time; they do not follow a move.
+    covered: Vec<usize>,
 }
 
 impl DragSelectionState {
-    fn new(selection: Rect, action: DragSelectionAction, press: (i32, i32)) -> Self {
-        let grab = match action {
-            DragSelectionAction::Move => (0, 0),
-            DragSelectionAction::Resize(zone) => resize_grab_offset(zone, selection, press),
+    fn new(
+        selection: Rect,
+        action: DragSelectionAction,
+        press: (i32, i32),
+        objects: &[AnnotationObject],
+    ) -> Self {
+        let (grab, covered) = match action {
+            DragSelectionAction::Move => ((0, 0), covered_annotations(objects)),
+            DragSelectionAction::Resize(zone) => {
+                (resize_grab_offset(zone, selection, press), Vec::new())
+            }
         };
         Self {
             original_selection: selection,
             action,
             last_pos: press,
             grab,
+            covered,
         }
     }
 }
@@ -843,8 +888,26 @@ fn stop_text_input(hwnd: HWND) {
     set_overlay_ime_composing(false);
 }
 
+/// Names an open editor to what can outlive it, such as a save. The window handle alone would not
+/// do: Windows gives that of a closed window to a new one, which can be the next editor.
+pub struct EditorLink {
+    window: HWND,
+    open: Weak<()>,
+}
+
+impl EditorLink {
+    /// The window of the editor; `None` once that has closed or is about to.
+    pub fn window(&self) -> Option<HWND> {
+        let open = self.open.strong_count() > 0 && unsafe { IsWindow(self.window) }.as_bool();
+        open.then_some(self.window)
+    }
+}
+
 pub struct OverlayState {
     capture: Rc<CaptureBuffer>,
+    /// How far the window is from the area it was captured from: (0, 0) unless the display with
+    /// the region is gone.
+    window_offset: (i32, i32),
     mode: OverlayMode,
     drag_start: Option<(i32, i32)>,
     committed_selection: Option<Rect>,
@@ -899,8 +962,9 @@ pub struct OverlayState {
     bits_ptr: *mut u8,
 
     committed_result: bool,
-    /// The image was handed to its upload card or pin and the window is about to close.
-    closing: bool,
+    /// What each [`EditorLink`] to this editor lives by; `None` once the image was handed to its
+    /// upload card or pin and the window is about to close.
+    open: Option<Rc<()>>,
     setup_pending: bool,
     /// The state has changed since the back buffer was drawn.
     scene_dirty: bool,
@@ -965,9 +1029,7 @@ impl OverlayState {
             {
                 let dx = drag.original_selection.left - current.left;
                 let dy = drag.original_selection.top - current.top;
-                for object in &mut self.objects {
-                    object.follow_region(dx, dy);
-                }
+                follow_region(&mut self.objects, &drag.covered, dx, dy);
             }
             self.committed_selection = Some(drag.original_selection);
             cancelled = true;
@@ -1004,8 +1066,9 @@ impl OverlayState {
     }
 
     /// Moves `region`, the committed selection, by `(dx, dy)` as far as the capture allows,
-    /// and the annotations that follow it. Returns how far it went.
-    fn move_region(&mut self, region: Rect, dx: i32, dy: i32) -> (i32, i32) {
+    /// and the annotations that follow it, which the `covered` ones do not. Returns how far it
+    /// went.
+    fn move_region(&mut self, region: Rect, dx: i32, dy: i32, covered: &[usize]) -> (i32, i32) {
         let dx = dx.clamp(-region.left, self.capture.width - region.right);
         let dy = dy.clamp(-region.top, self.capture.height - region.bottom);
         self.committed_selection = Some(Rect::new(
@@ -1014,9 +1077,7 @@ impl OverlayState {
             region.right + dx,
             region.bottom + dy,
         ));
-        for object in &mut self.objects {
-            object.follow_region(dx, dy);
-        }
+        follow_region(&mut self.objects, covered, dx, dy);
         (dx, dy)
     }
 
@@ -1221,7 +1282,9 @@ impl OverlayState {
         let before = self
             .committed_selection
             .filter(|_| self.mode == OverlayMode::SelectionActive);
-        let target = self.capture.monitor_selection(cursor, before);
+        let (dx, dy) = self.window_offset;
+        let captured_at = (cursor.0 - dx, cursor.1 - dy);
+        let target = self.capture.monitor_selection(captured_at, before);
         self.commit_selection(hwnd, target);
         if let Some(before) = before
             && let Some(after) = self.committed_selection
@@ -1231,6 +1294,7 @@ impl OverlayState {
                 before,
                 after,
                 shift: (0, 0),
+                covered: Vec::new(),
             });
         }
     }
@@ -1374,6 +1438,7 @@ impl OverlayState {
     pub fn create_test_state(capture: Rc<CaptureBuffer>) -> Self {
         Self {
             capture,
+            window_offset: (0, 0),
             mode: OverlayMode::Hovering,
             drag_start: None,
             committed_selection: None,
@@ -1413,7 +1478,7 @@ impl OverlayState {
             old_bmp: HGDIOBJ::default(),
             bits_ptr: std::ptr::null_mut(),
             committed_result: false,
-            closing: false,
+            open: Some(Rc::default()),
             setup_pending: false,
             scene_dirty: false,
             painted: None,
@@ -1483,6 +1548,7 @@ impl OverlayState {
                 selection,
                 DragSelectionAction::Move,
                 (0, 0),
+                &self.objects,
             ));
         }
     }
@@ -1581,6 +1647,7 @@ impl OverlayState {
         ) && self.thickness_input.take().is_some()
         {
             set_overlay_text_editing(false);
+            self.redraw(hwnd);
         }
         // Picking a color or the background box restyles the text being typed instead of
         // ending it.
@@ -1783,9 +1850,31 @@ impl OverlayState {
         }
     }
 
-    /// The displays changed while the editor is open. The window was put back over the area it
-    /// was captured from, so the image, the region and the annotations stay as they are; the
-    /// toolbar goes to a display that is still there.
+    /// The area of the screen that the window covers.
+    fn window_area(&self) -> Rect {
+        let (dx, dy) = self.window_offset;
+        let (x, y) = (self.capture.x + dx, self.capture.y + dy);
+        Rect::new(x, y, x + self.capture.width, y + self.capture.height)
+    }
+
+    /// The area for the window now that `monitors` are connected: the one it was captured from,
+    /// or beside it when the region would be out of sight there. Without a region it needs no
+    /// other place: every capture holds the top-left corner of the primary display, and that is
+    /// where Windows has its origin.
+    fn place_window(&mut self, monitors: &[Monitor]) -> Rect {
+        self.window_offset = self
+            .committed_selection
+            .filter(|_| self.mode == OverlayMode::SelectionActive)
+            .map_or((0, 0), |region| {
+                let region = self.capture.screen_rect(region);
+                offset_onto_screen(region, &self.capture.monitors, monitors)
+            });
+        self.window_area()
+    }
+
+    /// The displays changed while the editor is open, and the window was put in its place. The
+    /// image, the region and the annotations stay as they are; the toolbar goes to a display
+    /// that is still there.
     fn displays_changed(&mut self, hwnd: HWND) {
         self.redraw(hwnd);
         let text = crate::i18n::t("The displays changed. The screenshot stays as it was taken.");
@@ -2086,6 +2175,10 @@ impl OverlayState {
                     MergeKey::Nudge,
                 );
             } else if let Some(before) = self.committed_selection {
+                let covered = self
+                    .history
+                    .covered_in_run(std::time::Instant::now())
+                    .unwrap_or_else(|| covered_annotations(&self.objects));
                 let shift = if ctrl_down {
                     let mut resized = before;
                     resized.right = (before.right + dx).clamp(
@@ -2099,7 +2192,7 @@ impl OverlayState {
                     self.committed_selection = Some(resized);
                     (0, 0)
                 } else {
-                    self.move_region(before, dx, dy)
+                    self.move_region(before, dx, dy, &covered)
                 };
                 if let Some(after) = self.committed_selection.filter(|after| *after != before) {
                     self.history.record_merge(
@@ -2107,6 +2200,7 @@ impl OverlayState {
                             before,
                             after,
                             shift,
+                            covered,
                         },
                         MergeKey::Nudge,
                     );
@@ -2223,6 +2317,10 @@ impl OverlayState {
     }
 
     fn handle_char(&mut self, hwnd: HWND, ch_code: u32) -> LRESULT {
+        // As for key presses, see `handle_key_down`.
+        if self.has_active_gesture() {
+            return LRESULT(0);
+        }
         if let Some(digits) = &mut self.thickness_input {
             if let Some(digit @ '0'..='9') = char::from_u32(ch_code)
                 && digits.len() < 2
@@ -2339,7 +2437,7 @@ impl OverlayState {
         });
         let started = self.export_image(selection).and_then(|image| {
             let notify = self.settings.notify_after_save;
-            crate::pin::save(image, destination, format, notify, hwnd)
+            crate::pin::save(image, destination, format, notify, self.link(hwnd))
         });
 
         if started.is_err() || !self.settings.close_after_action {
@@ -2366,11 +2464,12 @@ impl OverlayState {
         let (pixels, image_width, image_height) =
             crate::save::extract_selection(buffer, width, height, &selection)?;
         let placed = selection.clamp(width, height);
+        let window = self.window_area();
         Ok(crate::pin::PinImage {
             pixels,
             width: image_width,
             height: image_height,
-            origin: (self.capture.x + placed.left, self.capture.y + placed.top),
+            origin: (window.left + placed.left, window.top + placed.top),
             format: self.settings.save_format,
             jpeg_quality: self.settings.jpeg_quality,
         })
@@ -2416,21 +2515,31 @@ impl OverlayState {
         let prepared = crate::upload::prepare(pixels, width, height, &selection, &self.settings);
         self.composite_scene();
         let prepared = prepared?;
+        let window = self.window_area();
         let anchor = windows::Win32::Foundation::POINT {
-            x: self.capture.x + (selection.left + selection.right) / 2,
-            y: self.capture.y + (selection.top + selection.bottom) / 2,
+            x: window.left + (selection.left + selection.right) / 2,
+            y: window.top + (selection.top + selection.bottom) / 2,
         };
         Ok((prepared, anchor))
     }
 
-    /// The upload continues in its toast: the editor counts as committed and closes. Until it
-    /// has, `closing` keeps a request that is already queued from exporting a second time.
+    /// The upload continues in its toast: the editor counts as committed and closes. It is no
+    /// longer `open` from here on, so a request that is already queued does not export a second
+    /// time, and a save that fails does not report to a window that nobody sees any more.
     fn finish_upload(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
         self.mark_exported();
         unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }
             .map_err(|error| crate::i18n::tf("Could not close the editor: {}", &[&error]))?;
-        self.closing = true;
+        self.open = None;
         Ok(())
+    }
+
+    /// Names this editor, whose window is `hwnd`, to a save.
+    fn link(&self, hwnd: HWND) -> EditorLink {
+        EditorLink {
+            window: hwnd,
+            open: self.open.as_ref().map_or_else(Weak::new, Rc::downgrade),
+        }
     }
 
     /// Asks the window to pin the selection. The pin window is opened by the window
@@ -2913,7 +3022,7 @@ mod tests {
         let region = state.committed_selection().unwrap();
         let frame = state.objects[0].kind.clone();
         let fixed = [
-            redaction(Rect::new(200, 200, 300, 220)),
+            redaction(Rect::new(300, 200, 400, 220)),
             AnnotationKind::Blur {
                 rect: Rect::new(120, 300, 180, 340),
                 block_size: DEFAULT_BLUR_BLOCK,
@@ -2934,9 +3043,10 @@ mod tests {
             region,
             DragSelectionAction::Move,
             (200, 200),
+            &state.objects,
         ));
         // The left border of the capture is 100 px away and stops the move.
-        assert_eq!(state.move_region(region, -300, 10), (-100, 10));
+        assert_eq!(state.move_region(region, -300, 10, &[]), (-100, 10));
         assert_eq!(
             state.committed_selection(),
             Some(Rect::new(0, 110, 400, 410))
@@ -3061,6 +3171,7 @@ mod tests {
             original,
             DragSelectionAction::Move,
             (200, 200),
+            &state.objects,
         ));
         state.committed_selection = Some(Rect::new(140, 125, 540, 425));
         state.objects[0].translate(40, 25);
@@ -3078,6 +3189,7 @@ mod tests {
             original,
             DragSelectionAction::Resize(SelectionHitZone::RightEdge),
             (500, 250),
+            &state.objects,
         ));
         state.committed_selection = Some(Rect::new(100, 100, 460, 400));
         assert_eq!(state.handle_escape_action(), EscapeAction::CancelledGesture);
@@ -3209,11 +3321,12 @@ mod tests {
         let original = state.committed_selection();
         drag_new_region(&mut state, OTHER_REGION);
         // Moving the region makes history but no drawings.
-        let (dx, dy) = state.move_region(OTHER_REGION, 5, 0);
+        let (dx, dy) = state.move_region(OTHER_REGION, 5, 0, &[]);
         state.history.record(EditCommand::Selection {
             before: OTHER_REGION,
             after: state.committed_selection().unwrap(),
             shift: (dx, dy),
+            covered: Vec::new(),
         });
         assert_eq!(
             state.handle_escape_action(),

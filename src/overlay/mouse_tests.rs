@@ -312,6 +312,57 @@ fn the_border_moves_the_region_with_its_annotations() {
 }
 
 #[test]
+fn what_a_redaction_covers_stays_under_it_when_the_region_is_dragged() {
+    let redaction = AnnotationKind::Redact {
+        rect: Rect::new(140, 140, 260, 260),
+    };
+    let covering = || {
+        let mut state = selecting();
+        state
+            .objects
+            .push(AnnotationObject::new(9, redaction.clone()));
+        Editor::new(state)
+    };
+    let mut editor = covering();
+    editor.drag((200, 98), (230, 88));
+    let moved = Rect::new(130, 90, 530, 390);
+    assert_eq!(editor.state.committed_selection(), Some(moved));
+    assert_eq!(frame(&editor.state), FRAME);
+    editor.ctrl('Z');
+    assert_eq!(editor.state.committed_selection(), Some(REGION));
+    assert_eq!(frame(&editor.state), FRAME);
+    editor.ctrl('Y');
+    assert_eq!(editor.state.committed_selection(), Some(moved));
+    assert_eq!(frame(&editor.state), FRAME);
+
+    // The same with a move that Esc takes back.
+    let mut editor = covering();
+    editor.press((200, 98));
+    editor.move_to((230, 88));
+    editor.state.handle_escape_action();
+    assert_eq!(editor.state.committed_selection(), Some(REGION));
+    assert_eq!(frame(&editor.state), FRAME);
+}
+
+#[test]
+fn a_drawing_that_passes_a_redaction_during_a_drag_goes_on_with_the_region() {
+    let mut state = selecting();
+    let redaction = AnnotationKind::Redact {
+        rect: Rect::new(270, 150, 290, 250),
+    };
+    state.objects.push(AnnotationObject::new(9, redaction));
+    let mut editor = Editor::new(state);
+    editor.press((200, 98));
+    for x in [230, 260, 290] {
+        editor.move_to((x, 98));
+    }
+    editor.release((290, 98));
+    assert_eq!(frame(&editor.state), Rect::new(240, 150, 340, 250));
+    editor.ctrl('Z');
+    assert_eq!(frame(&editor.state), FRAME);
+}
+
+#[test]
 fn the_size_readout_lights_up_only_when_the_pointer_enters_or_leaves_it() {
     let mut state = selecting();
     state.hud_rect = Some(Rect::new(100, 40, 240, 70));
@@ -681,6 +732,31 @@ fn a_press_beside_the_open_width_wheel_closes_it() {
     editor.click((400, 350));
     assert_eq!(editor.state.thickness_input, None);
     assert!(!crate::hotkey::is_overlay_text_editing());
+}
+
+#[test]
+fn an_open_width_wheel_leaves_the_screen_when_it_closes() {
+    // A button that opens a window or a menu, which draws nothing in the editor itself.
+    for action in [ToolbarAction::AllCommands, ToolbarAction::Settings] {
+        let mut editor = with_open_wheel();
+        let window = editor.window.0;
+        editor.state.scene_dirty = false;
+        let item = ToolbarItem::Action(action);
+        editor.state.activate_toolbar_item(window, item, (0, 0));
+        assert_eq!(editor.state.thickness_input, None);
+        assert!(editor.state.scene_dirty, "{action:?}");
+    }
+
+    // A press outside the region with a drawing tool, which does nothing else.
+    let mut editor = with_open_wheel();
+    editor.state.toolbar = None;
+    editor.state.set_selected_id(None);
+    editor.state.select_tool(ToolKind::Pen);
+    editor.state.scene_dirty = false;
+    let region = editor.state.committed_selection().unwrap();
+    editor.press((region.right + 60, region.bottom + 60));
+    assert_eq!(editor.state.thickness_input, None);
+    assert!(editor.state.scene_dirty);
 }
 
 #[test]

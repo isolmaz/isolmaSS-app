@@ -176,7 +176,7 @@ impl OverlayState {
     /// A worker that has ended cannot refuse them forever, even if its message was lost: its
     /// result is applied here, and once the user has seen it the next export goes through.
     pub(super) fn export_blocked(&mut self, hwnd: HWND) -> bool {
-        if self.closing {
+        if self.open.is_none() {
             return true;
         }
         if !self.is_redacting() {

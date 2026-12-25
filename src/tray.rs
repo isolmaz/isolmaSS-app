@@ -1,6 +1,6 @@
 use crate::settings::Settings;
 use crate::updater::UpdateInfo;
-use rules::{NoticeAction, Refusal};
+use rules::{Busy, NoticeAction, Refusal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
@@ -164,12 +164,29 @@ fn push_pending(command: TrayCommand) -> bool {
 /// a command produced during a nested modal session is delivered right after
 /// that session returns instead of being dropped.
 pub fn queue_command(command: TrayCommand) {
-    if command == TrayCommand::Exit {
-        // Only a save that fails from here on keeps the app open; see `pin::take_failed_save`.
-        crate::pin::take_failed_save();
-    }
     push_pending(command);
     notify_tray_wakeup();
+}
+
+/// Queues a command that the user gave in the tray menu, or the installer with `WM_CLOSE`, and
+/// tells the user when it has to wait.
+fn request(command: TrayCommand) {
+    let busy = Busy {
+        window: crate::hotkey::is_overlay_active() || crate::hotkey::overlay_input_suspended(),
+        capture: capture_pending(),
+        upload: crate::toast::upload_in_flight(),
+        save: crate::pin::saving(),
+    };
+    let quits = command == TrayCommand::Exit;
+    let delay = rules::delay(quits, busy);
+    queue_command(command);
+    let Some((title, message)) = delay else {
+        return;
+    };
+    show_notification(title, message);
+    if !quits && let Some(window) = waiting_window() {
+        crate::ui::bring_to_front(window);
+    }
 }
 
 /// Whether commands wait for the daemon message loop.
@@ -465,28 +482,7 @@ unsafe extern "system" fn tray_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            queue_command(TrayCommand::Exit);
-            if crate::hotkey::is_overlay_active()
-                || crate::hotkey::overlay_input_suspended()
-                || capture_pending()
-            {
-                show_notification(
-                    crate::i18n::t("Quit requested"),
-                    crate::i18n::t(
-                        "isolmaSS will quit after the current capture or window closes.",
-                    ),
-                );
-            } else if crate::toast::upload_in_flight() {
-                show_notification(
-                    crate::i18n::t("Quit requested"),
-                    crate::i18n::t("isolmaSS will quit after the upload finishes."),
-                );
-            } else if crate::pin::saving() {
-                show_notification(
-                    crate::i18n::t("Quit requested"),
-                    crate::i18n::t("isolmaSS will quit after the screenshot is saved."),
-                );
-            }
+            request(TrayCommand::Exit);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -604,7 +600,7 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         Ok(Some(TrayCommand::Capture(triggered))) => queue_capture(triggered),
         Ok(Some(TrayCommand::CaptureLastRegion(triggered))) => queue_last_region_capture(triggered),
         Ok(Some(TrayCommand::Settings)) => request_settings(),
-        Ok(Some(command)) => queue_command(command),
+        Ok(Some(command)) => request(command),
         Ok(None) => {}
         Err(error) => crate::ui::error(
             hwnd,
@@ -752,8 +748,9 @@ pub fn show_update_offer(update: UpdateInfo) -> bool {
     )
 }
 
-/// Offers to start with Windows; a click asks for the decision.
-pub fn show_startup_offer() {
+/// Offers to start with Windows; a click asks for the decision. False when Windows did not take
+/// the notification.
+pub fn show_startup_offer() -> bool {
     notify(
         crate::i18n::t("Keep isolmaSS ready after a restart?"),
         crate::i18n::t(
@@ -761,7 +758,7 @@ pub fn show_startup_offer() {
         ),
         false,
         Some(NoticeAction::OfferStartup),
-    );
+    )
 }
 
 fn notify(title: &str, message: &str, user_requested: bool, action: Option<NoticeAction>) -> bool {

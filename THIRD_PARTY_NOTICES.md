@@ -2,7 +2,7 @@
 
 isolmaSS uses the following crates from `Cargo.lock`. The MIT option is used where a crate offers MIT or Apache-2.0. Unicode data carries its additional notice. Build-time and target-specific crates are listed as well. Update this file when the lockfile changes.
 
-## itoa 1.0.18, proc-macro2 1.0.107, quote 1.0.47, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.151, syn 2.0.119, syn 3.0.4, unicode-ident 1.0.24, zmij 1.0.23
+## itoa 1.0.18, proc-macro2 1.0.107, quote 1.0.47, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 2.0.119, syn 3.0.4, unicode-ident 1.0.24, zmij 1.0.23
 
 ```text
 Permission is hereby granted, free of charge, to any

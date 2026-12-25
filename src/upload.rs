@@ -4,8 +4,8 @@
 use crate::capture::Rect;
 use crate::cloudflare_oauth::WORKER_VERSION;
 use crate::cloudflare_setup::{
-    self, CloudCredentials, Failure, LimitWarning, LinkTerms, MAX_UPLOAD_BYTES, RequestBody,
-    UploadProgress,
+    self, Answer, CloudCredentials, Failure, LimitWarning, LinkTerms, MAX_UPLOAD_BYTES,
+    RequestBody, UploadProgress,
 };
 use crate::save::save_buffer_to_image;
 use crate::settings::{SaveFormat, Settings};
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 pub mod card;
 mod glue;
@@ -39,15 +40,29 @@ impl TemporaryScreenshot {
     /// Takes over the encoded file at `path`.
     fn own(path: PathBuf) -> Self {
         use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+        };
         let hold = std::fs::File::options()
-            .read(true)
-            .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+            // The attributes include the time of the last change, which `keep_for_the_sweep` sets.
+            .access_mode((FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES).0)
+            .share_mode(FILE_SHARE_READ.0)
             .open(&path)
             .ok();
         Self {
             path,
             hold,
             keep: AtomicBool::new(false),
+        }
+    }
+
+    /// Leaves the file to the sweep of old files, which goes by the time of the last change:
+    /// the file stays for a full day from now, however long the card was open.
+    fn keep_for_the_sweep(&self) {
+        self.keep.store(true, Ordering::Release);
+        if let Some(hold) = &self.hold {
+            // Without the new time the file is still there, only not for as long.
+            let _ = hold.set_modified(SystemTime::now());
         }
     }
 }
@@ -125,10 +140,9 @@ impl Prepared {
 
     /// [`Self::save`] for a card that goes away without the user having decided about its
     /// image. If that fails, the encoded file outlives this value and stays in the staging
-    /// folder until the sweep of old files.
+    /// folder for another day.
     pub fn rescue(&self) -> Result<PathBuf, String> {
-        self.save()
-            .inspect_err(|_| self.file.keep.store(true, Ordering::Release))
+        self.save().inspect_err(|_| self.file.keep_for_the_sweep())
     }
 }
 
@@ -281,8 +295,7 @@ pub struct SendFailure {
 }
 
 /// The shape of [`cloudflare_setup::upload_request`]: origin, bearer token, content type,
-/// password and expiry, image file, progress callback and cancel flag; the status and body
-/// back.
+/// password and expiry, image file, progress callback and cancel flag; the answer back.
 type UploadRequest<'a> = dyn FnMut(
         &str,
         &str,
@@ -291,24 +304,26 @@ type UploadRequest<'a> = dyn FnMut(
         &Path,
         UploadProgress<'_>,
         &AtomicBool,
-    ) -> Result<(u32, Vec<u8>), Failure>
+    ) -> Result<Answer, Failure>
     + 'a;
 
 /// Sends the prepared screenshot through `request`, the HTTPS call to the Worker
 /// ([`send`] passes [`cloudflare_setup::upload_request`]), and returns its share link with
-/// what the Worker reports about itself.
+/// what the Worker reports about itself. `version` asks the Worker for its version, which a
+/// refusal can depend on.
 fn send_with(
     prepared: &Prepared,
     progress: UploadProgress<'_>,
     cancel: &AtomicBool,
     request: &mut UploadRequest<'_>,
+    version: &mut dyn FnMut() -> Option<u64>,
 ) -> Result<Uploaded, SendFailure> {
     let type_name = match prepared.format {
         SaveFormat::Png => "image/png",
         SaveFormat::Jpeg => "image/jpeg",
     };
     let origin = prepared.credentials.origin.as_str();
-    let (status, body) = request(
+    let answer = request(
         origin,
         &prepared.credentials.upload_token,
         type_name,
@@ -324,13 +339,13 @@ fn send_with(
         reason: failure.message,
         maybe_stored: failure.delivered,
     })?;
-    if status != 201 {
+    if answer.status != 201 {
         return Err(SendFailure {
-            reason: cloudflare_setup::rejection(status, &body, Some(prepared.bytes)),
-            maybe_stored: false,
+            reason: cloudflare_setup::upload_rejection(&answer, prepared.bytes, version),
+            maybe_stored: answer.maybe_stored(),
         });
     }
-    read_receipt(prepared, &body).map_err(|reason| SendFailure {
+    read_receipt(prepared, &answer.body).map_err(|reason| SendFailure {
         reason,
         maybe_stored: true,
     })
@@ -389,7 +404,7 @@ fn delete_with(prepared: &Prepared, url: &str, request: &mut ApiRequest<'_>) -> 
     )?;
     match status {
         200..=299 | 404 => Ok(()),
-        _ => Err(cloudflare_setup::rejection(status, &body, None)),
+        _ => Err(cloudflare_setup::rejection(status, &body)),
     }
 }
 
@@ -452,9 +467,14 @@ fn browser_target(url: &str) -> Result<Vec<u16>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::settings::test_env::{Sandbox, TempDir, lock};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    /// Serializes the tests that change the last link.
+    pub(crate) static LAST_LINK_LOCK: Mutex<()> = Mutex::new(());
 
     const ORIGIN: &str = "https://isolmass-share-abc.example.workers.dev";
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -678,9 +698,18 @@ mod tests {
         std::fs::write(&blocked, b"x").unwrap();
         upload.save_directory = blocked;
         assert!(upload.save().is_err());
+        // The card was open for days, longer than the sweep lets a file live.
+        let day = Duration::from_secs(24 * 60 * 60);
+        std::fs::File::options()
+            .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
+            .open(&encoded)
+            .and_then(|file| file.set_modified(SystemTime::now() - 3 * day))
+            .expect("an old file");
         assert!(upload.rescue().is_err());
         drop(upload);
-        assert!(encoded.exists(), "left for the sweep instead of being lost");
+        let changed = std::fs::metadata(&encoded).and_then(|kept| kept.modified());
+        let changed = changed.expect("left for the sweep instead of being lost");
+        assert!(changed + day > SystemTime::now() + day / 2, "from now on");
 
         let upload = prepared(&dir, SaveFormat::Png, None, b"encoded image");
         assert!(upload.rescue().is_ok());
@@ -785,8 +814,9 @@ mod tests {
         assert!(folder.is_dir());
     }
 
-    /// A prepared upload of `content` as a file below `dir`.
-    fn prepared(
+    /// A prepared upload of `content` as a file below `dir`, which is saved in its folder
+    /// `shots`.
+    pub(crate) fn prepared(
         dir: &TempDir,
         format: SaveFormat,
         password: Option<&str>,
@@ -811,7 +841,17 @@ mod tests {
         upload: &Prepared,
         request: &mut UploadRequest<'_>,
     ) -> Result<Uploaded, SendFailure> {
-        send_with(upload, None, &AtomicBool::new(false), request)
+        send_with(upload, None, &AtomicBool::new(false), request, &mut || None)
+    }
+
+    /// The Worker's answer to an image that was sent in full.
+    fn replied(status: u32, body: impl Into<Vec<u8>>) -> Result<Answer, Failure> {
+        Ok(Answer {
+            status,
+            body: body.into(),
+            retry_after: false,
+            complete: true,
+        })
     }
 
     fn receipt(origin: &str, id: &str, url_id: &str) -> Vec<u8> {
@@ -849,8 +889,9 @@ mod tests {
                         cancel.load(Ordering::Acquire),
                     ));
                     progress.expect("the progress callback is passed on")(13, 26);
-                    Ok((201, receipt(ORIGIN, &id, &id)))
+                    replied(201, receipt(ORIGIN, &id, &id))
                 },
+                &mut || None,
             )
             .expect("share link");
 
@@ -904,11 +945,11 @@ mod tests {
         let _sandbox = Sandbox::new("upload_rejected");
         let dir = TempDir::new("upload_rejected_file");
         let upload = prepared(&dir, SaveFormat::Png, None, &vec![0; 1_500_000]);
+        let answered = |status: u32, body: &[u8]| {
+            send_plainly(&upload, &mut |_, _, _, _, _, _, _| replied(status, body)).unwrap_err()
+        };
         let rejected = |status: u32, body: &[u8]| {
-            let failure = send_plainly(&upload, &mut |_, _, _, _, _, _, _| {
-                Ok((status, body.to_vec()))
-            })
-            .unwrap_err();
+            let failure = answered(status, body);
             assert!(!failure.maybe_stored, "a refused image is not online");
             failure.reason
         };
@@ -918,11 +959,45 @@ mod tests {
             too_large.contains("(1.5 MB)"),
             "the size of the capture is reported: {too_large}"
         );
-        assert!(rejected(500, b"").contains("temporarily unavailable"));
         assert_eq!(
             rejected(403, br#"{"error":"Forbidden here"}"#),
             "Forbidden here"
         );
+        assert!(rejected(507, b"{}").contains("storage is full"));
+        // Any other server error can come after the image was stored.
+        for status in [500, 502, 503, 504, 522] {
+            let failure = answered(status, b"");
+            assert!(failure.maybe_stored, "{status}");
+            assert!(failure.reason.contains("temporarily unavailable"));
+        }
+    }
+
+    #[test]
+    fn a_429_without_an_end_is_explained_by_the_version_of_the_worker() {
+        let _sandbox = Sandbox::new("upload_limit_cause");
+        let dir = TempDir::new("upload_limit_cause_file");
+        let upload = prepared(&dir, SaveFormat::Png, None, b"image");
+        let refused = |version: Option<u64>| {
+            let failure = send_with(
+                &upload,
+                None,
+                &AtomicBool::new(false),
+                &mut |_, _, _, _, _, _, _| {
+                    replied(429, br#"{"error":"Upload limit reached."}"#.as_slice())
+                },
+                &mut || version,
+            )
+            .unwrap_err();
+            assert!(!failure.maybe_stored);
+            failure.reason
+        };
+        for unclear in [refused(None), refused(Some(3))] {
+            assert!(unclear.contains("upload limit is reached"), "{unclear}");
+            assert!(unclear.contains("storage is full"), "{unclear}");
+        }
+        let storage = refused(Some(4));
+        assert!(!storage.contains("upload limit"), "{storage}");
+        assert!(storage.contains("storage is full"), "{storage}");
     }
 
     #[test]
@@ -930,8 +1005,10 @@ mod tests {
         let dir = TempDir::new("upload_receipt");
         let upload = prepared(&dir, SaveFormat::Png, None, b"image");
         let answer = |body: Vec<u8>| {
-            let failure = send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((201, body.clone())))
-                .unwrap_err();
+            let failure = send_plainly(&upload, &mut |_, _, _, _, _, _, _| {
+                replied(201, body.clone())
+            })
+            .unwrap_err();
             assert!(failure.maybe_stored, "the Worker did accept the image");
             failure.reason
         };
@@ -962,8 +1039,10 @@ mod tests {
         let url = format!("{ORIGIN}/i/{id}");
         let answer = |extra: &str| {
             let body = format!(r#"{{"id":"{id}","url":"{url}"{extra}}}"#).into_bytes();
-            send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((201, body.clone())))
-                .expect("a stored image")
+            send_plainly(&upload, &mut |_, _, _, _, _, _, _| {
+                replied(201, body.clone())
+            })
+            .expect("a stored image")
         };
         let expected = |storage: bool, worker_update: bool| Uploaded {
             url: url.clone(),
@@ -1011,7 +1090,7 @@ mod tests {
                 let attempt = upload.clone();
                 let failure = send_plainly(&attempt, &mut |_, _, _, link, _, _, _| {
                     terms.push((link.password.map(str::to_string), link.expires_in));
-                    Ok((503, b"{}".to_vec()))
+                    replied(503, "{}")
                 })
                 .unwrap_err();
                 assert!(!failure.reason.contains(OWN), "{}", failure.reason);
@@ -1041,7 +1120,7 @@ mod tests {
             .expect("prepare")
             .with_options(chosen(Some(OWN), None));
         assert_eq!(upload.card(), card::Card::new(true, false));
-        send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((500, Vec::new()))).unwrap_err();
+        send_plainly(&upload, &mut |_, _, _, _, _, _, _| replied(500, "")).unwrap_err();
         let stored = cloudflare_setup::load_credentials(ORIGIN).expect("the keys");
         assert_eq!(stored.share_password, None, "the next upload has none");
         let settings = std::fs::read_to_string(sandbox.settings_file()).expect("settings");
@@ -1060,7 +1139,7 @@ mod tests {
             send_plainly(upload, &mut |_, bearer, _, link, _, _, _| {
                 let password = link.password.map(str::to_string);
                 seen = Some((bearer.to_string(), password, link.expires_in));
-                Ok((401, b"{}".to_vec()))
+                replied(401, "{}")
             })
             .unwrap_err();
             seen.expect("a request")
@@ -1088,9 +1167,11 @@ mod tests {
             let upload = prepared(&dir, SaveFormat::Png, None, b"image")
                 .with_options(chosen(None, expires_in));
             let body = format!(r#"{{"id":"{id}","url":"{url}"{extra}}}"#).into_bytes();
-            send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((201, body.clone())))
-                .expect("a stored image")
-                .expiry
+            send_plainly(&upload, &mut |_, _, _, _, _, _, _| {
+                replied(201, body.clone())
+            })
+            .expect("a stored image")
+            .expiry
         };
         let taken = r#","version":7,"expires_at":1800000000"#;
         assert_eq!(expiry(Some(3600), taken), Some(Expiry::At(1_800_000_000)));
@@ -1148,6 +1229,7 @@ mod tests {
 
     #[test]
     fn the_last_link_is_offered_until_its_image_is_deleted() {
+        let _last_link = lock(&LAST_LINK_LOCK);
         let (first, second) = (format!("{ORIGIN}/i/1"), format!("{ORIGIN}/i/2"));
         remember_link(&first);
         remember_link(&second);

@@ -21,6 +21,7 @@ pub fn send(
         progress,
         cancel,
         &mut cloudflare_setup::upload_request,
+        &mut || cloudflare_setup::worker_state(&prepared.credentials, cancel)?["version"].as_u64(),
     )?;
     if uploaded.worker_update {
         uploaded.worker_update = !cancel.load(Ordering::Acquire)

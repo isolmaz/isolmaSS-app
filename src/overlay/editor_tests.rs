@@ -602,11 +602,9 @@ fn ending_text_input_stops_the_caret_and_hands_back_the_keyboard() {
 }
 
 #[test]
-fn a_selection_maps_to_screen_coordinates_through_the_capture_origin() {
-    let mut capture = CaptureBuffer::dummy(800, 600);
-    capture.x = -100;
-    capture.y = 50;
-    let screen = selection_screen_rect(&capture, Rect::new(10, 20, 110, 70));
+fn a_selection_maps_to_screen_coordinates_through_the_window_origin() {
+    let window = Rect::new(-100, 50, 700, 650);
+    let screen = selection_screen_rect(window, Rect::new(10, 20, 110, 70));
     assert_eq!(
         (screen.left, screen.top, screen.right, screen.bottom),
         (-90, 70, 10, 120)
@@ -621,31 +619,102 @@ fn a_monitor_reports_its_dpi_and_an_unknown_one_the_fallback() {
 
 #[test]
 fn the_selection_dpi_is_that_of_the_monitor_under_it() {
-    let capture = CaptureBuffer::dummy(800, 600);
+    let window = Rect::new(0, 0, 800, 600);
     let selection = Rect::new(10, 10, 100, 100);
     assert_eq!(
-        selection_monitor_dpi(&capture, selection, 77),
+        selection_monitor_dpi(window, selection, 77),
         monitor_dpi(primary_monitor(), 77)
     );
 }
 
 #[test]
 fn the_work_area_is_limited_to_the_capture_and_defaults_to_all_of_it() {
-    let capture = CaptureBuffer::dummy(800, 600);
-    let viewport = monitor_work_viewport(primary_monitor(), &capture);
+    let whole = Rect::new(0, 0, 800, 600);
+    let viewport = monitor_work_viewport(primary_monitor(), whole);
     assert!(!viewport.is_empty());
     assert!(viewport.left >= 0 && viewport.top >= 0);
     assert!(viewport.right <= 800 && viewport.bottom <= 600);
     assert_eq!(
-        selection_work_viewport(&capture, Rect::new(10, 10, 100, 100)),
+        selection_work_viewport(whole, Rect::new(10, 10, 100, 100)),
         viewport
     );
-    let whole = Rect::new(0, 0, 800, 600);
-    assert_eq!(monitor_work_viewport(HMONITOR::default(), &capture), whole);
+    assert_eq!(monitor_work_viewport(HMONITOR::default(), whole), whole);
     // A display that was attached after the capture lies outside of it.
-    let mut elsewhere = CaptureBuffer::dummy(800, 600);
-    elsewhere.x = 100_000;
-    assert_eq!(monitor_work_viewport(primary_monitor(), &elsewhere), whole);
+    let elsewhere = Rect::new(100_000, 0, 100_800, 600);
+    assert_eq!(monitor_work_viewport(primary_monitor(), elsewhere), whole);
+}
+
+fn monitors(bounds: &[Rect]) -> Vec<Monitor> {
+    bounds
+        .iter()
+        .enumerate()
+        .map(|(index, bounds)| Monitor {
+            bounds: *bounds,
+            primary: index == 0,
+        })
+        .collect()
+}
+
+const PRIMARY: Rect = Rect::new(0, 0, 1920, 1080);
+const BESIDE: Rect = Rect::new(1920, 0, 3840, 1080);
+
+#[test]
+fn a_region_on_a_display_that_is_gone_moves_onto_one_that_is_left() {
+    let both = monitors(&[PRIMARY, BESIDE]);
+    let left = monitors(&[PRIMARY]);
+    let offset = |region, now: &[Monitor]| offset_onto_screen(region, &both, now);
+
+    let gone = Rect::new(2000, 100, 2400, 500);
+    assert_eq!(offset(gone, &left), (1920 - 2400, 0));
+    assert_eq!(offset(gone, &both), (0, 0), "nothing went away");
+    assert_eq!(offset(Rect::new(100, 100, 500, 500), &left), (0, 0));
+    // Across both displays: the part that is still shown is not enough.
+    let across = Rect::new(1800, 100, 2200, 500);
+    assert_eq!(offset(across, &left), (1920 - 2200, 0));
+    // Larger than the display that is left: its top-left corner.
+    let small = monitors(&[Rect::new(0, 0, 300, 300)]);
+    assert_eq!(offset(gone, &small), (-2000, -100));
+    // Of several the one that shows most of it, else the primary one.
+    let below = Rect::new(1920, 400, 2920, 1200);
+    let others = monitors(&[PRIMARY, below]);
+    assert_eq!(offset(gone, &others), (0, 300));
+    let far = monitors(&[PRIMARY, Rect::new(0, 1080, 1920, 2160)]);
+    assert_eq!(offset(gone, &far), (1920 - 2400, 0));
+    assert_eq!(offset(gone, &[]), (0, 0), "no display to go to");
+
+    // The gap beside displays of different heights was never shown.
+    let uneven = monitors(&[PRIMARY, Rect::new(1920, 0, 2944, 768)]);
+    let over_gap = Rect::new(1800, 700, 2200, 1000);
+    assert_eq!(offset_onto_screen(over_gap, &uneven, &uneven), (0, 0));
+}
+
+#[test]
+fn an_editor_moved_onto_another_display_works_where_it_is_seen() {
+    let window = TestWindow::new();
+    let mut capture = CaptureBuffer::dummy(3840, 1080);
+    capture.monitors = monitors(&[PRIMARY, BESIDE]);
+    let mut state = OverlayState::create_test_state(Rc::new(capture));
+    let left = monitors(&[PRIMARY]);
+    let captured = Rect::new(0, 0, 3840, 1080);
+    assert_eq!(state.place_window(&left), captured, "without a region");
+
+    let region = Rect::new(2000, 100, 2400, 500);
+    state.set_selection_active(region);
+    state.add_test_rectangle(Rect::new(2050, 150, 2150, 250));
+    let drawing = state.objects[0].clone();
+    assert_eq!(state.place_window(&left), Rect::new(-480, 0, 3360, 1080));
+    assert_eq!(state.committed_selection(), Some(region));
+    assert_eq!(state.objects, [drawing]);
+    // The pointer at (1000, 100) is on the pixel (1480, 100) of the capture, which was taken
+    // from the primary display.
+    state.select_whole_monitor(window.0, (1000, 100));
+    assert_eq!(state.committed_selection(), Some(PRIMARY));
+    state.select_whole_monitor(window.0, (1500, 100));
+    assert_eq!(state.committed_selection(), Some(BESIDE));
+
+    // The display comes back, and the window with it.
+    let both = monitors(&[PRIMARY, BESIDE]);
+    assert_eq!(state.place_window(&both), captured);
 }
 
 #[test]
