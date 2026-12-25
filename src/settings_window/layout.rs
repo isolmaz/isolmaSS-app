@@ -141,6 +141,8 @@ pub(super) fn arrange(measured: &Measured) -> Layout {
         label(ID_LABEL_QUALITY, y),
         (ID_QUALITY, (CONTROL_X, y, 150, LIST)),
     ]);
+    y += PITCH;
+    controls.push((ID_SAVE_COPIES, (MARGIN, y, FULL, ROW)));
     bottom = bottom.max(y + PITCH);
 
     // Editor

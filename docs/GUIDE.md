@@ -13,7 +13,7 @@ Everything about using the app. Sharing and the Worker are covered in [CLOUDFLAR
 4. Draw with **Select/move**, **Frame**, **Arrow** and **Pen**, or open the chevron for **Ellipse**, **Line**, **Highlighter**, **Text**, **Numbered steps**, **Blur**, opaque **Redact** and **Pick color**. **All commands** (the button with the three dots, or F10/Apps) lists every command, also those without a button; before you have a region, F10 offers the few that work without one. While you draw, move or resize something, the toolbar, the size label and notices step aside; they come back when you release the mouse button or cancel. Select a drawing to move, recolor, resize, change its width or delete it. The dashed selection box sits outside the stroke, so it never cuts through a thick line. Undo and redo cover every edit, up to the last 50 steps.
 5. Choose **Copy**, **Save**, Save as (Ctrl+Shift+S), **Upload** or **Pin to screen** (Ctrl+T). Editor chrome, handles and unfinished previews never appear in the output.
 
-**Save** writes the file in the background, so the editor closes at once. If the file cannot be written, the app tells you why (for example a full disk, no access or a folder that cannot be reached) and keeps the screenshot: in the editor if that is still open, otherwise on the desktop as a pin, where a right-click saves it to another folder or copies it. Such a pin asks before it closes. While it is open, **Quit isolmaSS** brings it to the front instead of quitting, and an update waits. Quitting waits for a running save; signing out of Windows and shutting down wait up to 20 seconds for it. If you sign out or shut down with such a pin open, or the save fails then, the app saves the image in the screenshots folder. If that is not possible, or a save does not end in that time, the image stays in `%TEMP%\isolmaSS\upload` for a day. **Save as** offers PNG and JPEG: a name that ends in `.png`, `.jpg` or `.jpeg` decides the format, and any other name gets the extension of the selected type.
+**Save** writes the file in the background, so the editor closes at once. If the file cannot be written, the app tells you why (for example a full disk, no access or a folder that cannot be reached) and keeps the screenshot: in the editor if that is still open, otherwise on the desktop as a pin, where a right-click saves it to another folder or copies it. Such a pin asks before it closes. While it is open, **Quit isolmaSS** brings it to the front instead of quitting, and an update waits. Quitting waits for a running save; signing out of Windows and shutting down wait up to 20 seconds for it. If you sign out or shut down with such a pin open, or the save fails then, the app saves the image in the screenshots folder. If that is not possible, or a save does not end in that time, the image stays in `%TEMP%\isolmaSS\upload` for a day. **Copy** also saves the screenshot in the screenshots folder, without a notification, so that it is among the recent captures in the tray menu, which are the newest files there. To copy without a file, switch off **Save copied screenshots too** under **Settings → Saving**. **Save as** offers PNG and JPEG: a name that ends in `.png`, `.jpg` or `.jpeg` decides the format, and any other name gets the extension of the selected type.
 
 **Upload** closes the editor at once and shows a small card in the bottom-right corner: *Uploading… 42%* with real progress, then *Uploaded · link copied* with the link, **Copy**, **Open** and **Delete**. The link is already on the clipboard. **Delete** asks first, then removes the image from your Worker, so the link stops working at once, and says whether that worked. The card also says when the link is password-protected. The first **Upload** opens Cloudflare setup instead (see below).
 
@@ -44,7 +44,7 @@ Once the card shows *Uploaded*, **drag the image from the card** (anywhere excep
 | V / R / E / A / L / P / T / H / N / B / M | Select, frame, ellipse, arrow, line, pen, text, highlighter, numbered step, blur, opaque redaction |
 | I | Pick color: click a pixel of the capture to copy its `#RRGGBB` code; the magnifier shows it beforehand (needs a selected region; Esc goes back to the previous tool) |
 | Ctrl+A | Select the whole monitor under the pointer (in a text box: select all its text) |
-| Ctrl+C or Enter | Copy the selection |
+| Ctrl+C or Enter | Copy the selection; it is saved as well unless you [switch that off](#settings) |
 | Ctrl+S / Ctrl+Shift+S | Save / Save as |
 | Ctrl+U | Upload and copy the link (first use: Cloudflare setup) |
 | Ctrl+T | Pin the selection to the screen |
@@ -74,7 +74,7 @@ While editing text, Enter commits and Shift+Enter starts a new line; Ctrl+C, Ctr
 Settings is a compact Windows 11 dialog with tabs on top and its own taskbar button, like the Cloudflare window:
 
 - **General** — capture shortcut, delay, theme (system, light, dark), language (Windows language, English, Türkçe; it applies as soon as you pick it, and Cancel restores the previous one), start with Windows, save notification.
-- **Saving** — folder, PNG or JPEG, JPEG quality.
+- **Saving** — folder, PNG or JPEG, JPEG quality, save copied screenshots too.
 - **Editor** — a 20-color palette plus a custom color, line width 1–64 px, window snapping, close after an action.
 - **Sharing** — Cloudflare connection status and the Cloudflare window.
 - **Updates** — automatic checks (at launch, then about once a day) and a manual check with inline progress.
@@ -105,7 +105,7 @@ Uninstall isolmaSS in **Windows Settings › Apps**. This always removes the pro
 
 ## Files and privacy
 
-- Screenshots: the Windows Pictures folder → `Screenshots` by default. If OneDrive backs up Pictures, it syncs them as well.
+- Screenshots, also those you copy in the editor unless you switch that off: the Windows Pictures folder → `Screenshots` by default. If OneDrive backs up Pictures, it syncs them as well.
 - Settings: `%APPDATA%\isolmaSS\settings.json` (at most 64 KiB, validated, saved atomically under a cross-process lock). It holds the Worker address but **no key or token**.
 - Worker keys and the optional image password: `%LOCALAPPDATA%\isolmaSS\cloud-credentials.bin`, encrypted for the current Windows user with DPAPI.
 - Upload staging: an encoded copy of the selection in `%TEMP%\isolmaSS\upload`, deleted when the upload card closes. A copy left there because the app was ended, or because the screenshot of a failed upload or of a pin could not be saved when the app quit or you signed out, is removed by the same 24-hour sweep as the drag copies.

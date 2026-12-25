@@ -66,6 +66,9 @@ pub struct Settings {
     pub start_with_windows: bool,
     #[serde(default = "default_true")]
     pub notify_after_save: bool,
+    /// Copy in the editor also saves the screenshot, so that it is among the recent captures.
+    #[serde(default = "default_true")]
+    pub save_copies: bool,
     #[serde(default)]
     pub capture_delay_ms: u32,
     #[serde(default)]
@@ -115,6 +118,7 @@ impl Default for Settings {
             close_after_action: true,
             start_with_windows: false,
             notify_after_save: true,
+            save_copies: true,
             capture_delay_ms: 0,
             save_format: SaveFormat::Png,
             jpeg_quality: default_jpeg_quality(),
@@ -737,6 +741,7 @@ mod tests {
             close_after_action: false,
             start_with_windows: true,
             notify_after_save: false,
+            save_copies: false,
             capture_delay_ms: 250,
             save_format: SaveFormat::Jpeg,
             jpeg_quality: 60,
