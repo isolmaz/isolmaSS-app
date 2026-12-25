@@ -1451,11 +1451,7 @@ impl OverlayState {
             hover_snap_rect: None,
             visible_windows: Vec::new(),
             dpi: 96,
-            settings: Settings {
-                // Copy must not write into the user's screenshots folder.
-                save_copies: false,
-                ..Settings::default()
-            },
+            settings: Settings::default(),
             active_tool: ToolKind::Rectangle,
             active_color: [49, 49, 224, 255],
             active_thickness: Settings::default().default_thickness,
@@ -2451,7 +2447,7 @@ impl OverlayState {
             self.finish_export(hwnd, crate::i18n::t("Copy failed"), copied);
             return;
         }
-        let saved = self.start_save(hwnd, None, false);
+        let saved = self.start_save(hwnd, None, false, false);
         self.finish_export(hwnd, crate::i18n::t("Save failed"), saved);
     }
 
@@ -2477,7 +2473,7 @@ impl OverlayState {
     /// Saves the selection to the file `chosen` in Save as or, without one, as a new file in the
     /// screenshots folder.
     fn save_selection(&mut self, hwnd: HWND, chosen: Option<(Destination, SaveFormat)>) {
-        let started = self.start_save(hwnd, chosen, self.settings.notify_after_save);
+        let started = self.start_save(hwnd, chosen, self.settings.notify_after_save, true);
         self.finish_export(hwnd, crate::i18n::t("Save failed"), started);
     }
 
@@ -2488,6 +2484,7 @@ impl OverlayState {
         hwnd: HWND,
         chosen: Option<(Destination, SaveFormat)>,
         notify: bool,
+        keep_on_failure: bool,
     ) -> std::result::Result<(), String> {
         let selection = self.selected_region()?;
         // Named now, so that the names follow the order of the saves.
@@ -2497,7 +2494,14 @@ impl OverlayState {
             (destination, format)
         });
         let started = self.export_image(selection).and_then(|image| {
-            crate::pin::save(image, destination, format, notify, self.link(hwnd))
+            crate::pin::save(
+                image,
+                destination,
+                format,
+                notify,
+                keep_on_failure,
+                self.link(hwnd),
+            )
         });
 
         if started.is_err() || !self.settings.close_after_action {

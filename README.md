@@ -96,7 +96,7 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 | V R E A L P T H N B M | Select, frame, ellipse, arrow, line, pen, text, highlighter, steps, blur, redact |
 | I | Pick a color from the capture and copy its hex code |
 | Ctrl+A | Select the whole monitor under the pointer |
-| Ctrl+C / Enter | Copy (and save, unless switched off in Settings) |
+| Ctrl+C / Enter | Copy (optionally also saves in Settings) |
 | Ctrl+S / Ctrl+Shift+S | Save / Save as |
 | Ctrl+U | Upload and copy the link |
 | Ctrl+T | Pin the selection to the screen |

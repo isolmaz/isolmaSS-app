@@ -360,7 +360,7 @@ fn a_copy_that_cannot_be_saved_stays_on_the_clipboard_and_says_so() {
     std::fs::write(&blocker, b"not a folder").unwrap();
     let mut state = export_state(&folder);
     state.settings.save_copies = true;
-    state.settings.save_directory = blocker;
+    state.settings.save_directory = blocker.clone();
     activate(
         &mut state,
         &window,
@@ -369,6 +369,23 @@ fn a_copy_that_cannot_be_saved_stays_on_the_clipboard_and_says_so() {
     finish_saves();
     let (title, _) = take_action_error().expect("the failure is reported");
     assert_eq!(title, crate::i18n::t("Save failed"));
+    assert!(dib_on_clipboard());
+
+    // When the editor closed after copying, a failed background save does not reveal a pin.
+    let closed_window = TestWindow::new();
+    let mut closed_state = export_state(&folder);
+    closed_state.settings.save_copies = true;
+    closed_state.settings.close_after_action = true;
+    closed_state.settings.save_directory = blocker;
+    activate(
+        &mut closed_state,
+        &closed_window,
+        ToolbarItem::Action(ToolbarAction::Copy),
+    );
+    assert!(!closed_window.exists());
+    finish_saves();
+    assert!(!crate::pin::has_unsaved());
+    assert_eq!(crate::pin::shown_count(), 0);
     assert!(dib_on_clipboard());
 }
 
@@ -447,7 +464,7 @@ fn exports_need_a_selection() {
         Err(expected.to_string())
     );
     assert_eq!(
-        state.start_save(window.0, None, false),
+        state.start_save(window.0, None, false, true),
         Err(expected.to_string())
     );
     assert_eq!(state.upload_selection(window.0), Err(expected.to_string()));
@@ -460,7 +477,7 @@ fn saving_writes_the_exported_selection_as_a_png() {
     let window = TestWindow::new();
     let folder = TempDir::new("export-save");
     let mut state = export_state(&folder);
-    assert_eq!(state.start_save(window.0, None, false), Ok(()));
+    assert_eq!(state.start_save(window.0, None, false, true), Ok(()));
     assert!(state.committed_result);
     // The editor scene is back in the buffer for the next frame.
     assert!(state.toolbar.is_some());
@@ -1209,7 +1226,7 @@ fn every_export_remembers_its_region_in_screen_coordinates() {
         Rc::get_mut(&mut state.capture).expect("unshared capture").x = 40;
         let outcome = match export {
             0 => state.copy_selection_to_clipboard(window.0),
-            1 => state.start_save(window.0, None, false),
+            1 => state.start_save(window.0, None, false, true),
             _ => state.finish_upload(window.0),
         };
         assert_eq!(outcome, Ok(()), "export {export}");
