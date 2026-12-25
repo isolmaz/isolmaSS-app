@@ -30,7 +30,7 @@ mod upload;
 mod window_snap;
 
 use capture::CaptureBuffer;
-use hotkey::{HotkeyConfig, HotkeyHandle, start_hotkey_listener};
+use hotkey::{HotkeyConfig, HotkeyHandle, ListenerError, start_hotkey_listener};
 use instance::InstanceState;
 use overlay::show_overlay_session;
 use settings::{Settings, show_settings_dialog};
@@ -65,9 +65,9 @@ fn print_usage() {
     println!("  isolmass --help            Show this help message");
 }
 
-fn start_hotkey_runtime(config: HotkeyConfig) -> Result<HotkeyRuntime, Box<dyn std::error::Error>> {
+fn start_hotkey_runtime(config: HotkeyConfig) -> Result<HotkeyRuntime, ListenerError> {
     let requested = config.description.clone();
-    let (event_rx, handle) = start_hotkey_listener(config)?;
+    let (event_rx, handle) = start_hotkey_listener(config.clone())?;
     tray::set_active_hotkey(&handle.active_description);
     if handle.active_description != requested {
         tray::show_notification(
@@ -84,6 +84,7 @@ fn start_hotkey_runtime(config: HotkeyConfig) -> Result<HotkeyRuntime, Box<dyn s
         }
     });
     Ok(HotkeyRuntime {
+        config,
         handle: Some(handle),
         forwarder: Some(forward_thread),
     })
@@ -92,7 +93,7 @@ fn start_hotkey_runtime(config: HotkeyConfig) -> Result<HotkeyRuntime, Box<dyn s
 fn rollback_hotkey_setting(settings: &mut Settings, previous: &HotkeyConfig) -> Result<(), String> {
     settings.hotkey = previous.clone();
     settings
-        .save()
+        .save_merged()
         .map_err(|error| i18n::tf("Could not save the previous shortcut: {}", &[&error]))
 }
 
@@ -165,6 +166,7 @@ fn open_screenshots_folder(default_directory: &Path) -> Result<(), String> {
 }
 
 struct HotkeyRuntime {
+    config: HotkeyConfig,
     handle: Option<HotkeyHandle>,
     forwarder: Option<std::thread::JoinHandle<()>>,
 }
@@ -190,29 +192,61 @@ impl Drop for BackgroundServices {
     }
 }
 
+fn notify_shortcut_unavailable(error: &ListenerError) {
+    tray::show_notification(
+        crate::i18n::t("Shortcut unavailable"),
+        &i18n::tf(
+            "{} Capture from the tray or choose another shortcut in Settings.",
+            &[error],
+        ),
+    );
+}
+
+/// Uses the saved theme and language for every window from now on.
+fn apply_appearance(settings: &Settings) {
+    theme::set_preference(settings.theme_preference);
+    i18n::set_preference(settings.language);
+}
+
 fn apply_settings(
     settings: &mut Settings,
     mut latest: Settings,
     runtime: &mut Option<HotkeyRuntime>,
 ) {
-    if latest.hotkey != settings.hotkey {
+    let active = runtime.as_ref().map(|running| running.config.clone());
+    if hotkey::needs_registration(
+        &settings.hotkey,
+        &latest.hotkey,
+        active.as_ref(),
+        hotkey::take_registration_request(),
+    ) {
         drop(runtime.take());
         match start_hotkey_runtime(latest.hotkey.clone()) {
             Ok(next) => *runtime = Some(next),
+            // The saved shortcut is the same and still taken: keep what ran before the retry.
+            Err(error) if latest.hotkey == settings.hotkey => {
+                *runtime = active.and_then(|config| start_hotkey_runtime(config).ok());
+                if runtime.is_none() {
+                    tray::set_active_hotkey("");
+                }
+                notify_shortcut_unavailable(&error);
+            }
             Err(error) => {
                 let requested = latest.hotkey.description.clone();
+                // The session fallback can run instead of the saved shortcut.
+                let previous = active.unwrap_or_else(|| settings.hotkey.clone());
                 let keep_previous = ui::confirm(
                     tray::window_handle(),
                     crate::i18n::t("Shortcut conflict"),
                     &i18n::tf(
                         "'{}' is unavailable: {}\nKeep the previous shortcut '{}'? If you choose No, you can capture from the tray until you record a new shortcut.",
-                        &[&requested, &error, &settings.hotkey.description],
+                        &[&requested, &error, &previous.description],
                     ),
                 );
                 if keep_previous {
-                    match start_hotkey_runtime(settings.hotkey.clone()) {
-                        Ok(previous) => {
-                            *runtime = Some(previous);
+                    match start_hotkey_runtime(previous) {
+                        Ok(restored) => {
+                            *runtime = Some(restored);
                             if let Err(rollback) =
                                 rollback_hotkey_setting(&mut latest, &settings.hotkey)
                             {
@@ -253,8 +287,7 @@ fn apply_settings(
             }
         }
     }
-    theme::set_preference(latest.theme_preference);
-    i18n::set_preference(latest.language);
+    apply_appearance(&latest);
     updater::configure(settings, &latest);
     *settings = latest;
     tray::refresh_preferences(settings);
@@ -276,22 +309,20 @@ fn capture(triggered: Instant, last_region: bool) {
 }
 /// Exercises the installed executable's normal startup dependencies before setup commits.
 fn run_health_check() -> Result<(), Box<dyn std::error::Error>> {
-    let instance = match instance::acquire_or_notify()? {
-        InstanceState::Primary(instance) => instance,
-        InstanceState::ExistingNotified => {
-            return Err(crate::i18n::t("Another isolmaSS instance is still running.").into());
-        }
+    let Some(instance) = instance::acquire()? else {
+        return Err(crate::i18n::t("Another isolmaSS instance is still running.").into());
     };
     let (settings, warning) = Settings::load_with_warning()?;
     if let Some(warning) = warning {
         diagnostics::record("health check settings", &warning);
     }
-    theme::set_preference(settings.theme_preference);
-    i18n::set_preference(settings.language);
+    apply_appearance(&settings);
     tray::set_active_hotkey(&settings.hotkey.description);
     let tray = tray::TrayManager::create()?;
-    let runtime = start_hotkey_runtime(settings.hotkey)?;
-    drop(runtime);
+    match start_hotkey_runtime(settings.hotkey) {
+        Ok(runtime) => drop(runtime),
+        Err(error) => error.tolerate_taken()?,
+    }
     drop(tray);
     drop(instance);
     Ok(())
@@ -305,9 +336,8 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
     };
     let first_run = Settings::config_path().is_some_and(|path| !path.exists());
     let (mut settings, warning) = Settings::load_with_warning()?;
-    theme::set_preference(settings.theme_preference);
-    i18n::set_preference(settings.language);
-    if let Err(error) = startup::set_start_with_windows(settings.start_with_windows) {
+    apply_appearance(&settings);
+    if let Err(error) = startup::repair(settings.start_with_windows) {
         diagnostics::record("startup", &error);
     }
     let tray_manager = TrayManager::create()?;
@@ -343,13 +373,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                 }
             } else {
                 tray::set_active_hotkey("");
-                tray::show_notification(
-                    crate::i18n::t("Shortcut unavailable"),
-                    &i18n::tf(
-                        "{} Capture from the tray or choose another shortcut in Settings.",
-                        &[&error],
-                    ),
-                );
+                notify_shortcut_unavailable(&error);
                 None
             }
         }
@@ -376,6 +400,12 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
         tray::queue_command(TrayCommand::Settings);
     }
     const CAPTURE_TIMER: usize = 41;
+    // Wakes this loop so that a scheduled update check starts without other input.
+    const UPDATE_TIMER: usize = 42;
+    const UPDATE_TICK_MS: u32 = 5 * 60_000;
+    if unsafe { SetTimer(tray::window_handle(), UPDATE_TIMER, UPDATE_TICK_MS, None) } == 0 {
+        diagnostics::record("update", "Could not start the update schedule.");
+    }
     let mut scheduled: Option<(Instant, bool)> = None;
     let mut msg = MSG::default();
     let mut running = true;
@@ -465,7 +495,12 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                     tray::capture_finished();
                     match show_settings_dialog(&settings, Some(tray::window_handle())) {
                         Ok(Some(latest)) => apply_settings(&mut settings, latest, &mut runtime),
-                        Ok(None) => {}
+                        // The Cloudflare window stores a new address without Settings being saved.
+                        Ok(None) => {
+                            if let Err(error) = settings.adopt_stored_elsewhere() {
+                                diagnostics::record("settings merge", &error.to_string());
+                            }
+                        }
                         Err(error) => ui::error(
                             tray::window_handle(),
                             crate::i18n::t("Could not open Settings"),
@@ -494,6 +529,17 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                 }
                 TrayCommand::OpenFolder => {
                     if let Err(error) = open_screenshots_folder(&settings.save_directory) {
+                        tray::show_notification(
+                            crate::i18n::t("Could not open the folder"),
+                            &error,
+                        );
+                    }
+                }
+                TrayCommand::ShowInFolder(path) => {
+                    if !select_in_explorer(&path)
+                        && let Some(folder) = path.parent()
+                        && let Err(error) = open_recent_capture(folder)
+                    {
                         tray::show_notification(
                             crate::i18n::t("Could not open the folder"),
                             &error,
@@ -539,7 +585,9 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
             }
         }
         if running && !exit_requested {
-            updater::poll(tray::window_handle(), true);
+            // An installer that was started waits for this process to end, so the loop stops
+            // before a capture queued meanwhile can open the editor.
+            running = !updater::poll(tray::window_handle(), !tray::capture_pending());
             save::recent::refresh(&settings.save_directory);
         }
         // A command queued while the editor, Settings or a dialog above ran had its wake-up
@@ -573,6 +621,7 @@ fn run_capture_once() -> Result<(), Box<dyn std::error::Error>> {
         capture.timings.bit_blt.as_micros(),
         capture.timings.dim.as_micros(),
     );
+    apply_appearance(&Settings::load()?);
     let capture_rc = Rc::new(capture);
     match show_overlay_session(capture_rc, triggered, None)? {
         Some(selection) => {
@@ -698,23 +747,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_interactive_session(false)
 }
 
+/// Whether the command line belongs to a script or the installer, which waits for the process:
+/// errors then go to the console and the log, never into a dialog that nobody answers.
+fn runs_unattended(mut arguments: impl Iterator<Item = String>) -> bool {
+    arguments.any(|argument| {
+        matches!(
+            argument.as_str(),
+            "--smoke-test"
+                | "--test-capture"
+                | "--check-update"
+                | "--verify-update"
+                | "--benchmark"
+                | "--health-check"
+        )
+    })
+}
+
 fn main() {
+    diagnostics::install_panic_hook();
     let result = run();
     updater::shutdown();
     save::recent::shutdown();
     if let Err(error) = result {
         diagnostics::record("startup", &error.to_string());
         std::eprintln!("isolmaSS: {error}");
-        if !std::env::args().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "--smoke-test"
-                    | "--test-capture"
-                    | "--check-update"
-                    | "--verify-update"
-                    | "--benchmark"
-            )
-        }) {
+        if !runs_unattended(std::env::args()) {
             ui::error(
                 windows::Win32::Foundation::HWND::default(),
                 crate::i18n::t("isolmaSS could not complete the operation"),
@@ -728,6 +785,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installer_check_never_waits_for_a_dialog() {
+        let unattended = |argument: &str| {
+            runs_unattended(["isolmass.exe", argument].into_iter().map(str::to_owned))
+        };
+        assert!(unattended("--health-check"));
+        assert!(unattended("--check-update"));
+        assert!(!unattended("--settings"));
+        assert!(!runs_unattended(std::iter::once("isolmass.exe".to_owned())));
+    }
 
     #[test]
     fn newest_capture_is_selected_only_inside_the_opened_folder() {

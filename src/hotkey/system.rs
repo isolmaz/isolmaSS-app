@@ -3,10 +3,9 @@
 //! with its `RegisterHotKey` message loop. What the hook does with a keystroke, and how
 //! shortcuts are parsed and matched, is decided in the parent module.
 use super::{
-    HOOK_STATE, HOTKEY_ID, HookState, HotkeyConfig, OVERLAY_ACTIVE, OVERLAY_HWND,
+    HOOK_STATE, HOTKEY_ID, HookState, HotkeyConfig, ListenerError, OVERLAY_ACTIVE, OVERLAY_HWND,
     OVERLAY_IME_COMPOSING, OVERLAY_LOCAL_HOOK, OVERLAY_TEXT_EDITING, SNAPSHOT_HANDLED, TARGET_MODS,
-    TARGET_VK, is_overlay_active, low_level_keyboard_proc, overlay_input_suspended,
-    trigger_instant,
+    TARGET_VK, low_level_keyboard_proc, trigger_capture, trigger_instant,
 };
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel, sync_channel};
@@ -152,12 +151,12 @@ impl Drop for HotkeyHandle {
 /// Returns a Receiver for hotkey trigger events and a HotkeyHandle that unregisters on drop.
 pub fn start_hotkey_listener(
     requested_config: HotkeyConfig,
-) -> windows::core::Result<(Receiver<Instant>, HotkeyHandle)> {
+) -> Result<(Receiver<Instant>, HotkeyHandle), ListenerError> {
     let (event_tx, event_rx) = sync_channel::<Instant>(1);
-    let (ready_tx, ready_rx) = channel::<std::result::Result<(u32, String), String>>();
+    let (ready_tx, ready_rx) = channel::<Result<(u32, String), ListenerError>>();
 
-    let event =
-        unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None)? };
+    let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None) }
+        .map_err(|error| ListenerError::Failed(error.to_string()))?;
     let stop = std::sync::Arc::new(StopSignal(event.0 as isize));
     let listener_stop = stop.clone();
     let join_handle = thread::spawn(move || {
@@ -178,10 +177,12 @@ pub fn start_hotkey_listener(
             let mut guard = match HOOK_STATE.lock() {
                 Ok(guard) => guard,
                 Err(_) => {
-                    let _ = ready_tx.send(Err(crate::i18n::t(
-                        "Keyboard hook state could not be initialized: state lock poisoned.",
-                    )
-                    .to_string()));
+                    let _ = ready_tx.send(Err(ListenerError::Failed(
+                        crate::i18n::t(
+                            "Keyboard hook state could not be initialized: state lock poisoned.",
+                        )
+                        .to_string(),
+                    )));
                     return;
                 }
             };
@@ -215,10 +216,10 @@ pub fn start_hotkey_listener(
                 *HOOK_STATE
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner()) = None;
-                let _ = ready_tx.send(Err(crate::i18n::tf(
+                let _ = ready_tx.send(Err(ListenerError::Failed(crate::i18n::tf(
                     "Keyboard hook could not be installed: {}",
                     &[&error],
-                )));
+                ))));
                 return;
             }
         };
@@ -250,25 +251,22 @@ pub fn start_hotkey_listener(
             requested_config.description.clone()
         } else {
             // Non-snapshot key: RegisterHotKey is primary
-            let primary_ok = unsafe {
+            let registered = unsafe {
                 RegisterHotKey(
                     HWND::default(),
                     HOTKEY_ID,
                     HOT_KEY_MODIFIERS(requested_config.modifiers),
                     requested_config.vk,
                 )
-            }
-            .is_ok();
-
-            if primary_ok {
-                requested_config.description.clone()
-            } else {
-                let _ = ready_tx.send(Err(crate::i18n::tf(
-                    "The shortcut '{}' is already registered by Windows or another application.",
-                    &[&requested_config.description],
+            };
+            if let Err(error) = registered {
+                let _ = ready_tx.send(Err(ListenerError::from_registration(
+                    &requested_config.description,
+                    &error,
                 )));
                 return;
             }
+            requested_config.description.clone()
         };
 
         let _ = ready_tx.send(Ok((thread_id, active_desc)));
@@ -301,8 +299,8 @@ pub fn start_hotkey_listener(
                 if msg.message == WM_QUIT {
                     break 'messages;
                 }
-                if msg.message == WM_HOTKEY && !is_overlay_active() && !overlay_input_suspended() {
-                    let _ = event_tx.try_send(trigger_instant(msg.time));
+                if msg.message == WM_HOTKEY {
+                    trigger_capture(&event_tx, trigger_instant(msg.time));
                 }
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
@@ -314,15 +312,14 @@ pub fn start_hotkey_listener(
 
     let (thread_id, active_description) = match ready_rx.recv() {
         Ok(Ok(info)) => info,
-        Ok(Err(err)) => {
+        Ok(Err(error)) => {
             let _ = join_handle.join();
-            return Err(windows::core::Error::new(windows::core::HRESULT(-1), err));
+            return Err(error);
         }
         Err(_) => {
             let _ = join_handle.join();
-            return Err(windows::core::Error::new(
-                windows::core::HRESULT(-1),
-                crate::i18n::t("Shortcut thread exited unexpectedly"),
+            return Err(ListenerError::Failed(
+                crate::i18n::t("Shortcut thread exited unexpectedly").to_string(),
             ));
         }
     };

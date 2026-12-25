@@ -1831,12 +1831,9 @@ fn commit(hwnd: HWND, state: &mut SettingsWindowState) {
         }
     }
     let mut settings = state.settings.clone();
-    match Settings::load() {
-        Ok(latest) => settings.skipped_update_version = latest.skipped_update_version,
-        Err(error) => crate::diagnostics::record("settings merge", &error.to_string()),
-    }
-    match save_settings(&settings) {
+    match save_settings(&mut settings) {
         Ok(()) => {
+            crate::hotkey::request_registration();
             state.settings = settings;
             state.saved = true;
             unsafe {
@@ -2591,16 +2588,16 @@ pub fn handle_key_recording(
     true
 }
 
-fn save_settings(settings: &Settings) -> std::result::Result<(), String> {
+fn save_settings(settings: &mut Settings) -> std::result::Result<(), String> {
     settings.validate().map_err(|error| error.to_string())?;
     let previous = crate::startup::StartupRegistration::read()?;
-    // Compare the exact current registry bytes first: an unchanged toggle skips the
-    // registry write (and its rollback) entirely; only a real change writes before JSON.
-    let startup_changed = previous.needs_update(settings.start_with_windows)?;
+    // A registration that already fits the toggle skips the registry write (and its
+    // rollback) entirely; only a real change writes before JSON.
+    let startup_changed = previous.needs_update(settings.start_with_windows);
     if startup_changed {
         crate::startup::set_start_with_windows(settings.start_with_windows)?;
     }
-    if let Err(error) = settings.save() {
+    if let Err(error) = settings.save_merged() {
         let rollback = if startup_changed {
             previous
                 .restore()

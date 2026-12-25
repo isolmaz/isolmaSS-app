@@ -67,6 +67,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Capture &last region", "&Son bölgeyi yakala"),
     ("Capture failed", "Yakalama başarısız"),
+    ("Capture not started", "Yakalama başlatılmadı"),
     ("Capture shortcut changed", "Yakalama kısayolu değişti"),
     ("Capture timer", "Yakalama sayacı"),
     (
@@ -117,6 +118,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Close", "Kapat"),
     ("Close after an action", "İşlemden sonra kapat"),
+    (
+        "Close the open isolmaSS window first, then capture again.",
+        "Önce açık isolmaSS penceresini kapatın, sonra yeniden yakalayın.",
+    ),
     (
         "Cloudflare API HTTP {}: invalid JSON.",
         "Cloudflare API HTTP {}: geçersiz JSON.",
@@ -304,7 +309,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Could not disable startup (registry error {}).",
         "Windows ile başlatma kapatılamadı (kayıt defteri hatası {}).",
     ),
-    ("Could not download the update", "Güncelleme indirilemedi"),
     (
         "Could not enable startup (registry error {}).",
         "Windows ile başlatma açılamadı (kayıt defteri hatası {}).",
@@ -552,10 +556,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "Finish the open capture to install.",
         "Kurulum için açık yakalama işlemini tamamlayın.",
-    ),
-    (
-        "Finish the open task to install and restart.",
-        "Kurulum ve yeniden başlatma için açık işlemi tamamlayın.",
     ),
     ("Folder", "Klasör"),
     ("Format", "Biçim"),
@@ -940,10 +940,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Kurulum dosyası güvenilir güncelleme klasöründe değil.",
     ),
     (
-        "The isolmaSS tray icon could not be restored after Explorer restarted.",
-        "Dosya Gezgini yeniden başladıktan sonra isolmaSS bildirim alanı simgesi geri yüklenemedi.",
-    ),
-    (
         "The key file has no folder.",
         "Anahtar dosyasının klasörü yok.",
     ),
@@ -1026,6 +1022,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The selection changed meanwhile. Run the redaction again.",
         "Bu sırada seçim değişti. Karartmayı yeniden çalıştırın.",
+    ),
+    (
+        "The shortcut '{}' could not be registered: {}",
+        "'{}' kısayolu kaydedilemedi: {}",
     ),
     (
         "The shortcut '{}' is already registered by Windows or another application.",
@@ -1123,7 +1123,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Tools", "Araçlar"),
     ("Total storage (MB)", "Toplam depolama alanı (MB)"),
-    ("Tray icon", "Bildirim alanı simgesi"),
     ("Try again", "Tekrar dene"),
     ("Undo", "Geri al"),
     (
@@ -1268,7 +1267,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "isolmaSS işlemi tamamlayamadı",
     ),
     ("isolmaSS is up to date", "isolmaSS güncel"),
-    ("isolmaSS update", "isolmaSS güncellemesi"),
     ("isolmaSS upload", "isolmaSS yüklemesi"),
     (
         "isolmaSS will quit after the current capture or window closes.",
@@ -1419,14 +1417,18 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "The update could not be saved. Check free disk space and folder access, then try again.",
         "Güncelleme kaydedilemedi. Boş disk alanını ve klasör erişimini kontrol edip yeniden deneyin.",
     ),
+    ("isolmaSS {} is available", "isolmaSS {} kullanılabilir"),
     (
-        "isolmaSS {} is available. This portable copy does not update itself. Open the download page to get the new portable ZIP?",
-        "isolmaSS {} sürümü kullanılabilir. Bu taşınabilir kopya kendini güncellemez. Yeni taşınabilir ZIP'i almak için indirme sayfası açılsın mı?",
+        "Click here for your options, or choose Check for updates in the tray menu later.",
+        "Seçenekler için buraya tıklayın veya daha sonra bildirim alanı menüsünden Güncellemeleri denetle'yi seçin.",
     ),
     (
-        "Could not open the download page",
-        "İndirme sayfası açılamadı",
+        "This portable copy does not update itself. The download page has the new portable ZIP and the release notes.",
+        "Bu taşınabilir kopya kendini güncellemez. Yeni taşınabilir ZIP ve sürüm notları indirme sayfasındadır.",
     ),
+    ("Open download page", "İndirme sayfasını aç"),
+    ("Release notes", "Sürüm notları"),
+    ("Could not open the release page", "Sürüm sayfası açılamadı"),
     ("isolmaSS is ready", "isolmaSS hazır"),
     (
         "Press {} to capture. isolmaSS waits in the notification area.",

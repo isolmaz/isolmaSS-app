@@ -5,14 +5,16 @@
 //! coverage gate (scripts/coverage-exclude.txt) and exercised by `isolmass --smoke-test`.
 
 use super::job::{
-    Event, Step, download_failure_status, is_skipped, next_step, remove_staged_update, stage_ready,
-    start, startup_event, take_ready,
+    Event, PromptOpen, Step, download_failure_status, next_step, remove_staged_update,
+    request_download, schedule_checks, should_announce, stage_ready, start, startup_event,
+    take_ready, uptime,
 };
 use super::*;
-use crate::settings_window::UpdateStatus;
+use crate::settings_window::{UpdateStatus, report_update_status};
+use crate::ui::UpdateChoice;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOWNORMAL};
 
 pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
     fetch_release(LIVE.route, env!("CARGO_PKG_VERSION"))
@@ -101,8 +103,10 @@ fn run_automatic_update_check() {
 }
 
 /// Once per launch: sweeps leftovers of earlier updates, then runs the automatic check when
-/// enabled. Without a check the worker is not flagged as checking, so the menu stays usable.
+/// enabled and keeps repeating it. Without a check the worker is not flagged as checking, so the
+/// menu stays usable.
 pub fn run_startup_work(check_for_updates: bool) {
+    schedule_checks(check_for_updates);
     let _ = start(
         true,
         check_for_updates,
@@ -116,147 +120,133 @@ pub fn run_startup_work(check_for_updates: bool) {
     );
 }
 
-/// The portable build never runs the installer: the offer leads to the release page instead.
-fn offer_release_page(owner: HWND, update: &UpdateInfo) {
-    let open_page = crate::ui::confirm(
-        owner,
-        crate::i18n::t("isolmaSS update"),
-        &crate::i18n::tf(
-            "isolmaSS {} is available. This portable copy does not update itself. Open the download page to get the new portable ZIP?",
-            &[&update.version],
-        ),
-    );
-    if !open_page {
-        crate::settings_window::report_update_status(
-            owner,
-            crate::i18n::t("Not installed. You can check again at any time."),
-            UpdateStatus::Idle,
-        );
-    } else if let Err(error) = open_release_page(&update.release_url) {
-        crate::ui::error(
-            owner,
-            crate::i18n::t("Could not open the download page"),
-            &error,
-        );
+/// Announces an update that an automatic check found. The prompt opens only when the user
+/// clicks the notification: a dialog nobody asked for would hold back every capture.
+fn announce(update: UpdateInfo) {
+    let installed = runs_from_installation();
+    match crate::settings::Settings::load() {
+        Ok(settings) if should_announce(&settings, &update.version, installed) => {}
+        Ok(_) => return,
+        Err(error) => {
+            crate::diagnostics::record("update preferences", &error.to_string());
+            return;
+        }
+    }
+    let version = update.version.clone();
+    if crate::tray::show_update_offer(update)
+        && !installed
+        && let Err(error) = crate::settings::Settings::mark_update_announced(&version)
+    {
+        crate::diagnostics::record("update preferences", &error.to_string());
     }
 }
 
-/// Called by UI loops without a borrowed window state. Installation waits until editing ends.
-pub fn poll(owner: HWND, allow_install: bool) {
-    let event = match next_step() {
-        Step::Busy => return,
-        Step::Recheck => {
-            run_automatic_update_check();
+/// Asks what to do about `update` and carries out the answer.
+fn prompt(owner: HWND, update: UpdateInfo) {
+    let installed = runs_from_installation();
+    let _open = PromptOpen::new();
+    let choice = loop {
+        let choice = crate::ui::ask_for_update(owner, &update.version, installed);
+        if !matches!(choice, Ok(UpdateChoice::ReleasePage)) {
+            break choice;
+        }
+        if let Err(error) = open_release_page(&update.release_url) {
+            crate::ui::error(
+                owner,
+                crate::i18n::t("Could not open the release page"),
+                &error,
+            );
+        } else if !installed {
+            // The portable copy is replaced by hand from that page.
             return;
         }
-        Step::Event(event) => event,
+        // The question comes back for the answer after the release notes.
     };
-    if event.is_some() {
-        crate::tray::set_update_activity(None);
-    }
-    match event {
-        Some(Event::Checked(Ok(Some(update)), manual)) => {
-            if !manual {
-                match crate::settings::Settings::load() {
-                    Ok(settings) if is_skipped(&settings, &update.version) => {
-                        return;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        crate::diagnostics::record("update preferences", &error.to_string());
-                        return;
-                    }
-                }
+    match choice {
+        Ok(UpdateChoice::Install) => {
+            let inline = report_update_status(
+                owner,
+                crate::i18n::t("Downloading and verifying the installer…"),
+                UpdateStatus::Busy,
+            );
+            crate::tray::set_update_activity(Some(crate::i18n::t(
+                "isolmaSS · Downloading update…",
+            )));
+            if !inline {
+                crate::tray::show_update_notification(
+                    crate::i18n::t("Downloading update"),
+                    crate::i18n::t(
+                        "Verifying the signed installer. isolmaSS restarts after installation.",
+                    ),
+                );
             }
-            if manual {
-                crate::settings_window::report_update_status(
+            request_download(update);
+        }
+        Ok(UpdateChoice::SkipVersion) => {
+            if let Err(error) = crate::settings::Settings::skip_update_version(&update.version) {
+                crate::ui::error(
                     owner,
-                    &crate::i18n::tf("Version {} is ready", &[&update.version]),
+                    crate::i18n::t("Could not skip this version"),
+                    &error.to_string(),
+                );
+            } else {
+                report_update_status(
+                    owner,
+                    crate::i18n::t("This version was skipped."),
                     UpdateStatus::Idle,
                 );
             }
-            if !runs_from_installation() {
-                offer_release_page(owner, &update);
-                return;
-            }
-            match crate::ui::ask_for_update(owner, &update.version) {
-                Ok(crate::ui::UpdateChoice::Install) => {
-                    let inline = crate::settings_window::report_update_status(
-                        owner,
-                        crate::i18n::t("Downloading and verifying the installer…"),
-                        UpdateStatus::Busy,
-                    );
-                    crate::tray::set_update_activity(Some(crate::i18n::t(
-                        "isolmaSS · Downloading update…",
-                    )));
-                    if !inline {
-                        crate::tray::show_update_notification(
-                            crate::i18n::t("Downloading update"),
-                            crate::i18n::t(
-                                "Verifying the signed installer. isolmaSS restarts after installation.",
-                            ),
-                        );
-                    }
-                    let _ = start(
-                        !manual,
-                        false,
-                        Box::new(move || Event::Downloaded(download_update(&update), !manual)),
-                    );
-                }
-                Ok(crate::ui::UpdateChoice::SkipVersion) => {
-                    if let Err(error) =
-                        crate::settings::Settings::skip_update_version(&update.version)
-                    {
-                        crate::ui::error(
-                            owner,
-                            crate::i18n::t("Could not skip this version"),
-                            &error.to_string(),
-                        );
-                    } else {
-                        crate::settings_window::report_update_status(
-                            owner,
-                            crate::i18n::t("This version was skipped."),
-                            UpdateStatus::Idle,
-                        );
-                    }
-                }
-                Ok(crate::ui::UpdateChoice::Later) => {
-                    crate::settings_window::report_update_status(
-                        owner,
-                        crate::i18n::t("Not installed. You can check again at any time."),
-                        UpdateStatus::Idle,
-                    );
-                }
-                Err(error) => {
-                    crate::settings_window::report_update_status(
-                        owner,
-                        crate::i18n::t("Could not open the update options. Try again."),
-                        UpdateStatus::Idle,
-                    );
-                    crate::ui::error(
-                        owner,
-                        crate::i18n::t("Could not open the update window"),
-                        &error.to_string(),
-                    );
-                }
-            }
         }
-        Some(Event::Checked(Ok(None), true)) => {
+        Ok(UpdateChoice::Later | UpdateChoice::ReleasePage) => {
+            report_update_status(
+                owner,
+                crate::i18n::t("Not installed. You can check again at any time."),
+                UpdateStatus::Idle,
+            );
+        }
+        Err(error) => {
+            report_update_status(
+                owner,
+                crate::i18n::t("Could not open the update options. Try again."),
+                UpdateStatus::Idle,
+            );
+            crate::ui::error(
+                owner,
+                crate::i18n::t("Could not open the update window"),
+                &error.to_string(),
+            );
+        }
+    }
+}
+
+fn handle_event(owner: HWND, event: Event, allow_install: bool) {
+    match event {
+        Event::Checked(Ok(Some(update)), true) => {
+            report_update_status(
+                owner,
+                &crate::i18n::tf("Version {} is ready", &[&update.version]),
+                UpdateStatus::Idle,
+            );
+            prompt(owner, update);
+        }
+        Event::Checked(Ok(Some(update)), false) => announce(update),
+        Event::Checked(Ok(None), true) => {
             let message = &crate::i18n::tf(
                 "isolmaSS {} is the latest version.",
                 &[&env!("CARGO_PKG_VERSION")],
             );
-            if !crate::settings_window::report_update_status(owner, message, UpdateStatus::Idle) {
+            if !report_update_status(owner, message, UpdateStatus::Idle) {
                 crate::tray::show_update_notification(
                     crate::i18n::t("isolmaSS is up to date"),
                     message,
                 );
             }
         }
-        Some(Event::Checked(Err(error), manual)) => {
+        Event::Checked(Ok(None), false) => {}
+        Event::Checked(Err(error), manual) => {
             crate::diagnostics::record("update", &error);
             if manual {
-                crate::settings_window::report_update_status(
+                report_update_status(
                     owner,
                     crate::i18n::t("Could not check for updates. Try again."),
                     UpdateStatus::Idle,
@@ -264,77 +254,93 @@ pub fn poll(owner: HWND, allow_install: bool) {
                 crate::ui::error(owner, crate::i18n::t("Update check failed"), &error);
             }
         }
-        Some(Event::Downloaded(Ok(path), automatic)) => {
-            stage_ready(path, automatic);
-            if !allow_install {
-                let message = crate::i18n::t("Verified. Save or close Settings to install.");
-                let inline = crate::settings_window::report_update_status(
+        Event::Downloaded(Ok(path)) => {
+            stage_ready(path);
+            if allow_install {
+                return;
+            }
+            let message = crate::i18n::t("Verified. Save or close Settings to install.");
+            if report_update_status(owner, message, UpdateStatus::Ready) {
+                crate::ui::info(
                     owner,
-                    message,
-                    UpdateStatus::Ready,
+                    crate::i18n::t("Update ready"),
+                    crate::i18n::t(
+                        "The signed installer is ready. Save or close Settings; isolmaSS will install and reopen.",
+                    ),
                 );
-                if inline && !automatic {
-                    crate::ui::info(
-                        owner,
-                        crate::i18n::t("Update ready"),
-                        crate::i18n::t(
-                            "The signed installer is ready. Save or close Settings; isolmaSS will install and reopen.",
-                        ),
-                    );
-                } else if automatic {
-                    crate::tray::show_notification(
-                        crate::i18n::t("Update ready"),
-                        crate::i18n::t("Finish the open task to install and restart."),
-                    );
-                } else {
-                    crate::tray::show_update_notification(
-                        crate::i18n::t("Update ready"),
-                        crate::i18n::t("Finish the open capture to install."),
-                    );
-                }
+            } else {
+                crate::tray::show_update_notification(
+                    crate::i18n::t("Update ready"),
+                    crate::i18n::t("Finish the open capture to install."),
+                );
             }
         }
-        Some(Event::Downloaded(Err(error), automatic)) => {
-            crate::settings_window::report_update_status(
+        Event::Downloaded(Err(error)) => {
+            report_update_status(
                 owner,
                 download_failure_status(error.kind),
                 UpdateStatus::Idle,
             );
-            if automatic {
-                crate::diagnostics::record("update", &error.message);
-                crate::tray::show_notification(
-                    crate::i18n::t("Could not download the update"),
-                    &error.message,
-                );
-            } else {
-                crate::ui::error(
-                    owner,
-                    crate::i18n::t("Could not install the update"),
-                    &error.message,
-                );
-            }
-        }
-        _ => {}
-    }
-    // An upload in flight is killed by the installer's exit request; wait like for an open editor.
-    if let Some((path, automatic)) = take_ready(allow_install && !crate::toast::upload_in_flight())
-    {
-        if !automatic {
-            crate::tray::show_update_notification(
-                crate::i18n::t("Installing update"),
-                crate::i18n::t("isolmaSS closes, installs the verified version and reopens."),
+            crate::ui::error(
+                owner,
+                crate::i18n::t("Could not install the update"),
+                &error.message,
             );
         }
-        match launch_installer(&path) {
-            Ok(()) => crate::tray::request_exit(),
-            Err(error) => {
-                crate::ui::error(
-                    owner,
-                    crate::i18n::t("Could not start the installer"),
-                    &error,
-                );
-                remove_staged_update(&path);
+    }
+}
+
+/// Called by UI loops without a borrowed window state, but not by the editor: nothing may open
+/// over it. `allow_install` is true only in the main loop while no capture waits.
+///
+/// Returns true once the installer runs. It waits for this process to end, so the caller must
+/// quit right away, without opening anything that was requested meanwhile.
+pub fn poll(owner: HWND, allow_install: bool) -> bool {
+    match next_step(uptime()) {
+        Step::Busy => return false,
+        Step::Check => {
+            run_automatic_update_check();
+            return false;
+        }
+        Step::Download(update) => {
+            let _ = start(
+                false,
+                false,
+                Box::new(move || Event::Downloaded(download_update(&update))),
+            );
+            return false;
+        }
+        Step::Offer(update) => {
+            // Settings can be minimized or behind the window the user clicked from.
+            if unsafe { IsWindowVisible(owner) }.as_bool() {
+                crate::ui::bring_to_front(owner);
             }
+            prompt(owner, update);
+        }
+        Step::Event(event) => {
+            crate::tray::set_update_activity(None);
+            handle_event(owner, event, allow_install);
+        }
+        Step::Idle => {}
+    }
+    // An upload in flight is killed by the installer's exit request; wait like for an open editor.
+    let Some(path) = take_ready(allow_install && !crate::toast::upload_in_flight()) else {
+        return false;
+    };
+    crate::tray::show_update_notification(
+        crate::i18n::t("Installing update"),
+        crate::i18n::t("isolmaSS closes, installs the verified version and reopens."),
+    );
+    match launch_installer(&path) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::ui::error(
+                owner,
+                crate::i18n::t("Could not start the installer"),
+                &error,
+            );
+            remove_staged_update(&path);
+            false
         }
     }
 }

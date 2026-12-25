@@ -220,7 +220,13 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                         state.preferences_dirty = false;
                         state.redraw(hwnd);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // The Cloudflare window stores a new address without Settings being saved.
+                        let state = unsafe { &mut *state_ptr };
+                        if let Err(error) = state.settings.adopt_stored_elsewhere() {
+                            crate::diagnostics::record("settings merge", &error.to_string());
+                        }
+                    }
                     Err(error) => crate::ui::error(
                         hwnd,
                         crate::i18n::t("Could not open Settings"),
@@ -1285,7 +1291,14 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                 let modifiers = if msg == WM_OVERLAY_KEYDOWN {
                     lparam.0
                 } else {
-                    crate::hotkey::get_current_modifiers() as isize
+                    let modifiers = crate::hotkey::get_current_modifiers();
+                    // The keyboard hook leaves this Esc to Windows (Win+Esc closes Magnifier).
+                    if wparam.0 == VK_ESCAPE.0 as usize
+                        && !crate::hotkey::is_plain_escape(modifiers)
+                    {
+                        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                    }
+                    modifiers as isize
                 };
                 return state.handle_key_down(hwnd, wparam.0, modifiers);
             }
