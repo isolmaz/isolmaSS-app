@@ -497,18 +497,7 @@ pub fn save_screenshot(
     let directory = custom_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(default_save_directory);
-    if directory.exists() && !directory.is_dir() {
-        return Err(crate::i18n::tf(
-            "The screenshot destination '{}' is not a directory.",
-            &[&directory.display()],
-        ));
-    }
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        crate::i18n::tf(
-            "Could not create the screenshot folder '{}': {}",
-            &[&directory.display(), &error],
-        )
-    })?;
+    ensure_directory(&directory)?;
 
     let output_path = unique_output_path(&directory, format);
     let temporary = temporary_path(&directory);
@@ -522,6 +511,47 @@ pub fn save_screenshot(
         jpeg_quality,
     )?;
     let destination = place_unique(&temporary, output_path, &directory, format, PLACE_ATTEMPTS)?;
+    recent::saved(&destination);
+    Ok(destination)
+}
+
+/// Creates the screenshot folder unless it exists.
+fn ensure_directory(directory: &Path) -> Result<(), String> {
+    if directory.exists() && !directory.is_dir() {
+        return Err(crate::i18n::tf(
+            "The screenshot destination '{}' is not a directory.",
+            &[&directory.display()],
+        ));
+    }
+    std::fs::create_dir_all(directory).map_err(|error| {
+        crate::i18n::tf(
+            "Could not create the screenshot folder '{}': {}",
+            &[&directory.display(), &error],
+        )
+    })
+}
+
+/// Copies the already encoded image `source` into `directory`, with the name and the
+/// protection against overwriting of [`save_screenshot`].
+pub fn save_encoded(
+    source: &Path,
+    directory: &Path,
+    format: SaveFormat,
+) -> Result<PathBuf, String> {
+    ensure_directory(directory)?;
+    let temporary = temporary_path(directory);
+    let copied = std::fs::copy(source, &temporary).and_then(|_| {
+        let file = std::fs::OpenOptions::new().write(true).open(&temporary)?;
+        // A copy keeps the time of its source; recent captures are listed by time.
+        file.set_modified(std::time::SystemTime::now())?;
+        file.sync_all()
+    });
+    if let Err(error) = copied {
+        remove_temporary(&temporary);
+        return Err(describe(error));
+    }
+    let output_path = unique_output_path(directory, format);
+    let destination = place_unique(&temporary, output_path, directory, format, PLACE_ATTEMPTS)?;
     recent::saved(&destination);
     Ok(destination)
 }
@@ -1229,6 +1259,59 @@ mod tests {
         );
         assert_eq!(&std::fs::read(&first).unwrap()[..2], [0xFF, 0xD8]);
         assert_eq!(names(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn an_encoded_image_is_copied_into_the_folder_like_a_saved_screenshot() {
+        let _state = recent::isolated();
+        let dir = TempDir::new("save_encoded");
+        let source = dir.path().join("upload.bin");
+        std::fs::write(&source, b"encoded image").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .and_then(|file| file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)))
+            .expect("age the source");
+        let target = dir.path().join("shots");
+        let first = save_encoded(&source, &target, SaveFormat::Jpeg).expect("first copy");
+        let second = save_encoded(&source, &target, SaveFormat::Jpeg).expect("second copy");
+        assert_ne!(first, second, "an earlier file is never overwritten");
+        for path in [&first, &second] {
+            assert_eq!(std::fs::read(path).unwrap(), b"encoded image");
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with("Screenshot_") && name.ends_with(".jpg"),
+                "{name}"
+            );
+        }
+        assert_eq!(names(&target).len(), 2, "no temporary file is left");
+        assert!(source.exists(), "the source stays with its owner");
+        assert!(
+            std::fs::metadata(&first).unwrap().modified().unwrap()
+                > UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+            "the copy counts as saved now, not when the source was made"
+        );
+        assert_eq!(recent::last_folder(), Some(target));
+    }
+
+    #[test]
+    fn an_encoded_image_that_cannot_be_copied_leaves_nothing_behind() {
+        let _state = recent::isolated();
+        let dir = TempDir::new("save_encoded_bad");
+        let target = dir.path().join("shots");
+        let missing = dir.path().join("gone.bin");
+        assert!(save_encoded(&missing, &target, SaveFormat::Png).is_err());
+        assert!(names(&target).is_empty(), "no temporary file is left");
+        let file = dir.path().join("taken");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            save_encoded(&file, &file, SaveFormat::Png).unwrap_err(),
+            crate::i18n::tf(
+                "The screenshot destination '{}' is not a directory.",
+                &[&file.display()]
+            )
+        );
+        assert_eq!(recent::last_folder(), None, "nothing was saved");
     }
 
     #[test]

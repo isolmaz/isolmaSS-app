@@ -12,7 +12,16 @@ Everything about using the app. Sharing and the Worker are covered in [CLOUDFLAR
 4. Draw with **Select/move**, **Frame**, **Arrow** and **Pen**, or open the chevron for **Ellipse**, **Line**, **Highlighter**, **Text**, **Numbered steps**, **Blur**, opaque **Redact** and **Pick color**. F10/Apps lists every command. Select a drawing to move, recolor, resize, change its width or delete it. The dashed selection box sits outside the stroke, so it never cuts through a thick line. Undo and redo cover every edit, up to the last 50 steps.
 5. Choose **Copy**, **Save**, Save as (Ctrl+Shift+S), **Upload** or **Pin to screen** (Ctrl+T). Editor chrome, handles and unfinished previews never appear in the output.
 
-**Upload** closes the editor at once and shows a small card in the bottom-right corner: *Uploading… 42%* with real progress, then *Uploaded · link copied* with the link, **Copy** and **Open**. The link is already on the clipboard. If the transfer fails the card shows the reason (for example a full Worker or the daily limit, with what to change) and **Try again**; the clipboard is left unchanged. The first **Upload** opens Cloudflare setup instead (see below).
+**Upload** closes the editor at once and shows a small card in the bottom-right corner: *Uploading… 42%* with real progress, then *Uploaded · link copied* with the link, **Copy**, **Open** and **Delete**. The link is already on the clipboard. **Delete** asks first, then removes the image from your Worker, so the link stops working at once, and says whether that worked. The card also says when the link is password-protected. The first **Upload** opens Cloudflare setup instead (see below).
+
+- **An image can be at most 10 MB.** A larger PNG is sent as JPEG instead, with the quality set under **Settings → Saving**, and the card says so. If the JPEG is too large as well, the editor stays open and tells you.
+- **If an upload fails,** the clipboard is left unchanged and the card shows the reason (for example a full Worker or the daily limit, with what to change). It stays, with the only copy of your screenshot, until you choose **Try again** or **Save** (into the screenshots folder); closing it asks before the screenshot is discarded.
+- **Closing the card while it uploads** cancels the upload and discards the screenshot. If the image had already reached your Worker, it is deleted there; if that is not possible, the card comes back and says so.
+- **Several uploads** each get their own card, stacked above each other, and each reports its own link or failure. The link that arrived last is on the clipboard.
+- **From the keyboard,** the tray menu offers **Copy last link** after an upload and **Retry failed upload** while a failed card is open. Screen readers announce each result.
+- **If you quit** while a failed card is open, its screenshot is saved in the screenshots folder. The same happens when Windows shuts down or you sign out while a card is uploading or has failed; Windows then also waits up to 20 seconds for a running upload.
+
+The card does not appear in screen captures on Windows 10 version 2004 and later.
 
 Once the card shows *Uploaded*, **drag the image from the card** (anywhere except its buttons) into a chat, a browser upload field or a folder. The drop receives the image as a file and the share link as text, so a text field gets the link. The card stays while you drag. A fading card cannot be dragged. If the file copy cannot be made, the drag still carries the link.
 
@@ -60,7 +69,7 @@ Settings is a compact Windows 11 dialog with tabs on top and its own taskbar but
 
 Record a shortcut with Ctrl/Alt/Shift/Win plus a letter, digit, F1–F24 or PrintScreen; bare PrintScreen also works. Recording ends when you click elsewhere; Tab and Enter keep working. A combination already taken by Windows or another app, or one reserved for editing (Alt+F4, Ctrl+C/V/X/Z/Y/A/S, Ctrl+Alt+letter or digit), is reported under the button and the current shortcut is kept. If the shortcut is unavailable at startup, the app offers Ctrl+Shift+S for that session. Controls, scroll bars and menus follow the light or dark theme.
 
-Ctrl+Tab and Ctrl+Shift+Tab switch tabs in Settings and in the Cloudflare window. The tray icon's tooltip shows the capture shortcut. The tray menu offers **Take screenshot** (the default, also on left-click), **Capture last region**, **Settings**, **Screenshots folder**, **Check for updates**, recent captures and **Quit isolmaSS**; opening Settings while it is already open brings that window forward.
+Ctrl+Tab and Ctrl+Shift+Tab switch tabs in Settings and in the Cloudflare window. The tray icon's tooltip shows the capture shortcut. The tray menu offers **Take screenshot** (the default, also on left-click), **Capture last region**, **Copy last link** and **Retry failed upload** (each only while it applies), **Settings**, **Screenshots folder**, **Check for updates**, recent captures and **Quit isolmaSS**; opening Settings while it is already open brings that window forward.
 
 ## Updates
 
@@ -71,8 +80,8 @@ Update checks read the public releases of this repository, [`isolmaz/isolmaSS-ap
 - Screenshots: the Windows Pictures folder → `Screenshots` by default.
 - Settings: `%APPDATA%\isolmaSS\settings.json` (at most 64 KiB, validated, saved atomically under a cross-process lock). It holds the Worker address but **no key or token**.
 - Worker keys and the optional image password: `%LOCALAPPDATA%\isolmaSS\cloud-credentials.bin`, encrypted for the current Windows user with DPAPI.
-- Upload staging: an encoded copy of the selection in `%TEMP%\isolmaSS\upload`, deleted when the upload card closes. A copy left there because the app was ended is removed by the same 24-hour sweep as the drag copies.
-- Drag staging: the first drag from an upload card copies the uploaded image to `%TEMP%\isolmaSS\drag` so a drop target can read it. The copy is deleted when the card closes (ten seconds after the last accepted drop if that is later), when the app quits and after `--capture-once`. Files in that folder older than a day are swept at startup and after each card closes.
+- Upload staging: an encoded copy of the selection in `%TEMP%\isolmaSS\upload`, deleted when the upload card closes. A copy left there because the app was ended, or because a failed upload could not be saved when it quit, is removed by the same 24-hour sweep as the drag copies.
+- Drag staging: the first drag from an upload card copies the uploaded image to `%TEMP%\isolmaSS\drag` so a drop target can read it. If nothing accepted a drop, the copy is deleted when the card closes. After an accepted drop it stays for up to a day, because a web page may read the file only when you submit its form. Files in that folder older than a day are swept at startup and after each card closes.
 - Text recognition and pins keep their pixels in memory only; nothing is written or sent.
 - Diagnostics: `%LOCALAPPDATA%\isolmaSS\logs\diagnostic.log` (rotated near 1 MiB). No pixels, annotation text or keystrokes; errors may include local paths.
 - Update downloads: `%LOCALAPPDATA%\isolmaSS\updates`, kept only until the next launch, which deletes installers for the running or older versions and interrupted downloads.

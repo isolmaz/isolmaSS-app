@@ -1,13 +1,17 @@
-//! Upload toast: a small Windows 11 card in the bottom-right corner that shows
-//! progress, then the share link with **Copy** / **Open** (the link is also
-//! copied automatically), or the error with **Try again**. It never takes
-//! focus and lives on the UI thread after the editor has closed.
-use crate::upload::{Prepared, WM_UPLOAD_DONE, WM_UPLOAD_PROGRESS};
-use std::cell::Cell;
+//! Upload toasts: small Windows 11 cards in the bottom-right corner that show
+//! progress, then the share link with **Copy** / **Open** / **Delete** (the link is
+//! also copied automatically), or the error with **Try again** / **Save**. Every upload
+//! has its own card, stacked above the earlier ones. A card never takes focus and lives
+//! on the UI thread after the editor has closed. What it shows and when it may go is
+//! decided in [`crate::upload::card`]; this is its window.
+use crate::upload::card::{self, Action, Card, Closing, Detail, Next, Slot};
+use crate::upload::{Prepared, SendFailure, WM_UPLOAD_DONE, WM_UPLOAD_PROGRESS};
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
     RECT, WPARAM,
@@ -17,27 +21,33 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, GetMonitorInfoW, HDC, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SRCCOPY, SelectObject,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
+    DRAW_TEXT_FORMAT, DeleteDC, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, HDC, HGDIOBJ,
+    HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows::Win32::UI::Accessibility::IAccPropServices;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("isolmaSS_UploadToast");
 const WIDTH: i32 = 380;
 const HEIGHT: i32 = 112;
 /// Height of the failed card with a two-line detail, before it grows further.
 const HEIGHT_FAILED: i32 = 132;
+/// What each note under the detail adds to the height.
+const HEIGHT_NOTE: i32 = 20;
+/// Distance from the edges of the work area.
+const MARGIN: i32 = 12;
+/// Distance between two cards.
+const GAP: i32 = 8;
 const TIMER_ANIMATE: usize = 1;
 const TIMER_CLOSE: usize = 2;
 const TIMER_COPIED: usize = 3;
-/// How long a finished toast stays while the pointer is elsewhere.
-const DONE_MS: u32 = 7000;
-const FAILED_MS: u32 = 15000;
 /// How long the Copy button reads "Copied".
 const COPIED_MS: u32 = 1500;
 const FADE_IN_MS: u32 = 150;
@@ -46,20 +56,26 @@ const FADE_OUT_MS: u32 = 100;
 const SLIDE_PX: i32 = 8;
 /// `WM_MOUSELEAVE`, delivered after `TrackMouseEvent(TME_LEAVE)`.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// How long a shutdown or sign-out waits for all running uploads together.
+const SESSION_END_WAIT: Duration = Duration::from_secs(20);
 
-thread_local! { static CURRENT: Cell<isize> = const { Cell::new(0) }; }
+thread_local! {
+    /// The cards whose windows exist, oldest first.
+    static CARDS: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
+    /// When the cards stop waiting for their uploads because the session ends.
+    static SESSION_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
 
-/// Upload attempts whose thread is still running. Several can overlap when a
-/// new capture replaces a toast that is still uploading.
+/// Requests of all cards that are still running or whose result no card has handled yet.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// True while an upload is on the wire; quitting or installing an update then
-/// would cut it off and leave nothing but a half-stored image.
+/// True while an upload is on the wire or a cancelled one is being withdrawn; quitting or
+/// installing an update then would cut it off.
 pub fn upload_in_flight() -> bool {
     IN_FLIGHT.load(Ordering::Acquire) > 0
 }
 
-/// Counts one running upload attempt until dropped, then wakes the main loop
+/// Counts one running request until dropped, then wakes the main loop
 /// so that a quit deferred for the upload can finish.
 struct InFlight;
 
@@ -77,20 +93,19 @@ impl Drop for InFlight {
     }
 }
 
-/// The outcome of one upload attempt, tagged with its attempt number.
-type AttemptResult = (u64, Result<String, String>);
+enum JobResult {
+    Sent(Result<String, SendFailure>),
+    /// The link whose image was to be deleted, and how that went.
+    Deleted(String, Result<(), String>),
+}
 
-enum Phase {
-    /// `permille` is the share of the file already sent, once the first
-    /// chunk is out; 1000 means the response is awaited.
-    Uploading {
-        permille: Option<u16>,
-    },
-    Done {
-        url: String,
-        copied: bool,
-    },
-    Failed(String),
+/// The request a card waits for. It counts as in flight until the card has handled the
+/// result, so quitting never overtakes a link, a failure or a withdrawal.
+struct Job {
+    results: Receiver<JobResult>,
+    /// Stops an upload whose image is still being sent.
+    cancel: Arc<AtomicBool>,
+    _in_flight: InFlight,
 }
 
 /// A fade (and, when entering, a slide) in progress.
@@ -108,31 +123,15 @@ impl Motion {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Close,
-    Copy,
-    Open,
-    Retry,
-}
-
 struct State {
     prepared: Prepared,
-    phase: Phase,
-    /// Identifies the current attempt; results of abandoned attempts are ignored.
-    attempt: u64,
-    result: Arc<Mutex<Option<AttemptResult>>>,
+    card: Card,
+    job: Option<Job>,
     frame: u32,
     dpi: u32,
     hot: Option<Action>,
     pressed: Option<Action>,
     hovering: bool,
-    /// Left and bottom edge the toast rests at, in screen pixels. The bottom
-    /// stays put when the card grows for a failure.
-    left: i32,
-    bottom: i32,
-    /// Current height in device pixels.
-    height: i32,
     /// Created layered, so it fades and slides; false when the user turned
     /// client-area animation off.
     animated: bool,
@@ -144,10 +143,13 @@ struct State {
     drag_press: Option<POINT>,
     /// The copy of the uploaded image that drops receive, made by the card's first drag.
     staged: Option<PathBuf>,
-    /// When a drop target last accepted the image; its copy is kept a little longer then.
-    dropped_at: Option<Instant>,
-    /// A drag out of the card is running; the card stays until it ends.
-    dragging: bool,
+    /// A drop target has accepted that copy.
+    dropped: bool,
+    /// A drag or a question about the card runs its own message loop; the card stays until
+    /// it ends.
+    held: bool,
+    /// Holds the annotation that makes the window a live region for screen readers.
+    live_region: Option<IAccPropServices>,
 }
 
 impl State {
@@ -156,14 +158,26 @@ impl State {
         self.motion.is_some_and(|motion| motion.leaving)
     }
 
-    /// The progress bar is the moving segment: before the first chunk is out
-    /// and while the response is awaited. Only then do frames need repaints.
+    /// The progress bar is the moving segment. Only then do frames need repaints.
     fn indeterminate(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Uploading { permille } if permille.is_none_or(|sent| sent >= 1000)
-        )
+        self.card.bar() == Some(None)
     }
+}
+
+/// The state behind a card's window, `None` once the window is gone. Nothing may hold on to
+/// it across a call that pumps messages or can destroy the window.
+fn state_of<'a>(hwnd: HWND) -> Option<&'a mut State> {
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State).as_mut() }
+}
+
+/// The windows of all cards, oldest first, including closed ones that wait for a request.
+fn open_cards() -> Vec<HWND> {
+    CARDS.with_borrow(|cards| {
+        cards
+            .iter()
+            .map(|slot| HWND(slot.window as *mut _))
+            .collect()
+    })
 }
 
 fn scale(value: i32, dpi: u32) -> i32 {
@@ -215,29 +229,32 @@ fn animations_enabled() -> bool {
     queried.is_err() || enabled.as_bool()
 }
 
-/// Starts uploading `prepared` and shows its toast near `anchor` (screen
-/// coordinates, used to pick the monitor). A previous toast is replaced.
-pub fn show_upload(prepared: Prepared, anchor: POINT) {
-    if let Err(error) = create(prepared, anchor) {
-        crate::tray::show_notification(crate::i18n::t("Could not start the upload"), &error);
-    }
+/// Starts uploading `prepared` and shows its card near `anchor` (screen coordinates, used
+/// to pick the monitor), above the cards that are already open. After an error nothing was
+/// started, and the caller still has the capture.
+pub fn show_upload(prepared: Prepared, anchor: POINT) -> Result<(), String> {
+    create(prepared, anchor)
+        .map_err(|error| crate::i18n::tf("Could not start the upload: {}", &[&error]))
 }
 
-/// Destroys the open card at once, without its fade-out; the app is quitting.
+/// Destroys the open cards at once, without their fade-out; the app is quitting. A
+/// screenshot that exists nowhere else is saved first.
 pub fn close_now() {
-    let current = CURRENT.with(Cell::get);
-    if current != 0 {
+    for hwnd in open_cards() {
+        if let Some(state) = state_of(hwnd) {
+            rescue(state);
+        }
         unsafe {
-            let _ = DestroyWindow(HWND(current as *mut _));
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
 
-/// Pumps messages until the current toast has closed. Used by one-shot
+/// Pumps messages until every card is gone. Used by one-shot
 /// command-line captures, whose process would otherwise end mid-upload.
 pub fn wait_until_closed() {
     let mut msg = MSG::default();
-    while CURRENT.with(Cell::get) != 0 {
+    while CARDS.with_borrow(|cards| !cards.is_empty()) {
         let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
         if status <= 0 {
             break;
@@ -249,36 +266,44 @@ pub fn wait_until_closed() {
     }
 }
 
-fn create(prepared: Prepared, anchor: POINT) -> Result<(), String> {
-    register().map_err(|error| error.to_string())?;
-    let previous = CURRENT.with(|current| current.replace(0));
-    if previous != 0 {
-        unsafe {
-            let _ = DestroyWindow(HWND(previous as *mut _));
+/// Copies the link of the last upload again, for the tray menu.
+pub fn copy_last_link(owner: HWND) {
+    let Some(link) = crate::upload::last_link() else {
+        return;
+    };
+    match crate::clipboard::copy_text_to_clipboard(Some(owner), &link) {
+        Ok(()) => crate::tray::show_notification(crate::i18n::t("Link copied"), &link),
+        Err(error) => {
+            crate::tray::show_notification(crate::i18n::t("Copy failed"), &error.to_string());
         }
     }
+}
+
+/// Whether the tray menu can offer to try a failed upload again.
+pub fn has_failed_upload() -> bool {
+    newest_failed().is_some()
+}
+
+/// Tries the most recent failed upload again, for the tray menu.
+pub fn retry_failed_upload() {
+    if let Some(hwnd) = newest_failed()
+        && let Some(state) = state_of(hwnd)
+    {
+        start_upload(hwnd, state);
+    }
+}
+
+fn newest_failed() -> Option<HWND> {
+    open_cards().into_iter().rev().find(|&hwnd| {
+        state_of(hwnd).is_some_and(|state| state.card.retryable() && !state.closing())
+    })
+}
+
+fn create(prepared: Prepared, anchor: POINT) -> windows::core::Result<()> {
+    register()?;
     let animated = animations_enabled();
-    let state = Box::new(State {
-        prepared,
-        phase: Phase::Uploading { permille: None },
-        attempt: 0,
-        result: Arc::new(Mutex::new(None)),
-        frame: 0,
-        dpi: 96,
-        hot: None,
-        pressed: None,
-        hovering: false,
-        left: 0,
-        bottom: 0,
-        height: HEIGHT,
-        animated,
-        motion: None,
-        copied_flash: false,
-        drag_press: None,
-        staged: None,
-        dropped_at: None,
-        dragging: false,
-    });
+    let (work, dpi) =
+        monitor_metrics(unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) });
     let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
     if animated {
         ex_style |= WS_EX_LAYERED;
@@ -287,7 +312,7 @@ fn create(prepared: Prepared, anchor: POINT) -> Result<(), String> {
         CreateWindowExW(
             ex_style,
             CLASS,
-            &windows::core::HSTRING::from(crate::i18n::t("isolmaSS upload")),
+            &HSTRING::from(crate::i18n::t("isolmaSS upload")),
             WS_POPUP,
             0,
             0,
@@ -298,17 +323,61 @@ fn create(prepared: Prepared, anchor: POINT) -> Result<(), String> {
             HINSTANCE::default(),
             None,
         )
-    }
-    .map_err(|error| error.to_string())?;
-    let state = Box::into_raw(state);
+    }?;
+    let state = Box::into_raw(Box::new(State {
+        card: prepared.card(),
+        prepared,
+        job: None,
+        frame: 0,
+        dpi,
+        hot: None,
+        pressed: None,
+        hovering: false,
+        animated,
+        motion: animated.then(|| Motion {
+            started: Instant::now(),
+            leaving: false,
+            from: 0,
+        }),
+        copied_flash: false,
+        drag_press: None,
+        staged: None,
+        dropped: false,
+        held: false,
+        live_region: live_region(hwnd),
+    }));
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
     }
-    CURRENT.with(|current| current.set(hwnd.0 as isize));
+    CARDS.with_borrow_mut(|cards| cards.push(slot_on(hwnd, work, dpi)));
     add_drag_tip(hwnd);
-    let state = unsafe { &mut *state };
-    // Size and place on the work area of the capture's monitor.
-    let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
+    apply_frame_theme(hwnd);
+    unsafe {
+        // Rounded corners need Windows 11; Windows 10 rejects the attribute
+        // and keeps its square frame.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        // A card can stay for a while and must not end up in the next capture.
+        if card::excludable_from_capture(crate::theme::read_build_number()) {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+    if animated {
+        set_alpha(hwnd, 0);
+    }
+    if let Some(state) = state_of(hwnd) {
+        start_upload(hwnd, state);
+    }
+    Ok(())
+}
+
+/// The work area and the DPI of a monitor.
+fn monitor_metrics(monitor: HMONITOR) -> (RECT, u32) {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -323,46 +392,76 @@ fn create(prepared: Prepared, anchor: POINT) -> Result<(), String> {
             bottom: 720,
         }
     };
-    let mut dpi_x = 96;
-    let mut dpi_y = 96;
-    if unsafe {
-        windows::Win32::UI::HiDpi::GetDpiForMonitor(
-            monitor,
-            windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
-            &mut dpi_x,
-            &mut dpi_y,
-        )
+    let (mut dpi, mut dpi_y) = (96, 96);
+    let measured = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) };
+    (work, if measured.is_ok() { dpi.max(96) } else { 96 })
+}
+
+/// The place of a card of still unknown height in the bottom-right corner of `work`.
+fn slot_on(hwnd: HWND, work: RECT, dpi: u32) -> Slot {
+    let margin = scale(MARGIN, dpi);
+    Slot {
+        window: hwnd.0 as isize,
+        left: work.right - margin - scale(WIDTH, dpi),
+        work,
+        margin,
+        gap: scale(GAP, dpi),
+        height: 0,
+        shown: true,
+        bottom: i32::MIN,
     }
-    .is_ok()
-    {
-        state.dpi = dpi_x.max(96);
+}
+
+fn slot_of(hwnd: HWND) -> Option<Slot> {
+    CARDS.with_borrow(|cards| {
+        cards
+            .iter()
+            .find(|slot| slot.window == hwnd.0 as isize)
+            .copied()
+    })
+}
+
+/// Changes the place of one card and moves every card that makes or takes room for it.
+fn update_slot(hwnd: HWND, change: impl FnOnce(&mut Slot)) {
+    let moved = CARDS.with_borrow_mut(|cards| {
+        if let Some(slot) = cards.iter_mut().find(|slot| slot.window == hwnd.0 as isize) {
+            change(slot);
+        }
+        card::restack(cards)
+    });
+    move_cards(&moved);
+}
+
+fn move_cards(moved: &[Slot]) {
+    for slot in moved {
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(slot.window as *mut _),
+                HWND::default(),
+                slot.left,
+                slot.bottom - slot.height,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
-    let margin = scale(12, state.dpi);
-    state.height = scale(HEIGHT, state.dpi);
-    state.left = work.right - scale(WIDTH, state.dpi) - margin;
-    state.bottom = work.bottom - margin;
-    apply_frame_theme(hwnd);
-    unsafe {
-        // Rounded corners need Windows 11; Windows 10 rejects the attribute
-        // and keeps its square frame.
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::from_ref(&DWMWCP_ROUND).cast(),
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
+}
+
+/// Follows a change of the monitors, their work areas or their scaling.
+fn relocate(hwnd: HWND, state: &mut State) {
+    let (work, dpi) = monitor_metrics(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    state.dpi = dpi;
+    update_slot(hwnd, |slot| {
+        *slot = Slot {
+            height: slot.height,
+            shown: slot.shown,
+            ..slot_on(hwnd, work, dpi)
+        };
+    });
+    if !state.closing() && slot_of(hwnd).is_some_and(|slot| slot.shown) {
+        refresh(hwnd, state);
     }
-    if animated {
-        set_alpha(hwnd, 0);
-        state.motion = Some(Motion {
-            started: Instant::now(),
-            leaving: false,
-            from: 0,
-        });
-    }
-    place(hwnd, state, SWP_SHOWWINDOW);
-    start_attempt(hwnd, state);
-    Ok(())
 }
 
 fn set_alpha(hwnd: HWND, alpha: u8) {
@@ -374,6 +473,9 @@ fn set_alpha(hwnd: HWND, alpha: u8) {
 /// Moves and sizes the toast to its resting place, raised by whatever is left
 /// of the entrance slide.
 fn place(hwnd: HWND, state: &State, flags: SET_WINDOW_POS_FLAGS) {
+    let Some(slot) = slot_of(hwnd) else {
+        return;
+    };
     let lift = state
         .motion
         .filter(|motion| !motion.leaving)
@@ -384,12 +486,41 @@ fn place(hwnd: HWND, state: &State, flags: SET_WINDOW_POS_FLAGS) {
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            state.left,
-            state.bottom - state.height + lift,
+            slot.left,
+            slot.bottom - slot.height + lift,
             scale(WIDTH, state.dpi),
-            state.height,
+            slot.height,
             SWP_NOACTIVATE | flags,
         );
+    }
+}
+
+/// Brings the window in line with its card: size, place, timers and pixels.
+fn refresh(hwnd: HWND, state: &State) {
+    let content = state.card.content();
+    let height = match &content.detail {
+        Detail::Problem(reason) => failed_height(hwnd, state.dpi, reason),
+        _ => scale(HEIGHT + HEIGHT_NOTE * content.notes.len() as i32, state.dpi),
+    };
+    update_slot(hwnd, |slot| slot.height = height);
+    run_animation(hwnd, state);
+    arm_close(hwnd, state);
+    // Another topmost window may have been activated meanwhile; the card
+    // must be visible without taking focus.
+    place(hwnd, state, SWP_SHOWWINDOW);
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+/// Runs the frame timer only while something moves.
+fn run_animation(hwnd: HWND, state: &State) {
+    unsafe {
+        if state.motion.is_some() || state.indeterminate() {
+            SetTimer(hwnd, TIMER_ANIMATE, 30, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_ANIMATE);
+        }
     }
 }
 
@@ -406,89 +537,200 @@ fn apply_frame_theme(hwnd: HWND) {
     }
 }
 
-fn start_attempt(hwnd: HWND, state: &mut State) {
-    state.attempt += 1;
-    state.phase = Phase::Uploading { permille: None };
-    state.frame = 0;
+/// Makes the window a live region, whose text screen readers read when it changes.
+fn live_region(hwnd: HWND) -> Option<IAccPropServices> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{
+        Assertive, CAccPropServices, LiveSetting_Property_GUID,
+    };
+    use windows::core::VARIANT;
+    let services: IAccPropServices =
+        unsafe { CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER) }.ok()?;
     unsafe {
-        let _ = KillTimer(hwnd, TIMER_CLOSE);
-        SetTimer(hwnd, TIMER_ANIMATE, 30, None);
-    }
-    // Back from a failure's taller card; the bottom edge stays put.
-    let height = scale(HEIGHT, state.dpi);
-    if state.height != height {
-        state.height = height;
-        place(hwnd, state, SET_WINDOW_POS_FLAGS(0));
-    }
-    let attempt = state.attempt;
-    let prepared = state.prepared.clone();
-    let output = state.result.clone();
-    let window = hwnd.0 as usize;
-    let in_flight = InFlight::begin();
-    let spawned = std::thread::Builder::new()
-        .name("isolmass-upload".into())
-        .spawn(move || {
-            let report = move |sent: u64, total: u64| unsafe {
-                let _ = PostMessageW(
-                    HWND(window as *mut _),
-                    WM_UPLOAD_PROGRESS,
-                    WPARAM(permille(sent, total) as usize),
-                    LPARAM(attempt as isize),
-                );
-            };
-            let outcome = crate::upload::send(&prepared, Some(&report));
-            if let Ok(mut slot) = output.lock() {
-                *slot = Some((attempt, outcome));
-            }
-            // The toast may already be closed; then there is nobody to tell.
-            unsafe {
-                let _ = PostMessageW(HWND(window as *mut _), WM_UPLOAD_DONE, WPARAM(0), LPARAM(0));
-            }
-            // Release this copy of the file before announcing that nothing is
-            // in flight, so a quit deferred for the upload cannot outrun the
-            // cleanup when the toast is already gone.
-            drop(prepared);
-            drop(in_flight);
-        });
-    if let Err(error) = spawned {
-        finish(
+        services.SetHwndProp(
             hwnd,
-            state,
-            Err(crate::i18n::tf("Could not start the upload: {}", &[&error])),
-        );
+            OBJID_CLIENT.0 as u32,
+            CHILDID_SELF,
+            LiveSetting_Property_GUID,
+            &VARIANT::from(Assertive.0),
+        )
     }
+    .ok()?;
+    Some(services)
+}
+
+/// Tells screen readers about the card's new content. The card never has the focus, so
+/// nothing else would make them read it.
+fn announce(hwnd: HWND, state: &State) {
+    use windows::Win32::UI::Accessibility::NotifyWinEvent;
     unsafe {
-        let _ = InvalidateRect(hwnd, None, false);
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(state.card.announcement()));
+        NotifyWinEvent(
+            EVENT_OBJECT_LIVEREGIONCHANGED,
+            hwnd,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+        );
     }
 }
 
-fn finish(hwnd: HWND, state: &mut State, outcome: Result<String, String>) {
-    // The entrance animation still needs the timer.
-    if state.motion.is_none() {
-        unsafe {
-            let _ = KillTimer(hwnd, TIMER_ANIMATE);
-        }
-    }
-    state.phase = match outcome {
-        Ok(url) => {
-            let copied = crate::clipboard::copy_text_to_clipboard(Some(hwnd), &url).is_ok();
-            Phase::Done { url, copied }
-        }
-        Err(error) => {
-            crate::diagnostics::record("upload", &error);
-            Phase::Failed(error)
-        }
-    };
-    state.height = match &state.phase {
-        Phase::Failed(error) => failed_height(hwnd, state.dpi, error),
-        _ => scale(HEIGHT, state.dpi),
-    };
-    arm_close(hwnd, state);
-    // Another topmost window may have been activated meanwhile; the result
-    // must be visible without taking focus.
-    place(hwnd, state, SWP_SHOWWINDOW);
+/// Runs `work` on a background thread and has the card wait for its result. `work` gets the
+/// flag that is set when the user cancels.
+fn start_job(
+    hwnd: HWND,
+    state: &mut State,
+    work: impl FnOnce(&AtomicBool) -> JobResult + Send + 'static,
+) -> std::io::Result<()> {
+    let (sender, results) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let window = hwnd.0 as usize;
+    std::thread::Builder::new()
+        .name("isolmass-upload".into())
+        .spawn(move || {
+            // `work` has dropped its share of the image file when the result goes out, so
+            // the file is deleted as soon as the card is done with it.
+            let result = work(&flag);
+            let _ = sender.send(result);
+            unsafe {
+                let _ = PostMessageW(HWND(window as *mut _), WM_UPLOAD_DONE, WPARAM(0), LPARAM(0));
+            }
+        })?;
+    state.job = Some(Job {
+        results,
+        cancel,
+        _in_flight: InFlight::begin(),
+    });
+    // Windows shows this when a shutdown or sign-out has to wait in `end_session`. The card
+    // registers it rather than the tray window, because Windows ends an app without a
+    // visible window after five seconds whatever its reason.
     unsafe {
-        let _ = InvalidateRect(hwnd, None, false);
+        let _ = ShutdownBlockReasonCreate(
+            hwnd,
+            &HSTRING::from(crate::i18n::t("A screenshot upload is in progress.")),
+        );
+    }
+    Ok(())
+}
+
+fn start_upload(hwnd: HWND, state: &mut State) {
+    state.card.restart();
+    state.frame = 0;
+    refresh(hwnd, state);
+    let prepared = state.prepared.clone();
+    let window = hwnd.0 as usize;
+    let started = start_job(hwnd, state, move |cancel| {
+        let report = |sent: u64, total: u64| unsafe {
+            let _ = PostMessageW(
+                HWND(window as *mut _),
+                WM_UPLOAD_PROGRESS,
+                WPARAM(permille(sent, total) as usize),
+                LPARAM(0),
+            );
+        };
+        JobResult::Sent(crate::upload::send(&prepared, Some(&report), cancel))
+    });
+    if let Err(error) = started {
+        let failure = SendFailure {
+            reason: crate::i18n::tf("Could not start the upload: {}", &[&error]),
+            maybe_stored: false,
+        };
+        settle(hwnd, state, JobResult::Sent(Err(failure)));
+    }
+}
+
+/// Deletes the image behind `url`, for the Delete button or to withdraw a cancelled upload.
+fn start_delete(hwnd: HWND, state: &mut State, url: String) {
+    let prepared = state.prepared.clone();
+    let target = url.clone();
+    let started = start_job(hwnd, state, move |_| {
+        let outcome = crate::upload::delete(&prepared, &target);
+        JobResult::Deleted(target, outcome)
+    });
+    if let Err(error) = started {
+        settle(hwnd, state, JobResult::Deleted(url, Err(error.to_string())));
+    }
+}
+
+/// Hands the result of the finished request to the card and does what follows from it. May
+/// destroy the window, so the caller must not touch `state` afterwards.
+fn settle(hwnd: HWND, state: &mut State, result: JobResult) {
+    state.job = None;
+    unsafe {
+        let _ = ShutdownBlockReasonDestroy(hwnd);
+    }
+    let next = match result {
+        JobResult::Sent(outcome) => {
+            if let Err(failure) = &outcome {
+                crate::diagnostics::record("upload", &failure.reason);
+            }
+            let next = state.card.sent(outcome);
+            if let Some(url) = state.card.link().map(str::to_owned) {
+                crate::upload::remember_link(&url);
+                let copied = crate::clipboard::copy_text_to_clipboard(Some(hwnd), &url).is_ok();
+                state.card.set_copied(copied);
+            }
+            next
+        }
+        JobResult::Deleted(url, outcome) => {
+            match &outcome {
+                Ok(()) => crate::upload::forget_link(&url),
+                Err(error) => crate::diagnostics::record("upload deletion", error),
+            }
+            state.card.deleted(url, outcome)
+        }
+    };
+    match next {
+        Next::Show => {
+            // A closed card comes back, wherever its fade-out was.
+            if state.closing() {
+                state.motion = None;
+            }
+            if state.animated && state.motion.is_none() {
+                set_alpha(hwnd, 255);
+            }
+            update_slot(hwnd, |slot| slot.shown = true);
+            refresh(hwnd, state);
+            announce(hwnd, state);
+        }
+        Next::Delete(url) => start_delete(hwnd, state, url),
+        // A fade-out that is still running destroys the window at its end.
+        Next::Close if state.closing() => {}
+        Next::Close => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+    }
+}
+
+/// Saves the screenshot of a card that goes away because the app or the session ends.
+fn rescue(state: &mut State) {
+    if !state.card.holds_only_copy() {
+        return;
+    }
+    match state.prepared.rescue() {
+        Ok(_) => state.card.rescued(),
+        Err(error) => crate::diagnostics::record("upload rescue", &error),
+    }
+}
+
+/// Windows is shutting down or the user is signing out, and the process ends when this
+/// returns. The screenshot is made safe first, since Windows may stop waiting at any time;
+/// then a running upload, or the withdrawal of a cancelled one, gets a limited time.
+fn end_session(hwnd: HWND) {
+    if let Some(state) = state_of(hwnd) {
+        rescue(state);
+    }
+    let deadline = SESSION_DEADLINE.get().unwrap_or_else(|| {
+        let deadline = Instant::now() + SESSION_END_WAIT;
+        SESSION_DEADLINE.set(Some(deadline));
+        deadline
+    });
+    while let Some(state) = state_of(hwnd) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(Ok(result)) = state.job.as_ref().map(|job| job.results.recv_timeout(left)) else {
+            break;
+        };
+        settle(hwnd, state, result);
     }
 }
 
@@ -496,19 +738,15 @@ fn finish(hwnd: HWND, state: &mut State, outcome: Result<String, String>) {
 /// two to four, and the card grows by the lines beyond two.
 fn failed_height(hwnd: HWND, dpi: u32, detail: &str) -> i32 {
     use windows::Win32::Graphics::Gdi::{
-        DRAW_TEXT_FORMAT, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK,
-        DrawTextW, GetDC, ReleaseDC,
+        DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DrawTextW, GetDC,
+        ReleaseDC,
     };
     let base = scale(HEIGHT_FAILED, dpi);
-    let mut client = RECT::default();
-    let hdc = unsafe {
-        let _ = GetClientRect(hwnd, &mut client);
-        GetDC(hwnd)
-    };
+    let hdc = unsafe { GetDC(hwnd) };
     if hdc.is_invalid() {
         return base;
     }
-    let width = client.right - scale(48, dpi) - scale(16, dpi);
+    let width = scale(WIDTH, dpi) - scale(48, dpi) - scale(16, dpi);
     let measure = |text: &str, format: DRAW_TEXT_FORMAT| {
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         let mut rect = RECT {
@@ -544,19 +782,70 @@ fn failed_height(hwnd: HWND, dpi: u32, detail: &str) -> i32 {
     base + (lines - 2) * line
 }
 
-/// Fades the toast out and destroys it afterwards; at once when it is not
-/// animated. Callers must not touch `state` after a direct destroy.
+/// Does what the close button stands for in the card's phase.
+fn request_close(hwnd: HWND) {
+    let Some(state) = state_of(hwnd).filter(|state| !state.held) else {
+        return;
+    };
+    match state.card.closing() {
+        Closing::Now => close(hwnd, state),
+        Closing::AfterRequest => {
+            if let Some(job) = &state.job {
+                job.cancel.store(true, Ordering::Release);
+            }
+            state.card.dismiss();
+            update_slot(hwnd, |slot| slot.shown = false);
+            close(hwnd, state);
+        }
+        Closing::AfterConfirmation => {
+            let discard = hold(hwnd, || {
+                crate::ui::confirm_action(
+                    hwnd,
+                    crate::i18n::t("Discard this screenshot?"),
+                    crate::i18n::t("It was not uploaded, and it is not saved anywhere else."),
+                    crate::i18n::t("Discard"),
+                    true,
+                )
+            });
+            // The tray menu may have started another attempt in the meantime.
+            if discard
+                && let Some(state) = state_of(hwnd)
+                && state.card.closing() == Closing::AfterConfirmation
+            {
+                close(hwnd, state);
+            }
+        }
+    }
+}
+
+/// Runs `modal`, which pumps messages, while the card stays open.
+fn hold<T>(hwnd: HWND, modal: impl FnOnce() -> T) -> T {
+    if let Some(state) = state_of(hwnd) {
+        state.held = true;
+        arm_close(hwnd, state);
+    }
+    let result = modal();
+    if let Some(state) = state_of(hwnd) {
+        state.held = false;
+        state.hovering = false;
+        state.hot = None;
+        state.pressed = None;
+        arm_close(hwnd, state);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+    result
+}
+
+/// Takes the card off the screen, fading when it is animated. Callers must not touch
+/// `state` afterwards.
 fn close(hwnd: HWND, state: &mut State) {
-    if state.dragging {
+    if state.held || state.closing() {
         return;
     }
     if !state.animated {
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-        return;
-    }
-    if state.closing() {
+        vanish(hwnd, state);
         return;
     }
     let from = match state.motion {
@@ -570,12 +859,27 @@ fn close(hwnd: HWND, state: &mut State) {
     });
     unsafe {
         let _ = KillTimer(hwnd, TIMER_CLOSE);
-        SetTimer(hwnd, TIMER_ANIMATE, 30, None);
     }
+    run_animation(hwnd, state);
     place(hwnd, state, SET_WINDOW_POS_FLAGS(0));
 }
 
-/// Steps the fade and slide. Destroys the window when a fade-out is over, so
+/// The card is off the screen: its window goes, or stays hidden while a request is still
+/// running, because the result may bring it back. Callers must not touch `state` afterwards.
+fn vanish(hwnd: HWND, state: &mut State) {
+    unsafe {
+        if state.job.is_none() {
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
+        state.motion = None;
+        run_animation(hwnd, state);
+        let _ = KillTimer(hwnd, TIMER_CLOSE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Steps the fade and slide. Can destroy the window when a fade-out is over, so
 /// the caller must not touch `state` afterwards.
 fn advance_motion(hwnd: HWND, state: &mut State) {
     let Some(motion) = state.motion else {
@@ -584,9 +888,7 @@ fn advance_motion(hwnd: HWND, state: &mut State) {
     let elapsed = motion.elapsed_ms();
     if motion.leaving {
         if elapsed >= FADE_OUT_MS {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            vanish(hwnd, state);
         } else {
             set_alpha(hwnd, fade_out_alpha(motion.from, elapsed));
         }
@@ -595,11 +897,7 @@ fn advance_motion(hwnd: HWND, state: &mut State) {
     if elapsed >= FADE_IN_MS {
         state.motion = None;
         set_alpha(hwnd, 255);
-        if !state.indeterminate() {
-            unsafe {
-                let _ = KillTimer(hwnd, TIMER_ANIMATE);
-            }
-        }
+        run_animation(hwnd, state);
     } else {
         set_alpha(hwnd, fade_in_alpha(elapsed));
     }
@@ -607,55 +905,54 @@ fn advance_motion(hwnd: HWND, state: &mut State) {
 }
 
 fn arm_close(hwnd: HWND, state: &State) {
-    let delay = match state.phase {
-        Phase::Uploading { .. } => return,
-        Phase::Done { .. } => DONE_MS,
-        Phase::Failed(_) => FAILED_MS,
-    };
     unsafe {
-        if state.hovering {
-            let _ = KillTimer(hwnd, TIMER_CLOSE);
-        } else {
-            SetTimer(hwnd, TIMER_CLOSE, delay, None);
+        match state.card.auto_close_ms() {
+            Some(delay) if !state.hovering && !state.held => {
+                SetTimer(hwnd, TIMER_CLOSE, delay, None);
+            }
+            _ => {
+                let _ = KillTimer(hwnd, TIMER_CLOSE);
+            }
         }
     }
 }
 
-/// Button rectangles for the current phase, right to left.
+/// The buttons of the current phase with their labels and places, right to left.
 fn buttons(state: &State, client: RECT) -> Vec<(Action, &'static str, RECT)> {
     let dpi = state.dpi;
-    let close = RECT {
-        left: client.right - scale(40, dpi),
-        top: scale(8, dpi),
-        right: client.right - scale(8, dpi),
-        bottom: scale(40, dpi),
-    };
-    let mut list = vec![(Action::Close, "", close)];
-    let row = |right: i32, width: i32| RECT {
-        left: right - scale(width, dpi),
-        top: client.bottom - scale(44, dpi),
-        right,
-        bottom: client.bottom - scale(12, dpi),
-    };
-    let right = client.right - scale(16, dpi);
-    match state.phase {
-        Phase::Uploading { .. } => {}
-        Phase::Done { .. } => {
-            let open = row(right, 72);
-            let copy = row(open.left - scale(8, dpi), 96);
-            let copy_label = if state.copied_flash {
-                crate::i18n::t("Copied")
-            } else {
-                crate::i18n::t("Copy")
+    let mut right = client.right - scale(16, dpi);
+    state
+        .card
+        .buttons()
+        .iter()
+        .map(|&action| {
+            let (label, width) = match action {
+                Action::Close => {
+                    let corner = RECT {
+                        left: client.right - scale(40, dpi),
+                        top: scale(8, dpi),
+                        right: client.right - scale(8, dpi),
+                        bottom: scale(40, dpi),
+                    };
+                    return (action, "", corner);
+                }
+                Action::Open => (crate::i18n::t("Open"), 72),
+                Action::Copy if state.copied_flash => (crate::i18n::t("Copied"), 96),
+                Action::Copy => (crate::i18n::t("Copy"), 96),
+                Action::Delete => (crate::i18n::t("Delete"), 80),
+                Action::Retry => (crate::i18n::t("Try again"), 112),
+                Action::Save => (crate::i18n::t("Save"), 88),
             };
-            list.push((Action::Open, crate::i18n::t("Open"), open));
-            list.push((Action::Copy, copy_label, copy));
-        }
-        Phase::Failed(_) => {
-            list.push((Action::Retry, crate::i18n::t("Try again"), row(right, 112)));
-        }
-    }
-    list
+            let rect = RECT {
+                left: right - scale(width, dpi),
+                top: client.bottom - scale(44, dpi),
+                right,
+                bottom: client.bottom - scale(12, dpi),
+            };
+            right = rect.left - scale(8, dpi);
+            (action, label, rect)
+        })
+        .collect()
 }
 
 fn hit(state: &State, hwnd: HWND, point: POINT) -> Option<Action> {
@@ -677,13 +974,17 @@ fn hit(state: &State, hwnd: HWND, point: POINT) -> Option<Action> {
         .map(|(action, _, _)| action)
 }
 
-fn run(hwnd: HWND, state: &mut State, action: Action) {
+fn run(hwnd: HWND, action: Action) {
+    let Some(state) = state_of(hwnd) else {
+        return;
+    };
     match action {
-        Action::Close => close(hwnd, state),
+        Action::Close => request_close(hwnd),
         Action::Copy => {
-            if let Phase::Done { url, copied } = &mut state.phase {
-                *copied = crate::clipboard::copy_text_to_clipboard(Some(hwnd), url).is_ok();
-                state.copied_flash = *copied;
+            if let Some(url) = state.card.link().map(str::to_owned) {
+                let copied = crate::clipboard::copy_text_to_clipboard(Some(hwnd), &url).is_ok();
+                state.card.set_copied(copied);
+                state.copied_flash = copied;
             }
             if state.copied_flash {
                 unsafe {
@@ -693,7 +994,7 @@ fn run(hwnd: HWND, state: &mut State, action: Action) {
             arm_close(hwnd, state);
         }
         Action::Open => {
-            if let Phase::Done { url, .. } = &state.phase {
+            if let Some(url) = state.card.link() {
                 if let Err(error) = crate::upload::open_link(url) {
                     crate::tray::show_notification(
                         crate::i18n::t("Could not open the link"),
@@ -703,12 +1004,45 @@ fn run(hwnd: HWND, state: &mut State, action: Action) {
                 close(hwnd, state);
             }
         }
-        Action::Retry => start_attempt(hwnd, state),
+        Action::Delete => {
+            let confirmed = hold(hwnd, || {
+                crate::ui::confirm_action(
+                    hwnd,
+                    crate::i18n::t("Delete image"),
+                    crate::i18n::t(
+                        "The link stops working at once, and the image is not kept on this computer unless you saved it. Continue?",
+                    ),
+                    crate::i18n::t("Delete"),
+                    true,
+                )
+            });
+            if confirmed
+                && let Some(state) = state_of(hwnd)
+                && let Some(url) = state.card.delete()
+            {
+                refresh(hwnd, state);
+                start_delete(hwnd, state, url);
+            }
+        }
+        Action::Retry => start_upload(hwnd, state),
+        Action::Save => {
+            let saved = state.prepared.save();
+            if let Err(error) = &saved {
+                crate::diagnostics::record("upload save", error);
+            }
+            state.card.saved(saved);
+            refresh(hwnd, state);
+            announce(hwnd, state);
+        }
     }
 }
 
 fn paint(hwnd: HWND, state: &State, hdc: HDC) {
     use crate::drawing::{Look, corner_diameter, fluent_button, icon, rounded, with_font};
+    use windows::Win32::Graphics::Gdi::{
+        DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+        DrawTextW, SetBkMode, SetTextColor, TRANSPARENT,
+    };
     let tokens = crate::theme::tokens();
     let dpi = state.dpi;
     let mut client = RECT::default();
@@ -719,34 +1053,8 @@ fn paint(hwnd: HWND, state: &State, hdc: HDC) {
     unsafe {
         let _ = FillRect(hdc, &client, background);
     }
-    let (glyph, glyph_color, title, detail) = match &state.phase {
-        Phase::Uploading { permille } => (
-            0xe898u16,
-            tokens.accent_ink,
-            match permille {
-                None => crate::i18n::t("Uploading…").to_string(),
-                Some(1000..) => crate::i18n::t("Finishing…").to_string(),
-                Some(sent) => crate::i18n::tf("Uploading… {}%", &[&(sent / 10)]),
-            },
-            crate::i18n::t("Sending to the Worker in your Cloudflare account").to_string(),
-        ),
-        Phase::Done { url, copied } => (
-            0xe73e,
-            tokens.accent_ink,
-            if *copied {
-                crate::i18n::t("Uploaded · link copied").to_string()
-            } else {
-                crate::i18n::t("Uploaded").to_string()
-            },
-            url.trim_start_matches("https://").to_string(),
-        ),
-        Phase::Failed(error) => (
-            0xe783,
-            tokens.critical,
-            crate::i18n::t("Upload failed").to_string(),
-            error.clone(),
-        ),
-    };
+    let content = state.card.content();
+    let failed = matches!(content.detail, Detail::Problem(_));
     icon(
         hdc,
         crate::capture::Rect::new(
@@ -755,71 +1063,64 @@ fn paint(hwnd: HWND, state: &State, hdc: HDC) {
             scale(40, dpi),
             scale(38, dpi),
         ),
-        glyph,
+        content.glyph,
         scale(18, dpi),
-        glyph_color,
+        if failed {
+            tokens.critical
+        } else {
+            tokens.accent_ink
+        },
         true,
     );
-    let mut title_wide: Vec<u16> = title.encode_utf16().collect();
-    let mut title_rect = RECT {
-        left: scale(48, dpi),
-        top: scale(12, dpi),
-        right: client.right - scale(48, dpi),
-        bottom: scale(36, dpi),
-    };
-    with_font(
-        hdc,
-        -scale(crate::theme::FONT_BODY_PX, dpi),
-        600,
-        || unsafe {
-            use windows::Win32::Graphics::Gdi::*;
+    let one_line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    let draw = |text: &mut [u16], color: COLORREF, mut rect: RECT, format: DRAW_TEXT_FORMAT| {
+        if text.is_empty() {
+            return;
+        }
+        unsafe {
             let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, tokens.text);
-            let _ = DrawTextW(
-                hdc,
-                &mut title_wide,
-                &mut title_rect,
-                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-        },
-    );
-    let failed = matches!(state.phase, Phase::Failed(_));
-    let mut detail_wide: Vec<u16> = detail.encode_utf16().collect();
-    let mut detail_rect = RECT {
-        left: scale(48, dpi),
-        top: scale(36, dpi),
-        right: client.right - scale(16, dpi),
-        // A failure's message wraps over the lines the taller card makes room for.
-        bottom: if failed {
-            client.bottom - scale(56, dpi)
-        } else {
-            scale(58, dpi)
-        },
+            let _ = SetTextColor(hdc, color);
+            let _ = DrawTextW(hdc, text, &mut rect, format);
+        }
     };
-    // A link keeps its distinctive end visible ("isolmass-share-…/i/<id>").
-    let link = matches!(state.phase, Phase::Done { .. });
-    with_font(
-        hdc,
-        -scale(crate::theme::FONT_BODY_PX, dpi),
-        400,
-        || unsafe {
-            use windows::Win32::Graphics::Gdi::*;
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, tokens.text_secondary);
-            if link {
-                detail_wide = middle_ellipsis(hdc, &detail, detail_rect.right - detail_rect.left);
+    with_font(hdc, -scale(crate::theme::FONT_BODY_PX, dpi), 600, || {
+        let mut title: Vec<u16> = content.title.encode_utf16().collect();
+        let rect = RECT {
+            left: scale(48, dpi),
+            top: scale(12, dpi),
+            right: client.right - scale(48, dpi),
+            bottom: scale(36, dpi),
+        };
+        draw(&mut title, tokens.text, rect, one_line);
+    });
+    with_font(hdc, -scale(crate::theme::FONT_BODY_PX, dpi), 400, || {
+        let mut rect = RECT {
+            left: scale(48, dpi),
+            top: scale(36, dpi),
+            right: client.right - scale(16, dpi),
+            bottom: scale(58, dpi),
+        };
+        let mut format = one_line;
+        let mut detail: Vec<u16> = match &content.detail {
+            Detail::Line(text) => text.encode_utf16().collect(),
+            // A link keeps its distinctive end visible ("isolmass-share-…/i/<id>").
+            Detail::Link(text) => middle_ellipsis(hdc, text, rect.right - rect.left),
+            // A failure's message wraps over the lines the taller card makes room for.
+            Detail::Problem(text) => {
+                rect.bottom = client.bottom - scale(56, dpi);
+                format = DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX;
+                text.encode_utf16().collect()
             }
-            if !detail_wide.is_empty() {
-                let format = if failed {
-                    DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX
-                } else {
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS
-                };
-                let _ = DrawTextW(hdc, &mut detail_wide, &mut detail_rect, format);
-            }
-        },
-    );
-    if let Phase::Uploading { permille } = state.phase {
+        };
+        draw(&mut detail, tokens.text_secondary, rect, format);
+        for note in &content.notes {
+            rect.top = rect.bottom;
+            rect.bottom += scale(HEIGHT_NOTE, dpi);
+            let mut note: Vec<u16> = note.encode_utf16().collect();
+            draw(&mut note, tokens.text_secondary, rect, one_line);
+        }
+    });
+    if let Some(share) = state.card.bar() {
         let left = scale(48, dpi);
         let right = client.right - scale(16, dpi);
         let top = client.bottom - scale(30, dpi);
@@ -833,11 +1134,11 @@ fn paint(hwnd: HWND, state: &State, hdc: HDC) {
             tokens.stroke,
         );
         let span = right - left;
-        let (start, end) = match permille.filter(|&sent| sent < 1000) {
+        let (start, end) = match share {
             // Determinate while the file is written.
             Some(sent) => (left, left + span * i32::from(sent) / 1000),
             // Indeterminate, as in Windows 11 transfer dialogs, until the
-            // first chunk is out and while the response is awaited.
+            // first chunk is out and while a response is awaited.
             None => {
                 let segment = (span / 3).max(1);
                 let position = (state.frame as i32 * span / 60) % (span + segment) - segment;
@@ -926,12 +1227,10 @@ fn middle_ellipsis(hdc: HDC, text: &str, width: i32) -> Vec<u16> {
     full
 }
 
-/// Whether a press at `point` can start a drag of the uploaded image: the finished card's
-/// body, anywhere but on its buttons, until it starts to fade out.
+/// Whether a press at `point` can start a drag of the uploaded image: the body of a card
+/// with a link, anywhere but on its buttons, until it starts to fade out.
 fn draggable(state: &State, hwnd: HWND, point: POINT) -> bool {
-    matches!(state.phase, Phase::Done { .. })
-        && !state.closing()
-        && hit(state, hwnd, point).is_none()
+    state.card.link().is_some() && !state.closing() && hit(state, hwnd, point).is_none()
 }
 
 /// Adds the tooltip that names the drag. It asks for its text (`TTN_GETDISPINFOW`) each
@@ -1005,17 +1304,14 @@ fn answer_tip(hwnd: HWND, state: &State, info: &mut windows::Win32::UI::Controls
 }
 
 /// Drags the uploaded image (a copy of its file) and the share link out of the card into
-/// another app. OLE runs its own modal loop meanwhile, so the card's state is looked up
-/// again afterwards: nothing may hold on to it across the drag.
+/// another app.
 fn start_drag(hwnd: HWND) {
-    let find = || unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State).as_mut() };
-    let Some(state) = find() else {
+    let Some(state) = state_of(hwnd) else {
         return;
     };
-    let Phase::Done { url, .. } = &state.phase else {
+    let Some(link) = state.card.link().map(str::to_owned) else {
         return;
     };
-    let link = url.clone();
     let staged = crate::drag::staged_copy(
         &mut state.staged,
         state.prepared.path(),
@@ -1031,28 +1327,15 @@ fn start_drag(hwnd: HWND) {
             None
         }
     };
-    state.dragging = true;
-    unsafe {
-        let _ = KillTimer(hwnd, TIMER_CLOSE);
-    }
     let payload = crate::drag::Payload::new(file.as_deref(), &link);
-    let dropped = crate::drag::run(payload).unwrap_or_else(|error| {
-        crate::diagnostics::record("drag", &error.to_string());
-        false
+    let dropped = hold(hwnd, || {
+        crate::drag::run(payload).unwrap_or_else(|error| {
+            crate::diagnostics::record("drag", &error.to_string());
+            false
+        })
     });
-    let Some(state) = find() else {
-        return;
-    };
-    if dropped {
-        state.dropped_at = Some(Instant::now());
-    }
-    state.dragging = false;
-    state.hovering = false;
-    state.hot = None;
-    state.pressed = None;
-    arm_close(hwnd, state);
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, false);
+    if dropped && let Some(state) = state_of(hwnd) {
+        state.dropped = true;
     }
 }
 
@@ -1132,40 +1415,31 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_UPLOAD_PROGRESS => {
-            if lparam.0 as u64 == state.attempt && matches!(state.phase, Phase::Uploading { .. }) {
-                let was_moving = state.indeterminate();
-                let sent = wparam.0.min(1000) as u16;
-                if let Phase::Uploading { permille } = &mut state.phase
-                    && permille.is_none_or(|current| sent > current)
-                {
-                    *permille = Some(sent);
-                    unsafe {
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                }
-                // The timer only runs while the bar moves or a fade is going.
-                let is_moving = state.indeterminate();
-                if was_moving != is_moving {
-                    unsafe {
-                        if is_moving {
-                            SetTimer(hwnd, TIMER_ANIMATE, 30, None);
-                        } else if state.motion.is_none() {
-                            let _ = KillTimer(hwnd, TIMER_ANIMATE);
-                        }
-                    }
+            if state.card.progressed(wparam.0.min(1000) as u16) {
+                run_animation(hwnd, state);
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             }
             LRESULT(0)
         }
         WM_UPLOAD_DONE => {
-            let outcome = state.result.lock().ok().and_then(|mut slot| slot.take());
-            if let Some((attempt, outcome)) = outcome
-                && attempt == state.attempt
-                && matches!(state.phase, Phase::Uploading { .. })
-                && !state.closing()
-            {
-                finish(hwnd, state, outcome);
+            // Empty when `end_session` has taken the result already.
+            let result = state
+                .job
+                .as_ref()
+                .and_then(|job| job.results.try_recv().ok());
+            if let Some(result) = result {
+                settle(hwnd, state, result);
             }
+            LRESULT(0)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            end_session(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            request_close(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1243,7 +1517,8 @@ unsafe extern "system" fn wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
             }
             if let Some(action) = action.filter(|action| Some(*action) == pressed) {
-                run(hwnd, state, action);
+                // Can run a dialog or destroy the window; `state` must not be used afterwards.
+                run(hwnd, action);
             }
             LRESULT(0)
         }
@@ -1264,34 +1539,45 @@ unsafe extern "system" fn wnd_proc(
         WM_SETTINGCHANGE => {
             crate::theme::invalidate_theme_cache();
             apply_frame_theme(hwnd);
-            unsafe {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+            // The work area may have changed.
+            relocate(hwnd, state);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            relocate(hwnd, state);
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            // The dragged copy of the image goes with the card, once an app that has just
-            // received it has had time to read it; the folder's old copies go too.
-            if let Some(copy) = state.staged.take() {
-                crate::drag::discard(
-                    copy,
-                    crate::drag::grace_left(state.dropped_at.map(|at| at.elapsed())),
-                );
-            }
-            crate::drag::sweep_in_background();
-            unsafe {
+            let mut owned = unsafe {
                 let _ = KillTimer(hwnd, TIMER_ANIMATE);
                 let _ = KillTimer(hwnd, TIMER_CLOSE);
                 let _ = KillTimer(hwnd, TIMER_COPIED);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                // Drops the prepared file unless an attempt still holds it.
-                drop(Box::from_raw(pointer));
-            }
-            CURRENT.with(|current| {
-                if current.get() == hwnd.0 as isize {
-                    current.set(0);
+                Box::from_raw(pointer)
+            };
+            if let Some(services) = owned.live_region.take() {
+                use windows::Win32::UI::Accessibility::LiveSetting_Property_GUID;
+                unsafe {
+                    let _ = services.ClearHwndProps(
+                        hwnd,
+                        OBJID_CLIENT.0 as u32,
+                        CHILDID_SELF,
+                        &[LiveSetting_Property_GUID],
+                    );
                 }
+            }
+            if let Some(copy) = owned.staged.take() {
+                crate::drag::release(&copy, owned.dropped);
+            }
+            // Drops the prepared file unless a request still reads it.
+            drop(owned);
+            // The temporary folders' old files go too.
+            crate::drag::sweep_in_background();
+            let moved = CARDS.with_borrow_mut(|cards| {
+                cards.retain(|slot| slot.window != hwnd.0 as isize);
+                card::restack(cards)
             });
+            move_cards(&moved);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

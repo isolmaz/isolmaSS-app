@@ -183,12 +183,12 @@ pub fn shutdown() {
 /// Holds the module's process-wide state for one test and starts and ends it clean:
 /// no worker, empty cache, no remembered folder, not cancelled, no poisoned lock.
 #[cfg(test)]
-pub(super) struct Isolated {
+pub(crate) struct Isolated {
     _serial: MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
-pub(super) fn isolated() -> Isolated {
+pub(crate) fn isolated() -> Isolated {
     static STATE: Mutex<()> = Mutex::new(());
     let isolated = Isolated {
         _serial: crate::settings::test_env::lock(&STATE),

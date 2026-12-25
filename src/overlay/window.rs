@@ -14,12 +14,13 @@ impl OverlayState {
 
     /// Starts the upload of the selection: the first one opens Cloudflare setup instead.
     /// The encoded image goes to the upload toast, which sends it from a background
-    /// thread and shows the link, and the editor closes.
+    /// thread and shows the link, and the editor closes. After an error, such as an image
+    /// that is too large, it stays open with the capture.
     pub(super) fn upload_selection(&mut self, hwnd: HWND) -> std::result::Result<(), String> {
         let Some((prepared, anchor)) = self.begin_upload(hwnd)? else {
             return Ok(());
         };
-        crate::toast::show_upload(prepared, anchor);
+        crate::toast::show_upload(prepared, anchor)?;
         self.finish_upload(hwnd)
     }
 

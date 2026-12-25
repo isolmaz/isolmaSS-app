@@ -507,7 +507,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Yakalama sayacı başlatılamadı.",
     ),
     ("Could not start the installer", "Kurulum başlatılamadı"),
-    ("Could not start the upload", "Yükleme başlatılamadı"),
     (
         "Could not start the upload: {}",
         "Yükleme başlatılamadı: {}",
@@ -1351,6 +1350,43 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Uploading… {}%", "Yükleniyor… %{}"),
     ("Finishing…", "Tamamlanıyor…"),
     ("Copied", "Kopyalandı"),
+    ("Password-protected link", "Şifre korumalı bağlantı"),
+    (
+        "JPEG instead of PNG: the PNG was over {} MB",
+        "PNG yerine JPEG: PNG {} MB sınırını aşıyordu",
+    ),
+    ("Upload cancelled", "Yükleme iptal edildi"),
+    (
+        "The image may have reached your Worker all the same. Check Cloudflare › Images.",
+        "Görsel yine de Worker'ınıza ulaşmış olabilir. Cloudflare › Görseller bölümünü denetleyin.",
+    ),
+    ("Could not delete the image", "Görsel silinemedi"),
+    ("Image deleted", "Görsel silindi"),
+    ("Its link no longer works.", "Bağlantısı artık çalışmıyor."),
+    (
+        "The link stops working at once, and the image is not kept on this computer unless you saved it. Continue?",
+        "Bağlantı hemen çalışmaz hâle gelir ve kaydetmediyseniz görsel bu bilgisayarda da kalmaz. Devam edilsin mi?",
+    ),
+    (
+        "Discard this screenshot?",
+        "Bu ekran görüntüsü silinsin mi?",
+    ),
+    (
+        "It was not uploaded, and it is not saved anywhere else.",
+        "Yüklenmedi ve başka hiçbir yerde kayıtlı değil.",
+    ),
+    ("Discard", "Görüntüyü sil"),
+    ("Link copied", "Bağlantı kopyalandı"),
+    ("&Copy last link", "Son &bağlantıyı kopyala"),
+    ("&Retry failed upload", "Başarısız &yüklemeyi tekrar dene"),
+    (
+        "A screenshot upload is in progress.",
+        "Bir ekran görüntüsü yükleniyor.",
+    ),
+    (
+        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region or lower the JPEG quality in Settings › Saving.",
+        "Bu ekran görüntüsü JPEG olarak bile {} MB; bir yükleme en fazla {} MB olabilir. Daha küçük bir alan seçin veya Ayarlar › Kayıt bölümünde JPEG kalitesini düşürün.",
+    ),
     (
         "This computer's upload key no longer matches your Worker. Reconnect in Settings › Sharing.",
         "Bu bilgisayarın yükleme anahtarı artık Worker'ınızla eşleşmiyor. Ayarlar › Paylaşım bölümünden yeniden bağlanın.",
