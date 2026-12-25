@@ -13,10 +13,11 @@ use crate::settings::SaveFormat;
 use crate::upload::StagedImage;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
 use std::time::Instant;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -72,6 +73,8 @@ struct Save {
 thread_local! { static PINS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) }; }
 // The pin that had the keyboard focus last.
 thread_local! { static LAST_FOCUSED: Cell<isize> = const { Cell::new(0) }; }
+// Whether a card or a pin has taken care of the images for the end of the session.
+thread_local! { static SESSION_ENDED: Cell<bool> = const { Cell::new(false) }; }
 
 /// Destroys a popup menu when dropped.
 struct Menu(HMENU);
@@ -522,13 +525,17 @@ fn finish_save(hwnd: HWND, state: &State) {
     let Some(save) = finished else {
         return;
     };
+    // The end of the session can have taken the save that this message is about.
+    let Some(outcome) = save.job.finish_by(Instant::now()) else {
+        state.saves.borrow_mut().push_front(save);
+        return;
+    };
     if state.saves.borrow().is_empty() {
         unsafe {
             let _ = ShutdownBlockReasonDestroy(hwnd);
         }
     }
     let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
-    let outcome = save.job.finish();
     let failure = outcome.is_err().then(|| {
         let editor = save.editor.as_ref().and_then(EditorLink::window);
         FailureReport::of(editor, visible())
@@ -555,27 +562,62 @@ fn finish_save(hwnd: HWND, state: &State) {
     }
 }
 
+/// Who has an image that is saved at the end of the session.
+enum Owner {
+    Card(HWND),
+    Pin(Rc<State>),
+}
+
+type Rescue = Box<dyn FnOnce() -> Result<PathBuf, String> + Send>;
+
+/// Saves images in the screenshots folder until `deadline`. That folder can be on a network drive
+/// that does not answer, so a thread does it, which ends with the process.
+fn rescue_by(deadline: Instant, images: Vec<(Owner, Rescue)>) {
+    if images.is_empty() {
+        return;
+    }
+    let (owners, rescues): (Vec<_>, Vec<_>) = images.into_iter().unzip();
+    let (sender, results) = channel();
+    let thread = std::thread::Builder::new().spawn(move || {
+        for (index, rescue) in rescues.into_iter().enumerate() {
+            let _ = sender.send((index, rescue()));
+        }
+    });
+    if let Err(error) = thread {
+        crate::diagnostics::record("session end", &error.to_string());
+        return;
+    }
+    let left = || deadline.saturating_duration_since(Instant::now());
+    while let Ok((index, saved)) = results.recv_timeout(left()) {
+        match (saved, &owners[index]) {
+            (Ok(_), Owner::Card(card)) => crate::toast::card_rescued(*card),
+            (Ok(_), Owner::Pin(state)) => state.custody.set(Custody::Saved),
+            (Err(error), _) => crate::diagnostics::record("session end", &error),
+        }
+    }
+}
+
 /// A pin at the end of the session.
 struct Leaving {
     state: Rc<State>,
-    /// Nothing but the pin has the image, and no running save may change that.
-    only_copy: bool,
-    /// Whether the image is lost if the running saves fail.
-    depends_on_saves: bool,
+    /// Whether only the pin has the image, and no running save has finished.
+    at_risk: bool,
     staged: Option<StagedImage>,
 }
 
 impl Leaving {
     /// Writes an image at risk to the staging folder, which is on this computer.
     fn stage(state: Rc<State>, staging: &Path) -> Self {
-        let custody = state.custody.get();
-        let only_copy = custody == Custody::OnlyCopy;
-        let depends_on_saves = custody == Custody::Glance && !state.saves.borrow().is_empty();
-        let staged = (only_copy || depends_on_saves)
+        let at_risk = match state.custody.get() {
+            Custody::OnlyCopy => true,
+            Custody::Glance => !state.saves.borrow().is_empty(),
+            Custody::Saved => false,
+        };
+        let staged = at_risk
             .then(|| StagedImage::new(staging, &state.image))
             .and_then(|staged| {
                 staged
-                    .inspect_err(|error| crate::diagnostics::record("pin rescue", error))
+                    .inspect_err(|error| crate::diagnostics::record("session end", error))
                     .ok()
             });
         if staged.is_some() {
@@ -583,34 +625,37 @@ impl Leaving {
         }
         Self {
             state,
-            only_copy,
-            depends_on_saves,
+            at_risk,
             staged,
         }
     }
 
-    /// Saves the image in the screenshots folder, which can be on a slow network drive.
-    fn rescue(&mut self) {
-        if let Some(staged) = self.staged.take() {
-            staged.save();
-            return;
-        }
-        let image = &self.state.image;
-        let destination = Destination::screenshot(&image.save_directory, image.format);
-        self.state
-            .custody
-            .set(match image.save(&destination, image.format) {
-                Ok(_) => Custody::Saved,
-                Err(error) => {
-                    crate::diagnostics::record("pin rescue", &error);
-                    Custody::OnlyCopy
-                }
-            });
+    /// The rescue of an image that no running save may still store, or that is not staged.
+    fn rescue_now(&mut self) -> Option<(Owner, Rescue)> {
+        let waits = self.staged.is_some() && !self.state.saves.borrow().is_empty();
+        (self.at_risk && !waits).then(|| {
+            self.at_risk = false;
+            self.rescue()
+        })
     }
 
-    /// Gives the running saves until `deadline`, and saves the image if they fail. A staged
-    /// image stays where it is when the time is up.
-    fn wait(mut self, deadline: Instant) {
+    fn rescue(&mut self) -> (Owner, Rescue) {
+        let rescue: Rescue = match self.staged.take() {
+            Some(staged) => Box::new(move || staged.save()),
+            None => {
+                let image = Arc::clone(&self.state.image);
+                Box::new(move || {
+                    let destination = Destination::screenshot(&image.save_directory, image.format);
+                    image.save(&destination, image.format)
+                })
+            }
+        };
+        (Owner::Pin(Rc::clone(&self.state)), rescue)
+    }
+
+    /// Gives the running saves until `deadline`, and returns the rescue of an image that they
+    /// failed to store. A staged image stays where it is when the time is up.
+    fn wait(mut self, deadline: Instant) -> Option<(Owner, Rescue)> {
         loop {
             let next = self.state.saves.borrow_mut().pop_front();
             let Some(save) = next else {
@@ -618,7 +663,7 @@ impl Leaving {
             };
             match save.job.finish_by(deadline) {
                 Some(Ok(_)) => {
-                    self.depends_on_saves = false;
+                    self.at_risk = false;
                     self.state.custody.set(Custody::Saved);
                     if let Some(staged) = self.staged.take() {
                         staged.discard();
@@ -627,38 +672,44 @@ impl Leaving {
                 Some(Err(error)) => crate::diagnostics::record("Save failed", &error),
                 None => {
                     self.state.saves.borrow_mut().push_front(save);
-                    return;
+                    return None;
                 }
             }
         }
-        if self.depends_on_saves {
-            self.rescue();
-        }
+        self.at_risk.then(|| self.rescue())
     }
 }
 
-/// The session ends, and the process with it. Windows can end it at any time, so the images
-/// that only pins have first go to a folder on this computer; those of cards are there. Then
-/// they are saved in the screenshots folder, and running saves get until `deadline`.
+/// The session ends, and the process with it. Windows tells every window, and the first one that
+/// hears of it takes care of the images of all cards and pins. Windows can end the process at
+/// any time, so they are first made safe in a folder on this computer. Then they are saved in the
+/// screenshots folder, and running saves get their time, all until `deadline`.
 pub fn end_session(deadline: Instant) {
     end_session_within(&crate::upload::staging_directory(), deadline);
 }
 
 /// [`end_session`] with `staging` as the staging folder.
 fn end_session_within(staging: &Path, deadline: Instant) {
+    if SESSION_ENDED.replace(true) {
+        return;
+    }
+    let cards = crate::toast::cards_at_risk();
     let mut pins: Vec<Leaving> = PINS
         .with(|pins| pins.borrow().clone())
         .into_iter()
         .filter_map(|pin| state_of(HWND(pin as *mut _)))
         .map(|state| Leaving::stage(state, staging))
         .collect();
-    crate::toast::rescue_cards();
-    for pin in pins.iter_mut().filter(|pin| pin.only_copy) {
-        pin.rescue();
-    }
-    for pin in pins {
-        pin.wait(deadline);
-    }
+    let mut images: Vec<(Owner, Rescue)> = cards
+        .into_iter()
+        .map(|(card, image)| -> (Owner, Rescue) {
+            (Owner::Card(card), Box::new(move || image.rescue()))
+        })
+        .collect();
+    images.extend(pins.iter_mut().filter_map(Leaving::rescue_now));
+    rescue_by(deadline, images);
+    let failed = pins.into_iter().filter_map(|pin| pin.wait(deadline));
+    rescue_by(deadline, failed.collect());
 }
 
 /// Shows a hidden pin above everything else, also an editor opened meanwhile.
@@ -1026,9 +1077,24 @@ mod tests {
         let dir = TempDir::new("pin_session_end_stuck");
         let (folder, staging) = (dir.path().join("shots"), dir.path().join("staging"));
         let pin = hidden_pin(&folder);
-        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let release = add_stuck_save(pin);
+        end_session_within(&staging, Instant::now() + Duration::from_millis(20));
+        assert_eq!(screenshots(&staging), 1, "the image is safe");
+        let state = state_of(pin).expect("the state of the pin");
+        assert_eq!(state.saves.borrow().len(), 1, "the save still runs");
+        // The message of an earlier save does not wait for this one.
+        finish_save(pin, &state);
+        assert_eq!(state.saves.borrow().len(), 1);
+        drop(release);
+        destroy(pin);
+    }
+
+    /// Gives a pin a save that ends, without success, when the returned sender is dropped, or
+    /// after a while.
+    fn add_stuck_save(pin: HWND) -> std::sync::mpsc::Sender<()> {
+        let (release, stuck) = channel();
         let job = SaveJob::start(pin, WM_SAVED, move || {
-            let _ = stuck.recv();
+            let _ = stuck.recv_timeout(Duration::from_secs(5));
             Err("the drive is gone".to_string())
         });
         let state = state_of(pin).expect("the state of the pin");
@@ -1037,13 +1103,25 @@ mod tests {
             notify: false,
             editor: None,
         });
+        release
+    }
 
-        for _ in 0..2 {
-            end_session_within(&staging, Instant::now() + Duration::from_millis(20));
-            assert_eq!(screenshots(&staging), 1, "the image is safe, once");
-        }
-        assert_eq!(state.saves.borrow().len(), 1, "the save still runs");
-        drop(release);
+    #[test]
+    fn a_folder_that_does_not_answer_holds_up_the_session_only_until_the_deadline() {
+        let dir = TempDir::new("pin_session_end_folder");
+        let pin = hidden_pin(dir.path());
+        let state = state_of(pin).expect("the state of the pin");
+        let (release, stuck) = channel::<()>();
+        let rescue = move || {
+            let _ = stuck.recv_timeout(Duration::from_secs(5));
+            Ok(PathBuf::new())
+        };
+        rescue_by(
+            Instant::now() + Duration::from_millis(20),
+            vec![(Owner::Pin(state), Box::new(rescue))],
+        );
+        assert_eq!(custody_of(pin), Custody::Glance, "not saved in time");
+        assert!(release.send(()).is_ok(), "nobody waited for the folder");
         destroy(pin);
     }
 
@@ -1053,6 +1131,9 @@ mod tests {
         let dir = TempDir::new("pin_session_end_saved");
         let (folder, staging) = (dir.path().join("shots"), dir.path().join("staging"));
         let pin = hidden_pin(&folder);
+        // An earlier save failed, and this is the next attempt.
+        let state = state_of(pin).expect("the state of the pin");
+        state.custody.set(Custody::OnlyCopy);
         let destination = Destination::Chosen(dir.path().join("chosen.png"));
         start_save(pin, destination, SaveFormat::Png, false, None).expect("a running save");
         end_session_within(&staging, Instant::now() + Duration::from_secs(5));
@@ -1074,12 +1155,22 @@ mod tests {
             let state = state_of(pin).expect("the state of the pin");
             state.custody.set(Custody::OnlyCopy);
         }
-        end_session_within(&blocked, Instant::now());
-        assert_eq!(screenshots(&folder), 1);
-        assert_eq!(custody_of(saved), Custody::Saved);
+        let saving = hidden_pin(&folder);
+        let release = add_stuck_save(saving);
+        end_session_within(&blocked, Instant::now() + Duration::from_secs(1));
+        assert_eq!(
+            screenshots(&folder),
+            2,
+            "also that of a save without an end"
+        );
+        for pin in [saved, saving] {
+            assert_eq!(custody_of(pin), Custody::Saved);
+        }
         assert_eq!(custody_of(lost), Custody::OnlyCopy, "no folder took it");
-        destroy(saved);
-        destroy(lost);
+        drop(release);
+        for pin in [saved, lost, saving] {
+            destroy(pin);
+        }
     }
 
     #[test]

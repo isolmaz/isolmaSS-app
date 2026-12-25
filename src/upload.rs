@@ -143,7 +143,15 @@ impl Prepared {
     /// image. If that fails, the encoded file outlives this value and stays in the staging
     /// folder for another day.
     pub fn rescue(&self) -> Result<PathBuf, String> {
-        self.save().inspect_err(|_| self.file.keep_for_the_sweep())
+        self.keep_for_the_sweep();
+        let saved = self.save()?;
+        self.file.keep.store(false, Ordering::Release);
+        Ok(saved)
+    }
+
+    /// Lets the encoded file outlive this value and the process, for a day from now.
+    pub fn keep_for_the_sweep(&self) {
+        self.file.keep_for_the_sweep();
     }
 }
 
@@ -175,11 +183,10 @@ impl StagedImage {
     }
 
     /// Moves the image to the screenshots folder. If that does not take it, the file stays.
-    pub fn save(self) {
-        match crate::save::save_encoded(&self.file.path, &self.save_directory, self.format) {
-            Ok(_) => self.discard(),
-            Err(error) => crate::diagnostics::record("pin rescue", &error),
-        }
+    pub fn save(self) -> Result<PathBuf, String> {
+        let saved = crate::save::save_encoded(&self.file.path, &self.save_directory, self.format)?;
+        self.discard();
+        Ok(saved)
     }
 
     /// Removes the file: the image is saved elsewhere.
@@ -778,21 +785,18 @@ pub(crate) mod tests {
             let files = std::fs::read_dir(folder).expect("the folder");
             files.map(|file| file.unwrap().path()).collect()
         };
-        StagedImage::new(&staging, &image)
-            .expect("a staged image")
-            .save();
-        let saved = files(&image.save_directory);
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].extension().unwrap(), "jpg");
+        let staged = StagedImage::new(&staging, &image).expect("a staged image");
+        let saved = staged.save().expect("a screenshot");
+        assert_eq!(files(&image.save_directory), std::slice::from_ref(&saved));
+        assert_eq!(saved.extension().unwrap(), "jpg");
         assert!(files(&staging).is_empty(), "the saved copy replaces it");
 
         // The folder's name is taken by a file.
         let blocked = dir.path().join("blocked");
         std::fs::write(&blocked, b"x").unwrap();
         image.save_directory = blocked.clone();
-        StagedImage::new(&staging, &image)
-            .expect("a staged image")
-            .save();
+        let staged = StagedImage::new(&staging, &image).expect("a staged image");
+        assert!(staged.save().is_err());
         assert_eq!(files(&staging).len(), 1, "a file for a day");
         assert!(StagedImage::new(&blocked, &image).is_err());
     }

@@ -706,7 +706,7 @@ fn settle(hwnd: HWND, state: &mut State, result: JobResult) {
     }
 }
 
-/// Saves the screenshot of a card that goes away because the app or the session ends.
+/// Saves the screenshot of a card that goes away because the app ends.
 fn rescue(state: &mut State) {
     if !state.card.holds_only_copy() {
         return;
@@ -717,12 +717,23 @@ fn rescue(state: &mut State) {
     }
 }
 
-/// Saves the screenshots of all cards that exist nowhere else, for the end of the session.
-pub fn rescue_cards() {
-    for card in open_cards() {
-        if let Some(state) = state_of(card) {
-            rescue(state);
-        }
+/// The cards whose screenshots exist nowhere else, for the end of the session. Their encoded
+/// files stay for a day from now, also if the process ends before they are saved.
+pub fn cards_at_risk() -> Vec<(HWND, Prepared)> {
+    open_cards()
+        .into_iter()
+        .filter_map(|card| {
+            let state = state_of(card).filter(|state| state.card.holds_only_copy())?;
+            state.prepared.keep_for_the_sweep();
+            Some((card, state.prepared.clone()))
+        })
+        .collect()
+}
+
+/// The screenshot of a card from [`cards_at_risk`] is saved.
+pub fn card_rescued(card: HWND) {
+    if let Some(state) = state_of(card) {
+        state.card.rescued();
     }
 }
 
