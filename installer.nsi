@@ -125,8 +125,8 @@ LangString UpdateFailed ${LANG_ENGLISH} "isolmaSS could not be updated."
 LangString UpdateFailed ${LANG_TURKISH} "isolmaSS güncellenemedi."
 LangString ErrUninstallBusy ${LANG_ENGLISH} "isolmaSS could not be removed because it is still running. Close it, including pinned screenshots, and retry. Its registration and shortcuts were kept."
 LangString ErrUninstallBusy ${LANG_TURKISH} "isolmaSS hâlâ çalıştığı için kaldırılamadı. Ekrana sabitlenmiş görüntüler dahil uygulamayı kapatıp yeniden deneyin. Kaydı ve kısayolları korundu."
-LangString RemoveDataPrompt ${LANG_ENGLISH} "Also remove your isolmaSS settings, Cloudflare connection keys and logs? Screenshots and the Worker in your Cloudflare account are not affected."
-LangString RemoveDataPrompt ${LANG_TURKISH} "isolmaSS ayarlarınız, Cloudflare bağlantı anahtarlarınız ve günlükleri de kaldırılsın mı? Ekran görüntüleriniz ve Cloudflare hesabınızdaki Worker bundan etkilenmez."
+LangString RemoveDataPrompt ${LANG_ENGLISH} "Also remove your isolmaSS settings, Cloudflare connection keys and logs? Saved screenshots stay on this PC.$\r$\n$\r$\nExisting links stay online until they expire: the Worker in your Cloudflare account and its images are not affected. To manage them later, install isolmaSS again and connect to the same Worker. To take everything offline, delete the Worker (isolmass-share-...) under Workers & Pages in the Cloudflare dashboard."
+LangString RemoveDataPrompt ${LANG_TURKISH} "isolmaSS ayarlarınız, Cloudflare bağlantı anahtarlarınız ve günlükleri de kaldırılsın mı? Kaydettiğiniz ekran görüntüleri bu bilgisayarda kalır.$\r$\n$\r$\nMevcut bağlantılar süreleri dolana kadar açık kalır: Cloudflare hesabınızdaki Worker ve görselleri bundan etkilenmez. Bunları sonra yönetmek için isolmaSS'i yeniden kurup aynı Worker'a bağlanın. Her şeyi yayından kaldırmak için Cloudflare panelinde Workers & Pages altından Worker'ı (isolmass-share-...) silin."
 
 ; VIProductVersion requires exactly four numeric parts; the trailing ".0" is
 ; padding only. String versions below match the executable's three-part form.

@@ -1,7 +1,7 @@
 import { reset, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  ORIGIN, base64Url, bytesOf, call, expectSameBytes, jpeg, navigate, png, postImage, putSettings, sql, store, streamOf, upload, uploadAuth,
+  ORIGIN, admin, base64Url, bytesOf, call, expectSameBytes, jpeg, navigate, png, postImage, putSettings, sql, store, streamOf, upload, uploadAuth,
 } from './helpers.mjs';
 
 const JSON_TYPE = 'application/json; charset=utf-8';
@@ -213,6 +213,62 @@ describe('image password header', () => {
     const response = await postImage(new Uint8Array(50).fill(9), { 'X-Image-Password': encode('short') });
     expect(response.status).toBe(400);
     expect((await response.json()).error).toBe('Invalid image password.');
+  });
+});
+
+describe('expiry of a single image', () => {
+  const HOUR = 3600, DAY = 86400;
+  const uploadFor = async seconds => {
+    const response = await postImage(png(), seconds === undefined ? {} : { 'X-Image-Expires-In': String(seconds) });
+    expect(response.status).toBe(201);
+    return response.json();
+  };
+  /** How long after its upload the image is deleted. */
+  const lifetimeOf = async id => {
+    const [{ seconds }] = await sql('SELECT expires_at - created_at AS seconds FROM images WHERE id=?', id);
+    return seconds;
+  };
+
+  it('ends the link after the chosen time, also in the list, the caches and the alarm', async () => {
+    const usual = await uploadFor(undefined);
+    const { id, expires_at: expiresAt } = await uploadFor(HOUR);
+    expect(await lifetimeOf(id)).toBe(HOUR);
+    const { images } = await (await admin('/api/images')).json();
+    expect(images.map(image => [image.id, image.expires_at])).toEqual([[id, expiresAt], [usual.id, usual.expires_at]]);
+    expect(await runInDurableObject(store(), (_instance, state) => state.storage.getAlarm())).toBe(expiresAt * 1000);
+    const [, age] = /max-age=(\d+)/.exec((await call(`/i/${id}.png`)).headers.get('Cache-Control'));
+    expect(Number(age)).toBeLessThanOrEqual(HOUR);
+  });
+
+  it('follows the retention for an app that does not send one, and tells the resulting expiry', async () => {
+    const { id, expires_at: expiresAt } = await uploadFor(undefined);
+    expect(await lifetimeOf(id)).toBe(30 * DAY);
+    expect(await sql('SELECT expires_at FROM images')).toEqual([{ expires_at: expiresAt }]);
+  });
+
+  it('is never later than the retention', async () => {
+    await putSettings({ retention_days: 7 });
+    const { id } = await uploadFor(30 * DAY);
+    expect(await lifetimeOf(id)).toBe(7 * DAY);
+  });
+
+  it('survives a change of the limits, as far as the new retention allows', async () => {
+    const usual = await uploadFor(undefined);
+    const short = await uploadFor(HOUR);
+    const longer = await uploadFor(7 * DAY);
+    const lifetimes = async () => [await lifetimeOf(usual.id), await lifetimeOf(short.id), await lifetimeOf(longer.id)];
+    await putSettings({ max_active: 40 });
+    expect(await lifetimes()).toEqual([30 * DAY, HOUR, 7 * DAY]);
+    await putSettings({ retention_days: 2 });
+    expect(await lifetimes()).toEqual([2 * DAY, HOUR, 2 * DAY]);
+    await putSettings({ retention_days: 365 });
+    expect(await lifetimes()).toEqual([365 * DAY, HOUR, 7 * DAY]);
+  });
+
+  it.each(['', '0', '-60', '1.5', '1e3', 'soon', '99999999999'])('refuses %j before the image is read', async value => {
+    // Not an image: reading it would give "Invalid PNG image.".
+    const response = await postImage(new Uint8Array(50).fill(9), { 'X-Image-Expires-In': value });
+    await expectRejected(response, 400, 'Invalid image expiry.');
   });
 });
 

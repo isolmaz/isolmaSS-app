@@ -92,10 +92,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Choose an account; a new Worker is created only in the account you choose.",
         "Hesabı seçin; yalnızca seçilen hesabınızda yeni Worker oluşturulur.",
     ),
-    (
-        "Choose the account to install into.",
-        "Kurulum yapılacak hesabı seçin.",
-    ),
+    ("Choose an account.", "Bir hesap seçin."),
     (
         "Choose the screenshots folder",
         "Ekran görüntüsü klasörünü seçin",
@@ -591,7 +588,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Indigo", "Çivit mavisi"),
     ("Install", "Şimdi kur"),
-    ("Install in this account", "Bu hesaba kur"),
+    ("Continue with this account", "Bu hesapla devam et"),
     (
         "Installing a new Worker in {}; keep this window open…",
         "{} hesabına yeni Worker kuruluyor; pencereyi kapatmayın…",
@@ -762,8 +759,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Yalnızca yayıncı imzalı sürümler kurulur. Kurulum uygulamayı yeniden başlatır.",
     ),
     (
-        "Only this computer's Cloudflare connection is removed; the Worker and images in the cloud stay. Continue?",
-        "Yalnızca bu bilgisayardaki Cloudflare bağlantısı silinecek; buluttaki Worker ve görseller kalacak. Devam edilsin mi?",
+        "Only the connection of this computer is removed. The Worker {} stays in your Cloudflare account, and existing links stay online until they expire.\n\nTo manage the images again later, connect and choose this Worker. To take everything offline, choose Delete Worker instead, or delete the Worker in the Cloudflare dashboard.",
+        "Yalnızca bu bilgisayarın bağlantısı kaldırılır. {} adresindeki Worker Cloudflare hesabınızda kalır ve mevcut bağlantılar süreleri dolana kadar açık kalır.\n\nGörselleri sonra yeniden yönetmek için bağlanıp bu Worker'ı seçin. Her şeyi yayından kaldırmak için bunun yerine “Worker'ı sil” düğmesini kullanın veya Worker'ı Cloudflare panelinden silin.",
     ),
     ("Open", "Aç"),
     ("Open image", "Görseli aç"),
@@ -957,10 +954,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried now, and if it fails, try again shortly.",
         "Worker hesabınıza kuruldu ve bu bilgisayarla eşleştirildi. workers.dev adresinin etkinleşmesi birkaç dakika sürebilir; yükleme şimdi denenecek, olmazsa biraz sonra tekrar deneyin.",
-    ),
-    (
-        "The Worker update was cancelled.",
-        "Worker güncellemesi iptal edildi.",
     ),
     (
         "The Worker was installed but the local connection could not be saved.",
@@ -1212,8 +1205,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "200'den fazla Cloudflare hesabı var; güvenli hesap seçimi için liste sınırı aşıldı.",
     ),
     (
-        "This computer's Worker ({}) is not in the accounts allowed on the Cloudflare page ({}). Press “Update Worker” again and allow the account that owns it.",
-        "Bu bilgisayarın Worker'ı ({}) Cloudflare sayfasında izin verilen hesaplarda değil ({}). “Worker'ı güncelle” düğmesine yeniden basın ve Worker'ın bulunduğu hesaba izin verin.",
+        "This computer's Worker ({}) is not in the accounts allowed on the Cloudflare page ({}). Try again and allow the account that owns it.",
+        "Bu bilgisayarın Worker'ı ({}) Cloudflare sayfasında izin verilen hesaplarda değil ({}). Yeniden deneyin ve Worker'ın bulunduğu hesaba izin verin.",
     ),
     (
         "Could not look up this computer's Worker on Cloudflare ({}).",
@@ -1267,8 +1260,186 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Updating the Worker; keep this window open…",
         "Worker güncelleniyor; pencereyi kapatmayın…",
     ),
+    (
+        "Cloudflare did not delete the Worker ({}).",
+        "Cloudflare Worker'ı silmedi ({}).",
+    ),
+    (
+        "Could not read the list of Workers in the Cloudflare account.",
+        "Cloudflare hesabındaki Worker listesi okunamadı.",
+    ),
+    (
+        "The Worker {} is no longer in the Cloudflare account “{}”. Choose Disconnect, then connect again to set up a new one.",
+        "{} adlı Worker artık “{}” Cloudflare hesabında yok. “Bağlantıyı kaldır” düğmesine basın, ardından yenisini kurmak için yeniden bağlanın.",
+    ),
+    (
+        "The Worker may have new keys already. Its images and settings are unchanged; try once more to finish.",
+        "Worker'ın anahtarları değişmiş olabilir. Görselleri ve ayarları olduğu gibi duruyor; tamamlamak için yeniden deneyin.",
+    ),
+    (
+        "The Worker was not changed.",
+        "Worker'da değişiklik yapılmadı.",
+    ),
+    (
+        "It is not known whether the Worker was deleted. This computer stays connected to it; choose Delete Worker again to make sure.",
+        "Worker'ın silinip silinmediği bilinmiyor. Bu bilgisayarın bağlantısı duruyor; emin olmak için yeniden “Worker'ı sil” düğmesine basın.",
+    ),
+    (
+        "The Worker and its images are still there, and this computer stays connected to it.",
+        "Worker ve görselleri yerinde duruyor; bu bilgisayarın bağlantısı da sürüyor.",
+    ),
+    (
+        "Looking for existing Workers in {}…",
+        "{} hesabındaki mevcut Worker'lar aranıyor…",
+    ),
+    ("{} · Choose the Worker", "{} · Worker'ı seçin"),
+    (
+        "{} already has a Worker of isolmaSS. Reconnect to it to manage its images, or create a new one.",
+        "{} hesabında isolmaSS'e ait bir Worker var. Görsellerini yönetmek için ona yeniden bağlanın veya yeni bir Worker oluşturun.",
+    ),
+    (
+        "Reconnecting keeps the Worker's images, links and settings and gives it new keys for this computer. Another computer that uses the same Worker loses access to it.",
+        "Yeniden bağlanınca Worker'ın görselleri, bağlantıları ve ayarları kalır; Worker bu bilgisayar için yeni anahtarlar alır. Aynı Worker'ı kullanan başka bir bilgisayar erişimini kaybeder.",
+    ),
+    ("Reconnect to this Worker", "Bu Worker'a yeniden bağlan"),
+    ("Create a new Worker", "Yeni Worker oluştur"),
+    ("{} · last changed {}", "{} · son değişiklik {}"),
+    (
+        "Replace the Worker's code?",
+        "Worker'ın kodu değiştirilsin mi?",
+    ),
+    ("Replace", "Değiştir"),
+    (
+        "The Worker {} has version {}, but this isolmaSS brings the older version {}. Its images and settings stay, but what only the newer version can do stops working. To avoid that, choose Cancel and update isolmaSS first.",
+        "{} adlı Worker'ın sürümü {}, bu isolmaSS ise daha eski olan {} sürümünü kuruyor. Görseller ve ayarlar kalır, ancak yalnızca yeni sürümde bulunan özellikler çalışmaz olur. Bunu önlemek için İptal'i seçin ve önce isolmaSS'i güncelleyin.",
+    ),
+    (
+        "The version of the Worker {} could not be read. Its code is replaced with version {}, even if it is newer. Its images and settings stay.",
+        "{} adlı Worker'ın sürümü okunamadı. Kodu, daha yeni olsa bile {} sürümüyle değiştirilir. Görseller ve ayarlar kalır.",
+    ),
+    (
+        "Reconnecting to {}; keep this window open…",
+        "{} adlı Worker'a yeniden bağlanılıyor; pencereyi kapatmayın…",
+    ),
+    (
+        "The Workers in {} could not be listed, so a new one is created; keep this window open…",
+        "{} hesabındaki Worker'lar listelenemediği için yenisi oluşturuluyor; pencereyi kapatmayın…",
+    ),
+    (
+        "The Workers in your account could not be listed, so a new one was created. If you want to use an earlier one, disconnect and connect again.",
+        "Hesabınızdaki Worker'lar listelenemediği için yenisi oluşturuldu. Önceki bir Worker'ı kullanmak isterseniz bağlantıyı kaldırıp yeniden bağlanın.",
+    ),
+    ("Repair connection", "Bağlantıyı onar"),
+    (
+        "This computer has no valid key for your Worker. Press Repair connection.",
+        "Bu bilgisayarda Worker'ınız için geçerli bir anahtar yok. “Bağlantıyı onar” düğmesine basın.",
+    ),
+    (
+        "The Worker {} gets new keys, which are stored on this computer. Its images, links and settings stay.\n\nA Worker accepts the keys of one computer only: another computer that uses this Worker loses access to it.",
+        "{} adlı Worker yeni anahtarlar alır ve bunlar bu bilgisayarda saklanır. Görselleri, bağlantıları ve ayarları kalır.\n\nBir Worker yalnızca tek bir bilgisayarın anahtarlarını kabul eder: Bu Worker'ı kullanan başka bir bilgisayar erişimini kaybeder.",
+    ),
+    (
+        "In the browser, authorize the account that holds the Worker; it then gets new keys for this computer.",
+        "Tarayıcıda Worker'ın bulunduğu hesaba izin verin; Worker ardından bu bilgisayar için yeni anahtarlar alır.",
+    ),
+    (
+        "Looking for the Worker of this computer…",
+        "Bu bilgisayarın Worker'ı aranıyor…",
+    ),
+    (
+        "The connection is not repaired; see the message for details.",
+        "Bağlantı onarılamadı; ayrıntılar açılan iletide.",
+    ),
+    (
+        "The connection is repaired, but the Worker does not answer yet. Press Refresh in a few minutes.",
+        "Bağlantı onarıldı ancak Worker henüz yanıt vermiyor. Birkaç dakika sonra “Yenile” düğmesine basın.",
+    ),
+    ("Delete Worker", "Worker'ı sil"),
+    ("Delete permanently", "Kalıcı olarak sil"),
+    (
+        "The Worker {} is deleted from your Cloudflare account, with all its images, settings and statistics. Every link to them stops working permanently.",
+        "{} adlı Worker; tüm görselleri, ayarları ve istatistikleriyle birlikte Cloudflare hesabınızdan silinir. Bu görsellerin bağlantıları kalıcı olarak çalışmaz olur.",
+    ),
+    ("Images stored now: {}", "Şu an saklanan görsel sayısı: {}"),
+    (
+        "Cloudflare asks for your permission in the browser first.",
+        "Cloudflare önce tarayıcıda izninizi ister.",
+    ),
+    (
+        "In the browser, authorize the account that holds the Worker; it is deleted right after that. Close this window to cancel.",
+        "Tarayıcıda Worker'ın bulunduğu hesaba izin verin; Worker hemen ardından silinir. Vazgeçmek için bu pencereyi kapatın.",
+    ),
+    (
+        "Deleting the Worker; keep this window open…",
+        "Worker siliniyor; pencereyi kapatmayın…",
+    ),
+    (
+        "The connection stays; see the message for details.",
+        "Bağlantı duruyor; ayrıntılar açılan iletide.",
+    ),
+    (
+        "The Worker is deleted, but the connection of this computer is not removed yet. Press Disconnect.",
+        "Worker silindi ancak bu bilgisayarın bağlantısı henüz kaldırılmadı. “Bağlantıyı kaldır” düğmesine basın.",
+    ),
+    ("Worker deleted", "Worker silindi"),
+    (
+        "The Worker and all its images are deleted, and this computer is disconnected.",
+        "Worker ve tüm görselleri silindi; bu bilgisayarın bağlantısı da kaldırıldı.",
+    ),
     ("Upload", "Yükle"),
     ("Upload and copy link", "Yükle ve bağlantıyı kopyala"),
+    (
+        "Upload with password or expiry",
+        "Şifreyle veya süreli yükle",
+    ),
+    (
+        "Upload with password or expiry…",
+        "Şifreyle veya süreli yükle…",
+    ),
+    ("Password for this link", "Bu bağlantının şifresi"),
+    ("Show", "Göster"),
+    ("Hide", "Gizle"),
+    (
+        "Leave it empty to use the password you saved for new uploads.",
+        "Yeni yüklemeler için kaydettiğiniz şifreyi kullanmak isterseniz boş bırakın.",
+    ),
+    (
+        "Leave it empty to upload without a password.",
+        "Şifresiz yüklemek için boş bırakın.",
+    ),
+    (
+        "The password needs at least 12 characters and at most 128 UTF-8 bytes; leave it empty for the usual setting.",
+        "Şifre en az 12 karakter ve en fazla 128 UTF-8 bayt olmalı; her zamanki ayar için boş bırakın.",
+    ),
+    ("Link expires", "Bağlantının süresi"),
+    ("Link expires {}", "Bağlantının bitişi: {}"),
+    ("As usual", "Her zamanki gibi"),
+    ("As usual: after 1 day", "Her zamanki gibi: 1 gün sonra"),
+    ("As usual: after {} days", "Her zamanki gibi: {} gün sonra"),
+    ("After 1 hour", "1 saat sonra"),
+    ("After 1 day", "1 gün sonra"),
+    ("After 7 days", "7 gün sonra"),
+    ("After 30 days", "30 gün sonra"),
+    (
+        "Asking your Worker which expiries it takes…",
+        "Worker'ınızın kabul ettiği süreler soruluyor…",
+    ),
+    (
+        "The link and the image are deleted then, or earlier when newer images push it out.",
+        "Bağlantı ve görsel o zaman silinir; daha yeni görseller yerini alırsa daha erken de silinebilir.",
+    ),
+    (
+        "Your Worker is too old for an expiry of its own. Choose Update Worker in Settings › Sharing › Manage connection.",
+        "Worker'ınız eski olduğu için bu yüklemeye ayrı bir süre verilemiyor. Ayarlar › Paylaşım › Bağlantıyı yönet bölümünde “Worker'ı güncelle” düğmesine basın.",
+    ),
+    (
+        "Your Worker did not answer, so only the usual expiry is available.",
+        "Worker'ınız yanıt vermediği için yalnızca her zamanki süre kullanılabilir.",
+    ),
+    (
+        "Expiry not applied: update your Worker first",
+        "Süre uygulanmadı: önce Worker'ınızı güncelleyin",
+    ),
     ("Upload failed", "Yüklenemedi"),
     (
         "Upload sends the screenshot to the Worker in your own Cloudflare account and copies the link. Images go to no other server.",
@@ -1357,12 +1528,12 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Worker update", "Worker güncellemesi"),
     (
-        "Cloudflare did not enable the workers.dev address of the new Worker.",
-        "Cloudflare yeni Worker'ın workers.dev adresini etkinleştirmedi.",
+        "Cloudflare did not enable the workers.dev address of the Worker.",
+        "Cloudflare, Worker'ın workers.dev adresini etkinleştirmedi.",
     ),
     (
-        "The workers.dev address of the new Worker could not be enabled: {}",
-        "Yeni Worker'ın workers.dev adresi etkinleştirilemedi: {}",
+        "The workers.dev address of the Worker could not be enabled: {}",
+        "Worker'ın workers.dev adresi etkinleştirilemedi: {}",
     ),
     (
         "The unfinished Worker was removed again; you can try once more.",
@@ -1537,8 +1708,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bu ekran görüntüsü JPEG olarak bile {} MB; bir yükleme en fazla {} MB olabilir. Daha küçük bir alan seçin veya Ayarlar › Kayıt bölümünde JPEG kalitesini düşürün.",
     ),
     (
-        "This computer's upload key no longer matches your Worker. Reconnect in Settings › Sharing.",
-        "Bu bilgisayarın yükleme anahtarı artık Worker'ınızla eşleşmiyor. Ayarlar › Paylaşım bölümünden yeniden bağlanın.",
+        "This computer's key no longer matches your Worker. Choose Repair connection in Settings › Sharing › Manage connection.",
+        "Bu bilgisayarın anahtarı artık Worker'ınızla eşleşmiyor. Ayarlar › Paylaşım › Bağlantıyı yönet bölümünde “Bağlantıyı onar” düğmesine basın.",
     ),
     (
         "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › Saving or raise the limit in Cloudflare › Limits.",

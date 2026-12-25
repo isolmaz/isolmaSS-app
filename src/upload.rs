@@ -4,7 +4,8 @@
 use crate::capture::Rect;
 use crate::cloudflare_oauth::WORKER_VERSION;
 use crate::cloudflare_setup::{
-    self, CloudCredentials, Failure, LimitWarning, MAX_UPLOAD_BYTES, RequestBody, UploadProgress,
+    self, CloudCredentials, Failure, LimitWarning, LinkTerms, MAX_UPLOAD_BYTES, RequestBody,
+    UploadProgress,
 };
 use crate::save::save_buffer_to_image;
 use crate::settings::{SaveFormat, Settings};
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub mod card;
 mod glue;
+pub mod options;
 pub use glue::{delete, open_link, send};
 
 /// Posted to the toast when the result of its request is ready.
@@ -75,11 +77,32 @@ pub struct Prepared {
     /// The image is a JPEG because the PNG was too large to upload.
     converted: bool,
     credentials: CloudCredentials,
+    /// The expiry chosen for this upload, in seconds.
+    expires_in: Option<u64>,
     /// The screenshots folder of the settings the image was prepared with.
     save_directory: PathBuf,
 }
 
 impl Prepared {
+    /// This upload with what the user chose for it alone. The password stays in memory, where
+    /// every further attempt finds it: neither the settings nor the stored keys change.
+    pub fn with_options(mut self, options: options::ShareOptions) -> Self {
+        if options.password.is_some() {
+            self.credentials.share_password = options.password;
+        }
+        self.expires_in = options.expires_in;
+        self
+    }
+
+    /// Takes the keys that are stored now, for another attempt: the connection may have been
+    /// repaired since the last one. The password and the expiry of this upload stay.
+    pub fn renew_keys(&mut self) {
+        if let Ok(stored) = cloudflare_setup::load_credentials(&self.credentials.origin) {
+            self.credentials.upload_token = stored.upload_token;
+            self.credentials.admin_token = stored.admin_token;
+        }
+    }
+
     /// The encoded image on disk, there for as long as this value or a clone of it lives.
     pub fn path(&self) -> &Path {
         &self.file.path
@@ -115,14 +138,27 @@ struct UploadReceipt {
     url: String,
     /// Workers before version 6 send neither this nor the warning.
     version: Option<u64>,
+    /// When the link ends; from version 7.
+    expires_at: Option<i64>,
     #[serde(default)]
     warning: LimitWarning,
+}
+
+/// What became of the expiry that the user chose for an upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    /// The link ends at this Unix time.
+    At(i64),
+    /// The Worker is too old for it: the image stays as long as any other.
+    Ignored,
 }
 
 /// A stored image, and what the Worker's answer says besides.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Uploaded {
     pub url: String,
+    /// `None` when the user chose no expiry.
+    pub expiry: Option<Expiry>,
     /// The limits that are near.
     pub warning: LimitWarning,
     /// The app brings newer code for the Worker.
@@ -196,6 +232,7 @@ fn prepare_within(
         format,
         converted,
         credentials,
+        expires_in: None,
         save_directory: settings.save_directory.clone(),
     })
 }
@@ -244,12 +281,13 @@ pub struct SendFailure {
 }
 
 /// The shape of [`cloudflare_setup::upload_request`]: origin, bearer token, content type,
-/// image password, image file, progress callback and cancel flag; the status and body back.
+/// password and expiry, image file, progress callback and cancel flag; the status and body
+/// back.
 type UploadRequest<'a> = dyn FnMut(
         &str,
         &str,
         &str,
-        Option<&str>,
+        LinkTerms<'_>,
         &Path,
         UploadProgress<'_>,
         &AtomicBool,
@@ -274,7 +312,10 @@ fn send_with(
         origin,
         &prepared.credentials.upload_token,
         type_name,
-        prepared.credentials.share_password.as_deref(),
+        LinkTerms {
+            password: prepared.credentials.share_password.as_deref(),
+            expires_in: prepared.expires_in,
+        },
         prepared.path(),
         progress,
         cancel,
@@ -289,14 +330,15 @@ fn send_with(
             maybe_stored: false,
         });
     }
-    read_receipt(origin, &body).map_err(|reason| SendFailure {
+    read_receipt(prepared, &body).map_err(|reason| SendFailure {
         reason,
         maybe_stored: true,
     })
 }
 
-/// The Worker's answer to a stored upload.
-fn read_receipt(origin: &str, body: &[u8]) -> Result<Uploaded, String> {
+/// The Worker's answer to the stored upload `prepared`.
+fn read_receipt(prepared: &Prepared, body: &[u8]) -> Result<Uploaded, String> {
+    let origin = prepared.credentials.origin.as_str();
     let receipt: UploadReceipt = serde_json::from_slice(body).map_err(|_| {
         crate::i18n::t("Cloudflare returned an invalid upload response.").to_string()
     })?;
@@ -308,6 +350,9 @@ fn read_receipt(origin: &str, body: &[u8]) -> Result<Uploaded, String> {
     }
     Ok(Uploaded {
         url: receipt.url,
+        expiry: prepared
+            .expires_in
+            .map(|_| receipt.expires_at.map_or(Expiry::Ignored, Expiry::At)),
         warning: receipt.warning,
         worker_update: receipt.version < Some(WORKER_VERSION),
     })
@@ -367,6 +412,17 @@ pub fn remember_link(url: &str) {
 pub fn forget_link(url: &str) {
     let mut last = last_link_slot();
     if last.as_deref() == Some(url) {
+        *last = None;
+    }
+}
+
+/// Stops offering a link of the Worker at `origin`, which was deleted with all its images.
+pub fn forget_links_of(origin: &str) {
+    let mut last = last_link_slot();
+    if last
+        .as_deref()
+        .is_some_and(|url| is_share_link(origin, url))
+    {
         *last = None;
     }
 }
@@ -745,6 +801,7 @@ mod tests {
             format,
             converted: false,
             credentials: credentials(password),
+            expires_in: None,
             save_directory: dir.path().join("shots"),
         }
     }
@@ -783,11 +840,11 @@ mod tests {
                 &upload,
                 Some(&progress),
                 &cancel,
-                &mut |origin, bearer, content_type, password, image, progress, cancel| {
+                &mut |origin, bearer, content_type, link, image, progress, cancel| {
                     seen = Some((
                         (origin.to_string(), bearer.to_string()),
                         content_type.to_string(),
-                        password.map(str::to_string),
+                        link.password.map(str::to_string),
                         std::fs::read(image).unwrap(),
                         cancel.load(Ordering::Acquire),
                     ));
@@ -821,8 +878,9 @@ mod tests {
         let upload = prepared(&dir, SaveFormat::Png, None, b"image");
         // Only an image that was sent in full can be online without a link.
         for delivered in [false, true] {
-            let failure = send_plainly(&upload, &mut |_, _, _, password, _, progress, _| {
-                assert_eq!(password, None, "no image password configured");
+            let failure = send_plainly(&upload, &mut |_, _, _, link, _, progress, _| {
+                assert_eq!(link.password, None, "no image password configured");
+                assert_eq!(link.expires_in, None, "nor an expiry");
                 assert!(progress.is_none());
                 Err(Failure {
                     message: "offline".to_string(),
@@ -909,6 +967,7 @@ mod tests {
         };
         let expected = |storage: bool, worker_update: bool| Uploaded {
             url: url.clone(),
+            expiry: None,
             warning: LimitWarning {
                 storage,
                 ..LimitWarning::default()
@@ -928,6 +987,119 @@ mod tests {
             expected(false, false),
             "a Worker that a newer app installed"
         );
+    }
+
+    /// What the user chose in the dialog for one upload.
+    fn chosen(password: Option<&str>, expires_in: Option<u64>) -> options::ShareOptions {
+        options::ShareOptions {
+            password: password.map(str::to_string),
+            expires_in,
+        }
+    }
+
+    #[test]
+    fn a_retried_upload_keeps_the_password_and_the_expiry_that_were_chosen_for_it() {
+        const USUAL: &str = "the usual password";
+        const OWN: &str = "correct horse battery";
+        let dir = TempDir::new("upload_options");
+        let sent = |password: Option<&str>, expires_in: Option<u64>| {
+            let usual = prepared(&dir, SaveFormat::Png, Some(USUAL), b"image");
+            let upload = usual.with_options(chosen(password, expires_in));
+            let mut terms = Vec::new();
+            for _ in 0..2 {
+                // The card starts every attempt with a clone.
+                let attempt = upload.clone();
+                let failure = send_plainly(&attempt, &mut |_, _, _, link, _, _, _| {
+                    terms.push((link.password.map(str::to_string), link.expires_in));
+                    Ok((503, b"{}".to_vec()))
+                })
+                .unwrap_err();
+                assert!(!failure.reason.contains(OWN), "{}", failure.reason);
+            }
+            terms
+        };
+        let own = (Some(OWN.to_string()), Some(3600));
+        assert_eq!(sent(Some(OWN), Some(3600)), [own.clone(), own]);
+        let usual = (Some(USUAL.to_string()), None);
+        assert_eq!(
+            sent(None, None),
+            [usual.clone(), usual],
+            "an empty password means the usual one"
+        );
+    }
+
+    #[test]
+    fn the_password_of_one_upload_is_stored_nowhere() {
+        const OWN: &str = "correct horse battery";
+        let sandbox = Sandbox::new("upload_options_stored");
+        cloudflare_setup::save_credentials(&credentials(None)).expect("store the keys");
+        let settings = connected(SaveFormat::Png);
+        settings
+            .save_to_path(&sandbox.settings_file())
+            .expect("save the settings");
+        let upload = prepare(&pixels(8, 6), 8, 6, &Rect::new(0, 0, 8, 6), &settings)
+            .expect("prepare")
+            .with_options(chosen(Some(OWN), None));
+        assert_eq!(upload.card(), card::Card::new(true, false));
+        send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((500, Vec::new()))).unwrap_err();
+        let stored = cloudflare_setup::load_credentials(ORIGIN).expect("the keys");
+        assert_eq!(stored.share_password, None, "the next upload has none");
+        let settings = std::fs::read_to_string(sandbox.settings_file()).expect("settings");
+        assert!(!settings.contains(OWN));
+    }
+
+    #[test]
+    fn another_attempt_after_a_repair_uses_the_new_keys_and_keeps_the_options() {
+        const OWN: &str = "correct horse battery";
+        let _sandbox = Sandbox::new("upload_renewed_keys");
+        let dir = TempDir::new("upload_renewed_keys_image");
+        let mut upload = prepared(&dir, SaveFormat::Png, None, b"image")
+            .with_options(chosen(Some(OWN), Some(3600)));
+        let sent = |upload: &Prepared| {
+            let mut seen = None;
+            send_plainly(upload, &mut |_, bearer, _, link, _, _, _| {
+                let password = link.password.map(str::to_string);
+                seen = Some((bearer.to_string(), password, link.expires_in));
+                Ok((401, b"{}".to_vec()))
+            })
+            .unwrap_err();
+            seen.expect("a request")
+        };
+        let first = sent(&upload);
+        upload.renew_keys();
+        assert_eq!(sent(&upload), first, "no other keys are stored");
+
+        let repaired = credentials(Some("the usual password"));
+        assert_ne!(repaired.upload_token, first.0);
+        cloudflare_setup::save_credentials(&repaired).expect("store the keys");
+        upload.renew_keys();
+        assert_eq!(
+            sent(&upload),
+            (repaired.upload_token, Some(OWN.to_string()), Some(3600))
+        );
+    }
+
+    #[test]
+    fn the_receipt_tells_whether_the_worker_took_the_expiry() {
+        let dir = TempDir::new("upload_expiry");
+        let id = "E5".repeat(16);
+        let url = format!("{ORIGIN}/i/{id}");
+        let expiry = |expires_in: Option<u64>, extra: &str| {
+            let upload = prepared(&dir, SaveFormat::Png, None, b"image")
+                .with_options(chosen(None, expires_in));
+            let body = format!(r#"{{"id":"{id}","url":"{url}"{extra}}}"#).into_bytes();
+            send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((201, body.clone())))
+                .expect("a stored image")
+                .expiry
+        };
+        let taken = r#","version":7,"expires_at":1800000000"#;
+        assert_eq!(expiry(Some(3600), taken), Some(Expiry::At(1_800_000_000)));
+        // An older Worker stores the image without a word about the header it does not know.
+        let old = r#","version":6"#;
+        assert_eq!(expiry(Some(3600), old), Some(Expiry::Ignored));
+        for answer in [taken, old] {
+            assert_eq!(expiry(None, answer), None, "nothing was chosen");
+        }
     }
 
     #[test]
@@ -956,7 +1128,7 @@ mod tests {
             "an image that is already gone needs no deletion"
         );
         let refused = delete(401, b"{}").unwrap_err();
-        assert!(refused.contains("Reconnect"), "{refused}");
+        assert!(refused.contains("Repair connection"), "{refused}");
         let expected = [
             ORIGIN,
             &format!("/api/images/{id}"),
@@ -988,5 +1160,12 @@ mod tests {
         );
         forget_link(&second);
         assert_eq!(last_link(), None);
+
+        let shared = format!("{ORIGIN}/i/{}", "a".repeat(32));
+        remember_link(&shared);
+        forget_links_of("https://other.example.workers.dev");
+        assert_eq!(last_link().as_deref(), Some(shared.as_str()));
+        forget_links_of(ORIGIN);
+        assert_eq!(last_link(), None, "its Worker is gone");
     }
 }

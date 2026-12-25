@@ -1,7 +1,9 @@
 //! The Cloudflare window without its controls: the limits and the values the Worker accepts,
-//! what saving them deletes, the loaded part of the image list, the status after loading and
-//! what closing the window means while something runs.
-use crate::cloudflare_setup::LimitWarning;
+//! what saving them deletes, the loaded part of the image list, the questions before a Worker
+//! is replaced, deleted or left, the status after loading and what closing the window means
+//! while something runs.
+use crate::cloudflare_oauth::{ExistingWorker, WORKER_VERSION};
+use crate::cloudflare_setup::{LimitWarning, local_date_time};
 use serde_json::{Map, Value};
 
 /// A number of the Limits tab.
@@ -231,10 +233,148 @@ pub fn loaded_status(outdated: bool, nothing_stored: bool, warning: LimitWarning
     }
 }
 
+/// The text of an image's row: what it is and, on a second line, when its link ends.
+pub fn image_label(record: &Value) -> String {
+    let time = |field: &str| record[field].as_i64().map(local_date_time);
+    let created = time("created_at").unwrap_or_default();
+    let bytes = record["size_bytes"].as_u64().unwrap_or(0);
+    let size = format!("{:.0}", bytes as f64 / 1024.0);
+    let views = record["views"].as_u64().unwrap_or(0);
+    let protected = &record["password_protected"];
+    let password = if protected.as_i64() == Some(1) || protected.as_bool() == Some(true) {
+        crate::i18n::t(" · password")
+    } else {
+        ""
+    };
+    let args: [&dyn std::fmt::Display; 4] = [&created, &size, &views, &password];
+    let image = if views == 1 {
+        crate::i18n::tf("{} · {} KB · {} view{}", &args)
+    } else {
+        crate::i18n::tf("{} · {} KB · {} views{}", &args)
+    };
+    match time("expires_at") {
+        Some(end) => format!("{image}\n{}", crate::i18n::tf("Link expires {}", &[&end])),
+        None => image,
+    }
+}
+
+/// The entry of a Worker in the choice of the guided setup.
+pub fn worker_label(worker: &ExistingWorker) -> String {
+    let mut date = worker.changed.split('T').next().unwrap_or("").split('-');
+    let (Some(year), Some(month), Some(day)) = (date.next(), date.next(), date.next()) else {
+        return worker.name.clone();
+    };
+    let date = match crate::i18n::current() {
+        crate::i18n::Language::Turkish => format!("{day}.{month}.{year}"),
+        crate::i18n::Language::English => format!("{year}-{month}-{day}"),
+    };
+    crate::i18n::tf("{} · last changed {}", &[&worker.name, &date])
+}
+
+/// What to ask before the bundled version replaces the code of `worker`; `None` when it is
+/// known not to be older than that code.
+pub fn replace_question(worker: &ExistingWorker) -> Option<String> {
+    match worker.version {
+        Some(version) if version <= WORKER_VERSION => None,
+        Some(version) => Some(crate::i18n::tf(
+            "The Worker {} has version {}, but this isolmaSS brings the older version {}. Its images and settings stay, but what only the newer version can do stops working. To avoid that, choose Cancel and update isolmaSS first.",
+            &[&worker.name, &version, &WORKER_VERSION],
+        )),
+        None => Some(crate::i18n::tf(
+            "The version of the Worker {} could not be read. Its code is replaced with version {}, even if it is newer. Its images and settings stay.",
+            &[&worker.name, &WORKER_VERSION],
+        )),
+    }
+}
+
+/// What to ask before this computer gets new keys for its Worker.
+pub fn repair_question(worker: &str) -> String {
+    crate::i18n::tf(
+        "The Worker {} gets new keys, which are stored on this computer. Its images, links and settings stay.\n\nA Worker accepts the keys of one computer only: another computer that uses this Worker loses access to it.",
+        &[&worker],
+    )
+}
+
+/// What to ask before the Worker is deleted. `images` is how many it stores, if that is known.
+pub fn delete_question(worker: &str, images: Option<u64>) -> String {
+    let mut parts = vec![crate::i18n::tf(
+        "The Worker {} is deleted from your Cloudflare account, with all its images, settings and statistics. Every link to them stops working permanently.",
+        &[&worker],
+    )];
+    if let Some(images) = images {
+        parts.push(crate::i18n::tf("Images stored now: {}", &[&images]));
+    }
+    parts.push(crate::i18n::t("This cannot be undone.").to_owned());
+    parts.push(
+        crate::i18n::t("Cloudflare asks for your permission in the browser first.").to_owned(),
+    );
+    parts.join("\n\n")
+}
+
+/// What to ask before this computer is disconnected from the Worker at `origin`.
+pub fn disconnect_question(origin: &str) -> String {
+    crate::i18n::tf(
+        "Only the connection of this computer is removed. The Worker {} stays in your Cloudflare account, and existing links stay online until they expire.\n\nTo manage the images again later, connect and choose this Worker. To take everything offline, choose Delete Worker instead, or delete the Worker in the Cloudflare dashboard.",
+        &[&origin.trim_start_matches("https://")],
+    )
+}
+
+/// The message at the end of the guided setup. `ready`: the Worker answers; `uploads`: a
+/// screenshot is uploaded next; `unlisted`: a new Worker was created without knowing whether
+/// the account already had one.
+pub fn ready_message(ready: bool, uploads: bool, unlisted: bool) -> String {
+    let message = match (ready, uploads) {
+        (true, true) => crate::i18n::t("Connected. The screenshot is uploading now."),
+        (true, false) => crate::i18n::t("Connected. You can now use Upload."),
+        (false, true) => crate::i18n::t(
+            "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried now, and if it fails, try again shortly.",
+        ),
+        (false, false) => crate::i18n::t(
+            "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online.",
+        ),
+    };
+    if !unlisted {
+        return message.to_owned();
+    }
+    let note = crate::i18n::t(
+        "The Workers in your account could not be listed, so a new one was created. If you want to use an earlier one, disconnect and connect again.",
+    );
+    format!("{message}\n\n{note}")
+}
+
+/// What the sign-in in the browser is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Setup,
+    Update,
+    Repair,
+    DeleteWorker,
+}
+
+impl Purpose {
+    /// The status while the browser waits for the user.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Setup => crate::i18n::t(
+                "Sign in to Cloudflare in the browser and grant permission. Nothing is uploaded meanwhile.",
+            ),
+            Self::Update => crate::i18n::t(
+                "In the browser, authorize the account that holds the Worker; the address, links and images stay.",
+            ),
+            Self::Repair => crate::i18n::t(
+                "In the browser, authorize the account that holds the Worker; it then gets new keys for this computer.",
+            ),
+            Self::DeleteWorker => crate::i18n::t(
+                "In the browser, authorize the account that holds the Worker; it is deleted right after that. Close this window to cancel.",
+            ),
+        }
+    }
+}
+
 /// What the window's background thread is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task {
-    /// Loads statistics or images.
+    /// Reads statistics, images or the Workers of an account.
     Load,
     /// Waits for the consent in the browser.
     SignIn,
@@ -517,6 +657,157 @@ mod tests {
                  A Worker update is available. Press Update Worker."
             );
             assert_eq!(limit_warning(&json!({})), calm);
+        });
+    }
+
+    #[test]
+    fn an_image_row_tells_when_its_link_ends() {
+        in_english(|| {
+            let mut record = json!({
+                "created_at": NOW, "expires_at": NOW + 30 * DAY, "size_bytes": 2048,
+                "views": 1, "password_protected": 1,
+            });
+            let created = local_date_time(NOW);
+            let end = local_date_time(NOW + 30 * DAY);
+            assert_ne!(created, end);
+            assert_eq!(
+                image_label(&record),
+                format!("{created} · 2 KB · 1 view · password\nLink expires {end}")
+            );
+            record["views"] = json!(3);
+            record["password_protected"] = json!(false);
+            record["expires_at"] = Value::Null;
+            assert_eq!(
+                image_label(&record),
+                format!("{created} · 2 KB · 3 views"),
+                "a Worker that names no end"
+            );
+        });
+    }
+
+    fn worker(changed: &str, version: Option<u64>) -> ExistingWorker {
+        ExistingWorker {
+            name: "isolmass-share-abc".into(),
+            changed: changed.into(),
+            version,
+        }
+    }
+
+    #[test]
+    fn a_worker_in_the_choice_is_told_by_its_name_and_last_change() {
+        let dated = worker("2026-11-05T10:00:00.123Z", None);
+        in_english(|| {
+            assert_eq!(
+                worker_label(&dated),
+                "isolmass-share-abc · last changed 2026-11-05"
+            );
+            assert_eq!(worker_label(&worker("", None)), "isolmass-share-abc");
+        });
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::Turkish);
+        let turkish = worker_label(&dated);
+        set_preference(LanguagePreference::System);
+        assert!(turkish.contains("05.11.2026"), "{turkish}");
+    }
+
+    #[test]
+    fn a_newer_worker_is_replaced_only_after_a_question() {
+        in_english(|| {
+            for version in [1, WORKER_VERSION - 1, WORKER_VERSION] {
+                assert_eq!(replace_question(&worker("", Some(version))), None);
+            }
+            let newer = WORKER_VERSION + 1;
+            let question = replace_question(&worker("", Some(newer))).expect("a question");
+            for part in [
+                "isolmass-share-abc".to_owned(),
+                format!("version {newer}"),
+                format!("older version {WORKER_VERSION}"),
+            ] {
+                assert!(question.contains(&part), "{question}");
+            }
+            let unknown = replace_question(&worker("", None)).expect("a question");
+            assert!(unknown.contains("could not be read"), "{unknown}");
+        });
+    }
+
+    #[test]
+    fn a_repair_tells_that_another_computer_loses_access() {
+        in_english(|| {
+            let question = repair_question("isolmass-share-abc");
+            assert!(question.contains("isolmass-share-abc"), "{question}");
+            assert!(
+                question.contains("another computer that uses this Worker loses access"),
+                "{question}"
+            );
+        });
+    }
+
+    #[test]
+    fn deleting_a_worker_names_everything_that_is_lost() {
+        in_english(|| {
+            let known = delete_question("isolmass-share-abc", Some(42));
+            for part in [
+                "isolmass-share-abc",
+                "all its images",
+                "Every link",
+                "permanently",
+                "Images stored now: 42",
+                "cannot be undone",
+            ] {
+                assert!(known.contains(part), "{part}: {known}");
+            }
+            let unknown = delete_question("isolmass-share-abc", None);
+            assert!(!unknown.contains("Images stored now"), "{unknown}");
+            assert!(unknown.contains("cannot be undone"), "{unknown}");
+        });
+    }
+
+    #[test]
+    fn disconnecting_tells_that_links_stay_online_and_how_to_remove_them() {
+        in_english(|| {
+            let question = disconnect_question(ORIGIN);
+            for part in [
+                "isolmass-share-abc.example.workers.dev",
+                "existing links stay online until they expire",
+                "connect and choose this Worker",
+                "Delete Worker",
+                "Cloudflare dashboard",
+            ] {
+                assert!(question.contains(part), "{part}: {question}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_end_of_the_setup_tells_what_happens_next() {
+        in_english(|| {
+            let ready = ready_message(true, true, false);
+            assert_eq!(ready, "Connected. The screenshot is uploading now.");
+            let idle = ready_message(true, false, false);
+            assert_eq!(idle, "Connected. You can now use Upload.");
+            let trying = ready_message(false, true, false);
+            assert!(trying.contains("the upload is tried now"), "{trying}");
+            let waiting = ready_message(false, false, false);
+            assert!(waiting.ends_with("to come online."), "{waiting}");
+            // The user learns that there may be another Worker with older images.
+            let unlisted = ready_message(true, false, true);
+            assert!(unlisted.starts_with(&idle), "{unlisted}");
+            assert!(unlisted.contains("could not be listed"), "{unlisted}");
+        });
+    }
+
+    #[test]
+    fn the_sign_in_tells_what_follows_it() {
+        in_english(|| {
+            for (purpose, part) in [
+                (Purpose::Setup, "Nothing is uploaded"),
+                (Purpose::Update, "links and images stay"),
+                (Purpose::Repair, "new keys"),
+                (Purpose::DeleteWorker, "is deleted right after that"),
+            ] {
+                let status = purpose.status();
+                assert!(status.contains(part), "{purpose:?}: {status}");
+            }
         });
     }
 

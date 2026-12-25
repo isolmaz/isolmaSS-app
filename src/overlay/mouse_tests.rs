@@ -961,6 +961,7 @@ fn a_dialog_on_top_keeps_input_and_queued_requests_from_the_editor() {
         assert_eq!(editor.state.object_count(), 1);
         assert!(!editor.state.committed_result);
         assert!(!editor.window.has(WM_CLOSE));
+        assert!(is_kept_from_editor(WM_EDITOR_UPLOAD_OPTIONS));
         // What an upload waits for and a failed save go through.
         assert!(!is_kept_from_editor(WM_EDITOR_CLOUD_SETUP));
         assert!(!is_kept_from_editor(WM_EDITOR_ERROR));

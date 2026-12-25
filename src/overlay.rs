@@ -93,6 +93,9 @@ const WM_EDITOR_ACTIVATED: u32 = 0x8000 + 307;
 /// The displays changed; posted, so that Windows has moved the windows before it is handled.
 const WM_EDITOR_DISPLAYS: u32 = 0x8000 + 308;
 const WM_EDITOR_PIN: u32 = 0x8000 + 330;
+/// Asks for the password and the expiry of an upload; posted because the dialog has a message
+/// loop of its own.
+const WM_EDITOR_UPLOAD_OPTIONS: u32 = 0x8000 + 340;
 /// Posted by the text recognition worker: `lParam` is the id of the finished job.
 const WM_EDITOR_RECOGNIZED: u32 = 0x8000 + 360;
 thread_local! { static ACTION_ERROR: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) }; }
@@ -139,6 +142,7 @@ fn is_kept_from_editor(message: u32) -> bool {
             | WM_EDITOR_SAVE_AS
             | WM_EDITOR_MENU
             | WM_EDITOR_PIN
+            | WM_EDITOR_UPLOAD_OPTIONS
     )
 }
 
@@ -1483,6 +1487,7 @@ impl OverlayState {
                     | ToolbarAction::Save
                     | ToolbarAction::SaveAs
                     | ToolbarAction::Upload
+                    | ToolbarAction::UploadOptions
                     | ToolbarAction::Pin
             )
         ) && self.export_blocked(hwnd)
@@ -1517,6 +1522,9 @@ impl OverlayState {
                 if let Err(error) = self.upload_selection(hwnd) {
                     Self::show_action_error(hwnd, crate::i18n::t("Upload failed"), &error);
                 }
+            }
+            ToolbarItem::Action(ToolbarAction::UploadOptions) => {
+                post_request(hwnd, WM_EDITOR_UPLOAD_OPTIONS);
             }
             ToolbarItem::Action(ToolbarAction::Pin) => self.request_pin(hwnd),
             ToolbarItem::Action(ToolbarAction::CopyText) => {
@@ -2019,7 +2027,8 @@ impl OverlayState {
         // Each command follows the one it belongs to.
         for (before, action) in [
             (ToolbarAction::Save, ToolbarAction::SaveAs),
-            (ToolbarAction::Upload, ToolbarAction::Pin),
+            (ToolbarAction::Upload, ToolbarAction::UploadOptions),
+            (ToolbarAction::UploadOptions, ToolbarAction::Pin),
             (ToolbarAction::Pin, ToolbarAction::CopyText),
             (ToolbarAction::CopyText, ToolbarAction::RedactSensitive),
             (ToolbarAction::RedactSensitive, ToolbarAction::SelectMonitor),
@@ -2073,6 +2082,7 @@ impl OverlayState {
             Ok(Some(
                 item @ ToolbarItem::Action(
                     ToolbarAction::SaveAs
+                    | ToolbarAction::UploadOptions
                     | ToolbarAction::Pin
                     | ToolbarAction::CopyText
                     | ToolbarAction::RedactSensitive

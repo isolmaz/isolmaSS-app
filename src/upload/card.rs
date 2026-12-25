@@ -1,8 +1,8 @@
 //! The upload card without its window: what it shows and offers in each phase, what a click
 //! on its close button means, what follows from the result of a request, and how several
 //! cards share the screen. `toast.rs` draws the card and carries out what is decided here.
-use super::{SendFailure, Uploaded};
-use crate::cloudflare_setup::LimitWarning;
+use super::{Expiry, SendFailure, Uploaded};
+use crate::cloudflare_setup::{LimitWarning, local_date_time};
 use std::path::PathBuf;
 use windows::Win32::Foundation::RECT;
 
@@ -106,6 +106,8 @@ pub struct Card {
     dismissed: bool,
     password: bool,
     converted: bool,
+    /// What the Worker made of the expiry that the user chose for this upload.
+    expiry: Option<Expiry>,
     /// The limits that the Worker reported as near.
     warning: LimitWarning,
     /// The user should hear that a Worker update is available.
@@ -122,6 +124,7 @@ impl Card {
             dismissed: false,
             password,
             converted,
+            expiry: None,
             warning: LimitWarning::default(),
             worker_update: false,
         }
@@ -151,6 +154,7 @@ impl Card {
                 Next::Delete(url)
             }
             Ok(uploaded) => {
+                self.expiry = uploaded.expiry;
                 self.warning = uploaded.warning;
                 self.worker_update = uploaded.worker_update;
                 self.phase = Phase::Uploaded {
@@ -280,6 +284,8 @@ impl Card {
     /// request or for the user.
     pub fn auto_close_ms(&self) -> Option<u32> {
         match self.phase {
+            // The image stays online longer than the user asked for.
+            Phase::Uploaded { .. } if self.expiry == Some(Expiry::Ignored) => None,
             Phase::Uploaded { problem: None, .. } | Phase::Deleted | Phase::Saved { .. } => {
                 Some(DONE_MS)
             }
@@ -373,6 +379,16 @@ impl Card {
         if matches!(self.phase, Phase::Uploading { .. }) || matches!(detail, Detail::Link(_)) {
             if self.password {
                 notes.push(crate::i18n::t("Password-protected link").to_string());
+            }
+            match self.expiry {
+                Some(Expiry::At(time)) => notes.push(crate::i18n::tf(
+                    "Link expires {}",
+                    &[&local_date_time(time)],
+                )),
+                Some(Expiry::Ignored) => notes.push(
+                    crate::i18n::t("Expiry not applied: update your Worker first").to_string(),
+                ),
+                None => {}
             }
             if self.converted {
                 notes.push(crate::i18n::tf(
@@ -711,6 +727,7 @@ mod tests {
                 storage: true,
             },
             worker_update: true,
+            ..Uploaded::default()
         }));
         let done = card.content().notes;
         set_preference(LanguagePreference::System);
@@ -723,6 +740,34 @@ mod tests {
             ]
         );
         assert_eq!(card.auto_close_ms(), Some(DONE_MS), "it stays a quiet hint");
+    }
+
+    #[test]
+    fn a_chosen_expiry_is_confirmed_or_the_card_stays_until_the_user_has_seen_why_not() {
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::English);
+        const END: i64 = 1_800_000_000;
+        let answered = |expiry| {
+            let mut card = Card::new(false, false);
+            card.sent(Ok(Uploaded {
+                url: URL.to_string(),
+                expiry: Some(expiry),
+                ..Uploaded::default()
+            }));
+            card
+        };
+        let taken = answered(Expiry::At(END));
+        let ignored = answered(Expiry::Ignored);
+        let notes = [taken.content().notes, ignored.content().notes];
+        let spoken = ignored.announcement();
+        set_preference(LanguagePreference::System);
+        assert_eq!(notes[0].len(), 1);
+        assert!(notes[0][0].starts_with("Link expires 2027-01-1"));
+        assert_eq!(notes[1], ["Expiry not applied: update your Worker first"]);
+        assert!(spoken.contains(&notes[1][0]), "{spoken}");
+        assert_eq!(taken.auto_close_ms(), Some(DONE_MS));
+        assert_eq!(ignored.auto_close_ms(), None);
+        assert_eq!(ignored.closing(), Closing::Now);
     }
 
     #[test]

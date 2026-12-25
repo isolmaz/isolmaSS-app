@@ -78,7 +78,7 @@ A silent setup without `/UPDATE` shows no messages; its exit code tells the reas
 
 `uninstall.exe` starts a copy of itself and ends at once; run it with `_?=<installation folder>` as the last argument to get the exit code.
 
-The rollback covers application activation, **not** user screenshots or settings. Users should retain backups of personal data independently. Successful updates remove the rollback executable. Uninstall always removes the program, its downloaded updates and the temporary upload and drag copies in `%TEMP%\isolmaSS`, then asks whether to also remove your settings, Cloudflare connection keys and logs (the default is No). Saved screenshots and the Worker in your Cloudflare account are never touched. A Windows PrintScreen setting changed by `--fix-printscreen` or in Settings also stays; the [guide](docs/GUIDE.md#install-and-uninstall) tells how to restore it.
+The rollback covers application activation, **not** user screenshots or settings. Users should retain backups of personal data independently. Successful updates remove the rollback executable. Uninstall always removes the program, its downloaded updates and the temporary upload and drag copies in `%TEMP%\isolmaSS`, then asks whether to also remove your settings, Cloudflare connection keys and logs (the default is No). Saved screenshots and the Worker in your Cloudflare account are never touched, so existing links stay online until they expire; the prompt says so and how to manage or remove them. A Windows PrintScreen setting changed by `--fix-printscreen` or in Settings also stays; the [guide](docs/GUIDE.md#install-and-uninstall) tells how to restore it.
 
 ## Cloudflare deployment
 
