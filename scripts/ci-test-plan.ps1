@@ -65,9 +65,10 @@ foreach ($file in $changed) {
         # The translation coverage test scans every source file.
         if ($file -like '*.rs') { [void]$selected.Add('i18n') }
     } else {
-        # Modules that embed the file, such as the Worker source.
+        # Modules that embed the file (from src/<module>.rs or a nested submodule), such as the Worker source.
+        $embedded = '"(?:\.\./)+' + [regex]::Escape($file) + '"'
         foreach ($module in $sources.Keys) {
-            if ($sources[$module].Contains("`"../$file`"")) { [void]$selected.Add($module) }
+            if ($sources[$module] -cmatch $embedded) { [void]$selected.Add($module) }
         }
     }
 }

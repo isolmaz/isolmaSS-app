@@ -125,9 +125,14 @@ async function authorized(request, secret) {
   ]);
   return equalBytes(new Uint8Array(left), new Uint8Array(right));
 }
-/** Plain HTTP is only for local development. */
-function secureTransport(url) {
-  return url.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(url.hostname);
+/** Plain HTTP is only for local development; PUBLIC_ORIGIN pins a manually deployed Worker to one origin. */
+function originRejection(url, env) {
+  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) return 'HTTPS required.';
+  if (env.PUBLIC_ORIGIN) {
+    try { if (new URL(env.PUBLIC_ORIGIN).origin !== url.origin) return 'Unknown or insecure hostname.'; }
+    catch { return 'Unknown or insecure hostname.'; }
+  }
+  return null;
 }
 async function limitedBody(request, maximum) {
   if (!request.body) throw new RangeError('Missing request body.');
@@ -791,7 +796,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url), path = url.pathname;
     const api = path.startsWith('/api/');
-    if (!secureTransport(url)) return api ? error(421, 'HTTPS required.') : viewerError(request, 421, 'invalid');
+    const rejected = originRejection(url, env);
+    if (rejected) return api ? error(421, rejected) : viewerError(request, 421, 'invalid');
     if (path === '/api/upload' && request.method === 'POST') {
       if (!await authorized(request, env.UPLOAD_TOKEN)) return error(401, 'Upload token required.');
     } else if (path === '/api/setup' || path === '/api/settings' || path === '/api/stats' ||

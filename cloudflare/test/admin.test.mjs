@@ -431,6 +431,36 @@ describe('expiry alarm', () => {
   });
 });
 
+describe('PUBLIC_ORIGIN', () => {
+  it.each([
+    ['the origin', ORIGIN],
+    ['the origin with a path', `${ORIGIN}/ignored/path?x=1`],
+    ['the origin in another letter case', 'https://SHARE.test'],
+  ])('lets requests for %s through', async (_name, configured) => {
+    const response = await call('/api/setup', { method: 'POST', headers: adminAuth() }, { PUBLIC_ORIGIN: configured });
+    expect(response.status).toBe(200);
+    expect((await response.json()).origin).toBe(ORIGIN);
+  });
+
+  it.each([
+    ['another hostname', 'https://other.test'],
+    ['another port', 'https://share.test:8443'],
+    ['another subdomain', 'https://www.share.test'],
+    ['an invalid origin', 'share.test'],
+  ])('answers 421 for %s', async (_name, configured) => {
+    const bindings = { PUBLIC_ORIGIN: configured };
+    await expectError(await call('/api/stats', { headers: adminAuth() }, bindings), 421, 'Unknown or insecure hostname.');
+    const page = await call(`/i/${'P'.repeat(32)}`, {}, bindings);
+    expect(page.status).toBe(421);
+    expect(page.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
+    expect(await page.text()).toContain('Request not supported');
+  });
+
+  it('is not needed for the Worker to serve', async () => {
+    expect((await call('/api/stats', { headers: adminAuth() }, { PUBLIC_ORIGIN: '' })).status).toBe(200);
+  });
+});
+
 describe('plain HTTP', () => {
   it.each(['localhost:8787', '127.0.0.1:8787'])('is accepted for local development at %s', async host => {
     const url = `http://${host}/api/upload`;

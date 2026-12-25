@@ -67,15 +67,18 @@ enum FailureReport {
     Pin,
     /// Over the hidden pin, which appears because no other window has the image.
     RevealedPin,
+    /// Logged and notified without revealing a pin: the image is already on the clipboard.
+    Background,
 }
 
 impl FailureReport {
     /// `editor` is the window that asked for the save, while it is open.
-    fn of(editor: Option<HWND>, pin_visible: bool) -> Self {
+    fn of(editor: Option<HWND>, pin_visible: bool, keep_on_failure: bool) -> Self {
         match editor {
             Some(window) => Self::Editor(window),
             None if pin_visible => Self::Pin,
-            None => Self::RevealedPin,
+            None if keep_on_failure => Self::RevealedPin,
+            None => Self::Background,
         }
     }
 
@@ -109,7 +112,7 @@ impl Custody {
     fn after_save(self, failure: Option<FailureReport>) -> Self {
         match failure {
             None => Self::Saved,
-            Some(FailureReport::Editor(_)) => self,
+            Some(FailureReport::Editor(_) | FailureReport::Background) => self,
             Some(_) if self == Self::Saved => self,
             Some(_) => Self::OnlyCopy,
         }
@@ -662,19 +665,24 @@ mod tests {
     fn a_failed_save_is_reported_where_the_image_still_is() {
         let _sandbox = Sandbox::new("pin_failure");
         let window = HWND(0x1234 as *mut _);
-        let editor = FailureReport::of(Some(window), false);
+        let editor = FailureReport::of(Some(window), false, true);
         assert_eq!(editor, FailureReport::Editor(window));
         assert_eq!(editor.message("The disk is full."), "The disk is full.");
-        let pin = FailureReport::of(None, true);
+        let pin = FailureReport::of(None, true, true);
         assert_eq!(pin, FailureReport::Pin);
         assert_eq!(pin.message("The disk is full."), "The disk is full.");
 
         // The editor has closed: the pin that carried the save shows the image.
-        let revealed = FailureReport::of(None, false);
+        let revealed = FailureReport::of(None, false, true);
         assert_eq!(revealed, FailureReport::RevealedPin);
         let message = revealed.message("The disk is full.");
         assert!(message.starts_with("The disk is full.\n\n"), "{message}");
         assert!(message.contains("stays on the screen"), "{message}");
+
+        // A Copy-triggered save that fails after the editor closed does not pop up a pin.
+        let background = FailureReport::of(None, false, false);
+        assert_eq!(background, FailureReport::Background);
+        assert_eq!(background.message("The disk is full."), "The disk is full.");
     }
 
     #[test]
@@ -688,6 +696,10 @@ mod tests {
             assert_eq!(only_copy.after_save(None), Custody::Saved);
         }
         assert_eq!(Custody::Glance.after_save(editor), Custody::Glance);
+        assert_eq!(
+            Custody::Glance.after_save(Some(FailureReport::Background)),
+            Custody::Glance
+        );
         assert_eq!(Custody::Glance.after_save(None), Custody::Saved);
         // A second file that cannot be written leaves the first one.
         let saved = Custody::Saved.after_save(Some(FailureReport::Pin));

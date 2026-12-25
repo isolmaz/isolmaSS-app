@@ -66,6 +66,8 @@ struct Save {
     job: SaveJob,
     /// Show a notification when the file is written.
     notify: bool,
+    /// Keep the image on screen as a pin if the save fails after the editor closed.
+    keep_on_failure: bool,
     /// The editor that asked for it; `None` when the user saved from the pin.
     editor: Option<EditorLink>,
 }
@@ -98,16 +100,26 @@ pub fn show(image: PinImage) -> Result<(), String> {
 }
 
 /// Saves `image` for `editor`, which can close right away. A hidden pin carries the image until
-/// the file is written; `notify` announces it then.
+/// the file is written; `notify` announces it then, and `keep_on_failure` decides whether a
+/// failed save reveals the pin after the editor has closed.
 pub fn save(
     image: PinImage,
     destination: Destination,
     format: SaveFormat,
     notify: bool,
+    keep_on_failure: bool,
     editor: EditorLink,
 ) -> Result<(), String> {
     let hwnd = create(image)?;
-    start_save(hwnd, destination, format, notify, Some(editor)).inspect_err(|_| destroy(hwnd))
+    start_save(
+        hwnd,
+        destination,
+        format,
+        notify,
+        keep_on_failure,
+        Some(editor),
+    )
+    .inspect_err(|_| destroy(hwnd))
 }
 
 /// Whether a save is running.
@@ -483,7 +495,7 @@ fn save_as(hwnd: HWND) {
             return;
         }
     };
-    if let Err(error) = start_save(hwnd, destination, format, false, None) {
+    if let Err(error) = start_save(hwnd, destination, format, false, true, None) {
         crate::ui::error(hwnd, crate::i18n::t("Save failed"), &error);
     }
 }
@@ -494,6 +506,7 @@ fn start_save(
     destination: Destination,
     format: SaveFormat,
     notify: bool,
+    keep_on_failure: bool,
     editor: Option<EditorLink>,
 ) -> Result<(), String> {
     // The dialog runs a message loop; the pin may be gone by now.
@@ -505,6 +518,7 @@ fn start_save(
     state.saves.borrow_mut().push_back(Save {
         job,
         notify,
+        keep_on_failure,
         editor,
     });
     // Windows shows this when a shutdown or sign-out has to wait in `WM_ENDSESSION`. Without a
@@ -550,10 +564,14 @@ fn finish_save(hwnd: HWND, state: &State) {
     let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
     let failure = outcome.is_err().then(|| {
         let editor = save.editor.as_ref().and_then(EditorLink::window);
-        FailureReport::of(editor, visible())
+        FailureReport::of(editor, visible(), save.keep_on_failure)
     });
     state.custody.set(state.custody.get().after_save(failure));
     match (outcome, failure) {
+        (Err(error), Some(FailureReport::Background)) => {
+            crate::diagnostics::record("Save failed", &error);
+            crate::tray::show_notification(crate::i18n::t("Save failed"), &error);
+        }
         (Err(error), Some(report)) => {
             let title = crate::i18n::t("Save failed");
             let message = report.message(&error);
@@ -622,7 +640,7 @@ impl Leaving {
     fn stage(state: Rc<State>, staging: &Path) -> Self {
         let at_risk = match state.custody.get() {
             Custody::OnlyCopy => true,
-            Custody::Glance => !state.saves.borrow().is_empty(),
+            Custody::Glance => state.saves.borrow().iter().any(|save| save.keep_on_failure),
             Custody::Saved => false,
         };
         let staged = at_risk
@@ -680,7 +698,11 @@ impl Leaving {
                 }
                 Some(Err(error)) => {
                     crate::diagnostics::record("Save failed", &error);
-                    let failure = Some(FailureReport::RevealedPin);
+                    let failure = Some(if save.keep_on_failure {
+                        FailureReport::RevealedPin
+                    } else {
+                        FailureReport::Background
+                    });
                     let custody = self.state.custody.get().after_save(failure);
                     self.state.custody.set(custody);
                 }
@@ -1035,7 +1057,7 @@ mod tests {
         assert!(!holds_back_sign_out(pin));
         let file = sandbox.path().join("shot.png");
         let destination = Destination::Chosen(file.clone());
-        start_save(pin, destination, SaveFormat::Png, false, None).expect("a save thread");
+        start_save(pin, destination, SaveFormat::Png, false, true, None).expect("a save thread");
         assert!(holds_back_sign_out(pin));
         assert!(!has_unsaved(), "the save may still keep the image");
 
@@ -1082,6 +1104,7 @@ mod tests {
         state.saves.borrow_mut().push_back(Save {
             job: job.expect("a save thread"),
             notify: false,
+            keep_on_failure: true,
             editor: None,
         });
 
@@ -1127,6 +1150,7 @@ mod tests {
         state.saves.borrow_mut().push_back(Save {
             job: job.expect("a save thread"),
             notify: false,
+            keep_on_failure: true,
             editor: None,
         });
         release
@@ -1204,7 +1228,7 @@ mod tests {
         let state = state_of(pin).expect("the state of the pin");
         state.custody.set(Custody::OnlyCopy);
         let destination = Destination::Chosen(dir.path().join("chosen.png"));
-        start_save(pin, destination, SaveFormat::Png, false, None).expect("a running save");
+        start_save(pin, destination, SaveFormat::Png, false, true, None).expect("a running save");
         end_session_within(&staging, Instant::now() + Duration::from_secs(5));
         assert_eq!(custody_of(pin), Custody::Saved);
         assert!(dir.path().join("chosen.png").exists());

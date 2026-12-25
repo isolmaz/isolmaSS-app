@@ -6,7 +6,7 @@
 
 A small, free Windows screenshot editor. Press PrintScreen, draw on the capture, press Ctrl+U, and about a second later a share link is on your clipboard. The image goes only to a private Worker in **your** Cloudflare account, never to someone else's server.
 
-**[Download for Windows 10/11](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-setup.exe)** · [Portable ZIP](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-portable-windows-x64.zip) · [Website](https://ss.isolmaz.com) · Version **0.8.1**
+**[Download for Windows 10/11](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-setup.exe)** · [Portable ZIP](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-portable-windows-x64.zip) · [Website](https://ss.isolmaz.com) · Version **0.9.0**
 
 ## Why isolmaSS
 
@@ -96,7 +96,7 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 | V R E A L P T H N B M | Select, frame, ellipse, arrow, line, pen, text, highlighter, steps, blur, redact |
 | I | Pick a color from the capture and copy its hex code |
 | Ctrl+A | Select the whole monitor under the pointer |
-| Ctrl+C / Enter | Copy (and save, unless switched off in Settings) |
+| Ctrl+C / Enter | Copy (optionally also saves in Settings) |
 | Ctrl+S / Ctrl+Shift+S | Save / Save as |
 | Ctrl+U | Upload and copy the link |
 | Ctrl+T | Pin the selection to the screen |

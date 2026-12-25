@@ -49,9 +49,21 @@ impl AccessToken {
     }
 }
 
+/// Whether `token` has the shape of a Cloudflare OAuth bearer token.
+fn valid_access_token(token: &str) -> bool {
+    (20..=4096).contains(&token.len())
+        && token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+        })
+}
+
 impl Drop for AccessToken {
     fn drop(&mut self) {
         let token = std::mem::take(&mut self.0);
+        if !valid_access_token(&token) {
+            return;
+        }
         let started = std::thread::Builder::new()
             .name("isolmass-oauth-revoke".into())
             .spawn(move || {
@@ -499,20 +511,15 @@ pub fn authorize(cancel: &AtomicBool) -> Result<Authorization, String> {
     let issued: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
         crate::i18n::t("Cloudflare returned an invalid OAuth response.").to_string()
     })?;
-    // From here on every way out revokes the token, unless the caller takes it over.
-    let access_token = AccessToken(issued.access_token);
-    let token = access_token.as_str();
     if !issued.token_type.eq_ignore_ascii_case("Bearer")
         || issued.expires_in < 60
-        || token.len() < 20
-        || token.len() > 4096
-        || !token.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
-        })
+        || !valid_access_token(&issued.access_token)
     {
         return Err(crate::i18n::t("Cloudflare returned an invalid access token.").into());
     }
+    // From here on every way out revokes the token, unless the caller takes it over.
+    let access_token = AccessToken(issued.access_token);
+    let token = access_token.as_str();
     if let Some(granted) = issued.scope.as_deref() {
         let missing: Vec<&str> = REQUIRED_SCOPES
             .split(' ')
@@ -1509,6 +1516,19 @@ mod tests {
             revocation_form("ab+c/d=.~"),
             format!("client_id={CLIENT_ID}&token=ab%2Bc%2Fd%3D.~&token_type_hint=access_token")
         );
+    }
+
+    #[test]
+    fn only_well_formed_oauth_tokens_are_accepted_and_revoked() {
+        assert!(valid_access_token("aB09-_.~+/=123456789"));
+        assert!(!valid_access_token(""));
+        assert!(!valid_access_token("too-short-token-123"));
+        assert!(!valid_access_token(&"a".repeat(4097)));
+        assert!(!valid_access_token("contains spaces and invalid chars"));
+        assert!(!valid_access_token("has-newline-12345678\n"));
+        // Dropping an empty or invalid token must return without spawning a network call.
+        drop(AccessToken(String::new()));
+        drop(AccessToken("short".into()));
     }
 
     /// The metadata part of a script-upload body.
