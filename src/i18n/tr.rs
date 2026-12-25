@@ -546,8 +546,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Editor", "Düzenleyici"),
     ("Ellipse", "Elips"),
     (
-        "Enter a positive whole number in every field.",
-        "Her alana pozitif bir tam sayı girin.",
+        "“{}” must be a whole number from {} to {}.",
+        "“{}”, {} ile {} arasında bir tam sayı olmalıdır.",
     ),
     (
         "Enter a value from 1 to 64 pixels.",
@@ -647,7 +647,25 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Light red", "Açık kırmızı"),
     ("Light yellow", "Açık sarı"),
     ("Limits", "Sınırlar"),
-    ("Limits saved.", "Sınırlar kaydedildi."),
+    ("Delete older images?", "Eski görseller silinsin mi?"),
+    ("Save and delete", "Kaydet ve sil"),
+    (
+        "Only the latest {} images are kept. Older images deleted now, with their links: {}.",
+        "Yalnızca son {} görsel saklanır. Bağlantılarıyla birlikte şimdi silinecek eski görsel sayısı: {}.",
+    ),
+    (
+        "Images older than 1 day are deleted now, with their links.",
+        "1 günden eski görseller bağlantılarıyla birlikte şimdi silinir.",
+    ),
+    (
+        "Images older than {} days are deleted now, with their links.",
+        "{} günden eski görseller bağlantılarıyla birlikte şimdi silinir.",
+    ),
+    ("This cannot be undone.", "Bu işlem geri alınamaz."),
+    ("Near or at a limit: {}", "Sınıra yakın veya sınırda: {}"),
+    ("uploads", "yükleme"),
+    ("views", "görüntüleme"),
+    ("storage", "depolama"),
     ("Line", "Çizgi"),
     ("Line width", "Çizgi kalınlığı"),
     (
@@ -847,8 +865,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Cloudflare bağlantısı iptal edildi.",
     ),
     (
-        "The Cloudflare connection was cancelled; the screenshot stayed local.",
-        "Cloudflare bağlantısı iptal edildi; ekran görüntüsü yerelde kaldı.",
+        "The Cloudflare operation was cancelled.",
+        "Cloudflare işlemi iptal edildi.",
     ),
     (
         "The Cloudflare keys could not be opened for this Windows user: {}",
@@ -898,7 +916,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "The Worker was updated but the new version is not answering yet; press Refresh in a few seconds.",
         "Worker güncellendi ancak yeni sürüm henüz yanıt vermiyor; birkaç saniye sonra “Yenile” düğmesine basın.",
     ),
-    ("The Worker was updated.", "Worker güncellendi."),
     (
         "The capture overlay could not be made visible.",
         "Yakalama katmanı görünür hâle getirilemedi.",
@@ -1096,8 +1113,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Sanal ekranda yakalanabilir alan yok.",
     ),
     (
-        "The window cannot close until the Cloudflare operation ends; wait a few seconds.",
-        "Cloudflare işlemi bitmeden pencere kapatılamaz; birkaç saniye bekleyin.",
+        "The window closes as soon as the running Cloudflare step has ended…",
+        "Süren Cloudflare adımı biter bitmez pencere kapanacak…",
     ),
     ("Theme", "Tema"),
     (
@@ -1244,12 +1261,24 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Worker update", "Worker güncellemesi"),
     (
-        "Worker {} was created but its workers.dev address could not be opened.",
-        "Worker {} oluşturuldu ancak workers.dev erişimi açılamadı.",
+        "Cloudflare did not enable the workers.dev address of the new Worker.",
+        "Cloudflare yeni Worker'ın workers.dev adresini etkinleştirmedi.",
     ),
     (
-        "Worker {} was created but workers.dev could not be enabled: {}",
-        "Worker {} oluşturuldu fakat workers.dev etkinleştirilemedi: {}",
+        "The workers.dev address of the new Worker could not be enabled: {}",
+        "Yeni Worker'ın workers.dev adresi etkinleştirilemedi: {}",
+    ),
+    (
+        "The unfinished Worker was removed again; you can try once more.",
+        "Yarım kalan Worker silindi; yeniden deneyebilirsiniz.",
+    ),
+    (
+        "The unfinished Worker {} could not be removed. It holds no images; you can delete it in the Cloudflare dashboard.",
+        "Yarım kalan {} Worker'ı silinemedi. İçinde görsel yok; Cloudflare panelinden silebilirsiniz.",
+    ),
+    (
+        "Worker update available · Settings › Sharing",
+        "Worker güncellemesi var · Ayarlar › Paylaşım",
     ),
     ("Yellow", "Sarı"),
     ("Yes", "Evet"),
@@ -1345,6 +1374,12 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Recent images · Double-click to open",
         "Son görseller · Açmak için çift tıklayın",
     ),
+    (
+        "{} of {} images · Double-click to open",
+        "{} / {} görsel · Açmak için çift tıklayın",
+    ),
+    ("Load more", "Daha fazla"),
+    ("Loading more images…", "Diğer görseller yükleniyor…"),
     ("Uploading… {}%", "Yükleniyor… %{}"),
     ("Finishing…", "Tamamlanıyor…"),
     ("Copied", "Kopyalandı"),

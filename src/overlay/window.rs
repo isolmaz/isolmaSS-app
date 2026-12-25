@@ -269,7 +269,14 @@ pub(super) unsafe extern "system" fn overlay_wnd_proc(
                         }
                     }
                 }
-                Ok(None) => drop(hidden),
+                Ok(None) => {
+                    // A setup closed while the Worker was being created still stores its
+                    // address; the next upload uses that Worker.
+                    if let Err(error) = state.settings.adopt_stored_elsewhere() {
+                        crate::diagnostics::record("settings merge", &error.to_string());
+                    }
+                    drop(hidden)
+                }
                 Err(error) => {
                     drop(hidden);
                     crate::ui::error(

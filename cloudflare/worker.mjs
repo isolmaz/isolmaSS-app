@@ -1,14 +1,16 @@
 import { DurableObject } from 'cloudflare:workers';
 
-/** Reported by /api/setup and /api/stats so the app can offer a Worker update. */
-const WORKER_VERSION = 5;
+/** Reported by /api/setup, /api/stats and every upload so the app can offer a Worker update. */
+const WORKER_VERSION = 6;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const IMAGE_ID = /^[A-Za-z0-9_-]{32}$/;
 /** `/i/<id>` or `/i/<id>.png|.jpg`; the extension addresses the raw bytes. */
 const SHARE_NAME = /^([A-Za-z0-9_-]{32})(?:\.(png|jpg))?$/;
 const UNLOCK_SECONDS = 3600;
-const PASSWORD_ATTEMPTS_PER_HOUR = 20;
+/** Wrong passwords per link and hour: from one address, and from all addresses together. */
+const VISITOR_ATTEMPTS_PER_HOUR = 20;
+const LINK_ATTEMPTS_PER_HOUR = 200;
 const ROBOTS = 'noindex, nofollow, noimageindex';
 const CHUNK_BYTES = 1_000_000;
 const FREE_STORAGE_BYTES = 800_000_000;
@@ -61,6 +63,10 @@ function imageCaching(record, now) {
 function notModified(record, now) {
   return new Response(null, { status: 304, headers: { ...SHARE_HEADERS, ...imageCaching(record, now) } });
 }
+/** Sends a visitor to the page of a share. */
+function toShare(id, headers = {}) {
+  return new Response(null, { status: 303, headers: { ...NO_STORE, ...SHARE_HEADERS, Location: `/i/${id}`, ...headers } });
+}
 /** Top-level navigations get the HTML page; embeds and unfurlers get the bytes. */
 function wantsPage(request) {
   const destination = request.headers.get('Sec-Fetch-Dest');
@@ -80,10 +86,13 @@ class LimitStop extends Error {
 class TooLarge extends RangeError {}
 function dayOf(now) { return new Date(now).toISOString().slice(0, 10); }
 function monthOf(now) { return dayOf(now).slice(0, 7); }
+/** Today's upload count has reached the level that warns or, if so chosen, stops new uploads. */
+function uploadsAtLevel(prefs, daily) {
+  return daily.uploads >= Math.max(1, Math.floor(prefs.daily_upload_limit * prefs.warning_percent / 100));
+}
 /** Today's upload count has reached the hard cap or the stop-new-uploads threshold. */
 function uploadsExhausted(prefs, daily) {
-  return daily.uploads >= 1000 || (prefs.limit_action === 'block_upload' &&
-    daily.uploads >= Math.max(1, Math.floor(prefs.daily_upload_limit * prefs.warning_percent / 100)));
+  return daily.uploads >= 1000 || (prefs.limit_action === 'block_upload' && uploadsAtLevel(prefs, daily));
 }
 /** The counter resets at the next UTC midnight; the app turns Retry-After into a local time. */
 function uploadsLimited(now) {
@@ -116,13 +125,9 @@ async function authorized(request, secret) {
   ]);
   return equalBytes(new Uint8Array(left), new Uint8Array(right));
 }
-function originFor(request, env) {
-  const url = new URL(request.url);
-  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname))
-    throw new Error('HTTPS required.');
-  if (env.PUBLIC_ORIGIN && new URL(env.PUBLIC_ORIGIN).origin !== url.origin)
-    throw new Error('Unexpected hostname.');
-  return url.origin;
+/** Plain HTTP is only for local development. */
+function secureTransport(url) {
+  return url.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(url.hostname);
 }
 async function limitedBody(request, maximum) {
   if (!request.body) throw new RangeError('Missing request body.');
@@ -426,6 +431,13 @@ export class ShareStore extends DurableObject {
         failures INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(id, hour)
       );
+      CREATE TABLE IF NOT EXISTS visitor_attempts (
+        id TEXT NOT NULL,
+        hour INTEGER NOT NULL,
+        visitor TEXT NOT NULL,
+        failures INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(id, hour, visitor)
+      );
       CREATE TABLE IF NOT EXISTS view_marks (
         day TEXT NOT NULL,
         image_id TEXT NOT NULL,
@@ -468,7 +480,11 @@ export class ShareStore extends DurableObject {
     if (!sent || Number(sent[1]) <= Math.floor(now / 1000)) return false;
     return equalBytes(await this.unlockSignature(id, sent[1]), decodeBase64Url(sent[2]));
   }
-  pruneViews(now) { this.sql.exec('DELETE FROM view_marks WHERE day < ?', dayOf(now)); }
+  /** Forgets the hashed addresses of earlier UTC days, those of views and of password attempts. */
+  pruneVisitors(now) {
+    this.sql.exec('DELETE FROM view_marks WHERE day < ?', dayOf(now));
+    this.sql.exec('DELETE FROM visitor_attempts WHERE hour < ?', Math.floor(now / 86_400_000) * 24);
+  }
 
   settings() { return this.sql.exec('SELECT * FROM preferences WHERE id = 1').one(); }
   daily(now) {
@@ -481,6 +497,7 @@ export class ShareStore extends DurableObject {
   remove(id) {
     this.sql.exec('DELETE FROM chunks WHERE image_id = ?', id);
     this.sql.exec('DELETE FROM password_attempts WHERE id = ?', id);
+    this.sql.exec('DELETE FROM visitor_attempts WHERE id = ?', id);
     this.sql.exec('DELETE FROM images WHERE id = ?', id);
   }
   trim(now, limit) {
@@ -497,7 +514,7 @@ export class ShareStore extends DurableObject {
   async alarm() {
     this.ctx.storage.transactionSync(() => {
       this.trim(Date.now(), this.settings().max_active);
-      this.pruneViews(Date.now());
+      this.pruneVisitors(Date.now());
       this.sql.exec('DELETE FROM password_attempts WHERE hour < ?', Math.floor(Date.now() / 3_600_000) - 24);
     });
     await this.nextAlarm();
@@ -519,13 +536,12 @@ export class ShareStore extends DurableObject {
       this.trim(now, prefs.max_active - 1);
       const daily = this.daily(now);
       const occupied = this.stored().stored_bytes;
-      const threshold = prefs.warning_percent / 100;
-      this.pruneViews(now);
+      // Stopping new uploads stops them at the warning level, short of the limit itself.
+      const level = prefs.limit_action === 'block_upload' ? prefs.warning_percent / 100 : 1;
+      this.pruneVisitors(now);
       if (uploadsExhausted(prefs, daily)) throw new LimitStop(uploadsLimited(now));
-      if (prefs.limit_action === 'block_upload' && occupied + total > prefs.max_storage_bytes * threshold) {
-        throw new LimitStop(error(429, 'Upload limit reached. Change limits or wait for reset.'));
-      }
-      if (occupied + total > prefs.max_storage_bytes) {
+      // Not 429: unlike the daily count, storage does not free itself by waiting.
+      if (occupied + total > prefs.max_storage_bytes * level) {
         throw new LimitStop(error(507, 'Free storage limit reached. Delete images or lower retention.'));
       }
       this.sql.exec('INSERT INTO images(id, content_type, size_bytes, created_at, expires_at, password_salt, password_hash, width, height) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -541,7 +557,18 @@ export class ShareStore extends DurableObject {
       throw failure;
     }
     await this.nextAlarm();
-    return json({ id, url: `${origin}/i/${id}` }, 201);
+    return json({
+      id, url: `${origin}/i/${id}`, version: WORKER_VERSION,
+      warning: this.warning(this.settings(), this.daily(now), this.stored()),
+    }, 201);
+  }
+  /** Which of the day's counters and the storage have reached the warning level. */
+  warning(settings, daily, images) {
+    return {
+      uploads: uploadsAtLevel(settings, daily),
+      views: daily.views >= settings.daily_view_limit * settings.warning_percent / 100,
+      storage: images.stored_bytes >= settings.max_storage_bytes * settings.warning_percent / 100,
+    };
   }
   /**
    * Views are statistics only: a quota never hides an image. Each visitor
@@ -559,18 +586,37 @@ export class ShareStore extends DurableObject {
     });
   }
   /**
+   * The stored bytes with one chunk in memory at a time, so that many viewers of a large image
+   * fit in the one Durable Object. Every chunk has its own query, because a cursor held while a
+   * viewer reads has no stable snapshot. When the image is deleted meanwhile, the next chunk is
+   * missing and the response breaks off short of its length, so nobody takes it for complete.
+   */
+  imageBody(record, parts) {
+    const { readable, writable } = new FixedLengthStream(record.size_bytes);
+    let part = 0;
+    const chunks = new ReadableStream({
+      pull: controller => {
+        if (part === parts) { controller.close(); return; }
+        const row = this.sql.exec('SELECT bytes FROM chunks WHERE image_id = ? AND part = ?', record.id, part).one();
+        controller.enqueue(new Uint8Array(row.bytes));
+        part += 1;
+      },
+    }, { highWaterMark: 0 });
+    // A failure, or a viewer who leaves, already ends the response; there is nothing else to do.
+    chunks.pipeTo(writable).catch(() => {});
+    return readable;
+  }
+  /**
    * The image bytes, inline or as a download; a HEAD gets the same headers without reading
    * storage or counting a view.
    */
   async imageResponse(request, record, now, unlocked, download) {
-    const head = request.method === 'HEAD';
     let body = null;
-    if (!head) {
-      const pieces = this.sql.exec('SELECT bytes FROM chunks WHERE image_id = ? ORDER BY part', record.id).toArray();
-      if (!pieces.length || pieces.reduce((length, row) => length + row.bytes.byteLength, 0) !== record.size_bytes)
-        throw new Error('Image storage is incomplete.');
+    if (request.method !== 'HEAD') {
+      const { parts, size } = this.sql.exec('SELECT COUNT(*) AS parts, SUM(LENGTH(bytes)) AS size FROM chunks WHERE image_id = ?', record.id).one();
+      if (size !== record.size_bytes) throw new Error('Image storage is incomplete.');
       await this.recordView(request, record, now);
-      body = new Blob(pieces.map(row => row.bytes), { type: record.content_type });
+      body = this.imageBody(record, parts);
     }
     // A password-protected image is only served to a visitor holding the cookie from the unlock redirect.
     const cache = unlocked ? { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } : imageCaching(record, now);
@@ -603,16 +649,25 @@ export class ShareStore extends DurableObject {
     if (!protectedShare && request.headers.get('If-None-Match') === etag(record.id)) return notModified(record, now);
     return await this.imageResponse(request, record, now, protectedShare, download);
   }
+  /**
+   * Counts a password attempt as failed before the password is checked and tells whether it may
+   * go on. Both counters change without an await in between, or concurrent guesses would all see
+   * the same count. A visitor over their own limit does not use up the one everybody shares.
+   */
+  reserveAttempt(id, hour, visitor) {
+    const own = this.sql.exec('INSERT INTO visitor_attempts(id,hour,visitor,failures) VALUES(?,?,?,1) ON CONFLICT(id,hour,visitor) DO UPDATE SET failures=failures+1 RETURNING failures', id, hour, visitor).one().failures;
+    if (own > VISITOR_ATTEMPTS_PER_HOUR) return false;
+    const all = this.sql.exec('INSERT INTO password_attempts(id,hour,failures) VALUES(?,?,1) ON CONFLICT(id,hour) DO UPDATE SET failures=failures+1 RETURNING failures', id, hour).one().failures;
+    return all <= LINK_ATTEMPTS_PER_HOUR;
+  }
   /** POST /i/<id>/unlock: a correct password redirects to the image with a signed cookie. */
   async unlock(request, id, now) {
     const record = IMAGE_ID.test(id) && this.findImage(id, now);
     if (!record) return viewerError(request, 404, 'gone');
-    if (!record.password_hash)
-      return new Response(null, { status: 303, headers: { ...NO_STORE, ...SHARE_HEADERS, Location: `/i/${id}` } });
-    // Reserve the attempt before the first await, or concurrent guesses would all see the same count.
+    if (!record.password_hash) return toShare(id);
     const hour = Math.floor(now / 3_600_000);
-    const used = this.sql.exec('INSERT INTO password_attempts(id,hour,failures) VALUES(?,?,1) ON CONFLICT(id,hour) DO UPDATE SET failures=failures+1 RETURNING failures', id, hour).one().failures;
-    if (used > PASSWORD_ATTEMPTS_PER_HOUR) {
+    const visitor = await visitorKey(request, this.visitorSalt(), dayOf(now));
+    if (!this.reserveAttempt(id, hour, visitor)) {
       const seconds = Math.ceil(((hour + 1) * 3_600_000 - now) / 1000);
       return viewerError(request, 429, 'tooMany', { 'Retry-After': String(seconds) });
     }
@@ -624,9 +679,8 @@ export class ShareStore extends DurableObject {
       !equalBytes(await digestPassword(password, decodeBase64Url(record.password_salt)), decodeBase64Url(record.password_hash)))
       return passwordPage(request, id, true);
     this.sql.exec('UPDATE password_attempts SET failures=failures-1 WHERE id=? AND hour=?', id, hour);
-    return new Response(null, { status: 303, headers: {
-      ...NO_STORE, ...SHARE_HEADERS, Location: `/i/${id}`, 'Set-Cookie': await this.unlockCookie(id, now),
-    } });
+    this.sql.exec('UPDATE visitor_attempts SET failures=failures-1 WHERE id=? AND hour=? AND visitor=?', id, hour, visitor);
+    return toShare(id, { 'Set-Cookie': await this.unlockCookie(id, now) });
   }
   async updateSettings(request, now) {
     const body = await limitedBody(request, 4096);
@@ -659,16 +713,12 @@ export class ShareStore extends DurableObject {
     const monthly = this.sql.exec('SELECT COALESCE(SUM(uploads),0) uploads, COALESCE(SUM(views),0) views, COALESCE(SUM(bytes_uploaded),0) bytes_uploaded FROM usage_daily WHERE day >= ? AND day < ?', `${month}-01`, `${month}-32`).one();
     const totals = this.sql.exec('SELECT COALESCE(SUM(uploads),0) uploads, COALESCE(SUM(views),0) views FROM usage_daily').one();
     const images = this.stored();
-    this.pruneViews(now);
+    this.pruneVisitors(now);
     return json({ worker_version: WORKER_VERSION, daily, monthly, totals, images, settings, estimates: {
       worker_requests: monthly.uploads + monthly.views * 2,
       free_storage_bytes: FREE_STORAGE_BYTES,
       note: 'Free limits apply to the entire Cloudflare account; other Workers and Objects are not included here.',
-    }, warning: {
-      uploads: daily.uploads >= settings.daily_upload_limit * settings.warning_percent / 100,
-      views: daily.views >= settings.daily_view_limit * settings.warning_percent / 100,
-      storage: images.stored_bytes >= settings.max_storage_bytes * settings.warning_percent / 100,
-    } });
+    }, warning: this.warning(settings, daily, images) });
   }
   list(request, origin) {
     const url = new URL(request.url);
@@ -706,7 +756,9 @@ export class ShareStore extends DurableObject {
       const unlock = /^\/i\/([^/]+)\/unlock$/.exec(path);
       if (unlock) {
         if (request.method === 'POST') return await this.unlock(request, unlock[1], now);
-        return viewerError(request, 405, 'invalid', { Allow: 'POST' });
+        // After a wrong password this is the address in the browser, where it gets reloaded and shared.
+        if (request.method === 'GET' || request.method === 'HEAD') return toShare(unlock[1]);
+        return viewerError(request, 405, 'invalid', { Allow: 'GET, HEAD, POST' });
       }
       return path.startsWith('/i/') ? viewerError(request, 404, 'gone') : error(404, 'Not found.');
     } catch (failure) {
@@ -726,10 +778,9 @@ export class ShareStore extends DurableObject {
 
 export default {
   async fetch(request, env) {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url), path = url.pathname;
     const api = path.startsWith('/api/');
-    try { originFor(request, env); }
-    catch { return api ? error(421, 'Unknown or insecure hostname.') : viewerError(request, 421, 'invalid'); }
+    if (!secureTransport(url)) return api ? error(421, 'HTTPS required.') : viewerError(request, 421, 'invalid');
     if (path === '/api/upload' && request.method === 'POST') {
       if (!await authorized(request, env.UPLOAD_TOKEN)) return error(401, 'Upload token required.');
     } else if (path === '/api/setup' || path === '/api/settings' || path === '/api/stats' ||

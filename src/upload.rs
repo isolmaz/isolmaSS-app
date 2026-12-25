@@ -2,8 +2,9 @@
 //! encodes the image ([`prepare`]); sending happens on a background thread
 //! owned by the upload toast ([`crate::toast`]), so the editor closes at once.
 use crate::capture::Rect;
+use crate::cloudflare_oauth::WORKER_VERSION;
 use crate::cloudflare_setup::{
-    self, CloudCredentials, Failure, MAX_UPLOAD_BYTES, RequestBody, UploadProgress,
+    self, CloudCredentials, Failure, LimitWarning, MAX_UPLOAD_BYTES, RequestBody, UploadProgress,
 };
 use crate::save::save_buffer_to_image;
 use crate::settings::{SaveFormat, Settings};
@@ -112,6 +113,20 @@ impl Prepared {
 struct UploadReceipt {
     id: String,
     url: String,
+    /// Workers before version 6 send neither this nor the warning.
+    version: Option<u64>,
+    #[serde(default)]
+    warning: LimitWarning,
+}
+
+/// A stored image, and what the Worker's answer says besides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Uploaded {
+    pub url: String,
+    /// The limits that are near.
+    pub warning: LimitWarning,
+    /// The app brings newer code for the Worker.
+    pub worker_update: bool,
 }
 
 /// `%TEMP%\isolmaSS\upload`, where encoded screenshots wait for their upload card.
@@ -242,13 +257,14 @@ type UploadRequest<'a> = dyn FnMut(
     + 'a;
 
 /// Sends the prepared screenshot through `request`, the HTTPS call to the Worker
-/// ([`send`] passes [`cloudflare_setup::upload_request`]), and returns its share link.
+/// ([`send`] passes [`cloudflare_setup::upload_request`]), and returns its share link with
+/// what the Worker reports about itself.
 fn send_with(
     prepared: &Prepared,
     progress: UploadProgress<'_>,
     cancel: &AtomicBool,
     request: &mut UploadRequest<'_>,
-) -> Result<String, SendFailure> {
+) -> Result<Uploaded, SendFailure> {
     let type_name = match prepared.format {
         SaveFormat::Png => "image/png",
         SaveFormat::Jpeg => "image/jpeg",
@@ -273,14 +289,14 @@ fn send_with(
             maybe_stored: false,
         });
     }
-    receipt_link(origin, &body).map_err(|reason| SendFailure {
+    read_receipt(origin, &body).map_err(|reason| SendFailure {
         reason,
         maybe_stored: true,
     })
 }
 
-/// The share link in the Worker's answer to a stored upload.
-fn receipt_link(origin: &str, body: &[u8]) -> Result<String, String> {
+/// The Worker's answer to a stored upload.
+fn read_receipt(origin: &str, body: &[u8]) -> Result<Uploaded, String> {
     let receipt: UploadReceipt = serde_json::from_slice(body).map_err(|_| {
         crate::i18n::t("Cloudflare returned an invalid upload response.").to_string()
     })?;
@@ -290,7 +306,11 @@ fn receipt_link(origin: &str, body: &[u8]) -> Result<String, String> {
         )
         .to_string());
     }
-    Ok(receipt.url)
+    Ok(Uploaded {
+        url: receipt.url,
+        warning: receipt.warning,
+        worker_update: receipt.version < Some(WORKER_VERSION),
+    })
 }
 
 /// The shape of [`cloudflare_setup::api_request`]: origin, path, method, bearer token,
@@ -733,7 +753,7 @@ mod tests {
     fn send_plainly(
         upload: &Prepared,
         request: &mut UploadRequest<'_>,
-    ) -> Result<String, SendFailure> {
+    ) -> Result<Uploaded, SendFailure> {
         send_with(upload, None, &AtomicBool::new(false), request)
     }
 
@@ -759,7 +779,7 @@ mod tests {
             let progress = |sent: u64, total: u64| lock(&reported).push((sent, total));
             let cancel = AtomicBool::new(true);
             let mut seen = None;
-            let link = send_with(
+            let uploaded = send_with(
                 &upload,
                 Some(&progress),
                 &cancel,
@@ -777,7 +797,7 @@ mod tests {
             )
             .expect("share link");
 
-            assert_eq!(link, format!("{ORIGIN}/i/{id}"));
+            assert_eq!(uploaded.url, format!("{ORIGIN}/i/{id}"));
             let (target, type_name, password, body, cancelled) =
                 seen.expect("the request was made");
             assert_eq!(
@@ -873,6 +893,40 @@ mod tests {
             answer(receipt(ORIGIN, &id, &"C3".repeat(16))),
             foreign,
             "the link must name the id of the receipt"
+        );
+    }
+
+    #[test]
+    fn the_receipt_tells_near_limits_and_whether_the_worker_code_is_older() {
+        let dir = TempDir::new("upload_receipt_state");
+        let upload = prepared(&dir, SaveFormat::Png, None, b"image");
+        let id = "C4".repeat(16);
+        let url = format!("{ORIGIN}/i/{id}");
+        let answer = |extra: &str| {
+            let body = format!(r#"{{"id":"{id}","url":"{url}"{extra}}}"#).into_bytes();
+            send_plainly(&upload, &mut |_, _, _, _, _, _, _| Ok((201, body.clone())))
+                .expect("a stored image")
+        };
+        let expected = |storage: bool, worker_update: bool| Uploaded {
+            url: url.clone(),
+            warning: LimitWarning {
+                storage,
+                ..LimitWarning::default()
+            },
+            worker_update,
+        };
+        assert_eq!(answer(""), expected(false, true), "a Worker before 6");
+        let quiet = r#""warning":{"uploads":false,"views":false,"storage":false}"#;
+        let near = r#""warning":{"uploads":false,"views":false,"storage":true}"#;
+        assert_eq!(
+            answer(&format!(r#","version":{WORKER_VERSION},{near}"#)),
+            expected(true, false)
+        );
+        let newer = WORKER_VERSION + 1;
+        assert_eq!(
+            answer(&format!(r#","version":{newer},{quiet},"later":1"#)),
+            expected(false, false),
+            "a Worker that a newer app installed"
         );
     }
 

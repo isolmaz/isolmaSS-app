@@ -77,6 +77,9 @@ pub struct Settings {
     /// The newest version a portable copy has announced; it is announced only once.
     #[serde(default)]
     pub announced_update_version: Option<String>,
+    /// The newest Worker code an upload card has announced; it is announced only once.
+    #[serde(default)]
+    pub announced_worker_version: Option<u64>,
     #[serde(default)]
     pub cloud_url: Option<String>,
     #[serde(default)]
@@ -106,6 +109,7 @@ impl Default for Settings {
             check_updates_automatically: true,
             skipped_update_version: None,
             announced_update_version: None,
+            announced_worker_version: None,
             cloud_url: None,
             theme_preference: ThemePreference::System,
             language: LanguagePreference::System,
@@ -319,6 +323,17 @@ impl Settings {
         Self::change_stored(|latest| latest.announced_update_version = Some(version.to_owned()))
     }
 
+    /// Whether the user still has to hear that `version` of the Worker code is available:
+    /// true once, because it is remembered as announced.
+    pub fn announce_worker_version(version: u64) -> std::io::Result<bool> {
+        let _lock = crate::instance::SettingsLock::acquire()?;
+        if Self::load()?.announced_worker_version >= Some(version) {
+            return Ok(false);
+        }
+        Self::change_stored(|latest| latest.announced_worker_version = Some(version))?;
+        Ok(true)
+    }
+
     fn change_stored(change: impl FnOnce(&mut Self)) -> std::io::Result<()> {
         let _lock = crate::instance::SettingsLock::acquire()?;
         let path =
@@ -333,8 +348,9 @@ impl Settings {
     }
 
     /// Takes over the values that others write straight to the file while this copy is in use:
-    /// the Cloudflare window its address, the update prompt the versions it dealt with. A file
-    /// that is missing or was just reset says nothing about them, so they stay as they are.
+    /// the Cloudflare window its address, the update prompt and the upload card the versions they
+    /// dealt with. A file that is missing or was just reset says nothing about them, so they stay
+    /// as they are.
     pub fn adopt_stored_elsewhere(&mut self) -> std::io::Result<()> {
         if !Self::config_path().map_or(Ok(false), |path| path.try_exists())? {
             return Ok(());
@@ -346,6 +362,7 @@ impl Settings {
                 self.cloud_url = stored.cloud_url;
                 self.skipped_update_version = stored.skipped_update_version;
                 self.announced_update_version = stored.announced_update_version;
+                self.announced_worker_version = stored.announced_worker_version;
             }
         }
         Ok(())
@@ -628,6 +645,7 @@ mod tests {
             check_updates_automatically: false,
             skipped_update_version: Some("1.2.3".into()),
             announced_update_version: Some("1.2.2".into()),
+            announced_worker_version: Some(4),
             cloud_url: Some("https://screens.example.workers.dev".into()),
             theme_preference: ThemePreference::Light,
             language: LanguagePreference::Turkish,
@@ -966,6 +984,28 @@ mod tests {
     }
 
     #[test]
+    fn each_worker_version_is_announced_once() {
+        let sandbox = Sandbox::new("settings_announce_worker");
+        assert!(
+            Settings::announce_worker_version(5).unwrap(),
+            "nothing is stored yet"
+        );
+        let stored = custom_settings(&sandbox);
+        stored.save().unwrap();
+        assert!(Settings::announce_worker_version(6).unwrap());
+        assert!(!Settings::announce_worker_version(6).unwrap(), "repeated");
+        assert!(!Settings::announce_worker_version(5).unwrap(), "older");
+        assert_eq!(
+            Settings::load().unwrap(),
+            Settings {
+                announced_worker_version: Some(6),
+                ..stored
+            }
+        );
+        assert!(Settings::announce_worker_version(7).unwrap(), "newer");
+    }
+
+    #[test]
     fn a_cloudflare_change_survives_settings_closed_without_saving_and_a_later_save() {
         let sandbox = Sandbox::new("settings_merge");
         let first = "https://first.example.workers.dev".to_string();
@@ -985,6 +1025,7 @@ mod tests {
         // Even a window opened from an outdated copy keeps the stored address and versions.
         Settings::skip_update_version("3.0.0").unwrap();
         Settings::mark_update_announced("3.0.1").unwrap();
+        assert!(Settings::announce_worker_version(6).unwrap());
         let mut edited = Settings {
             cloud_url: None,
             default_thickness: 21,
@@ -995,6 +1036,7 @@ mod tests {
             cloud_url: Some(first),
             skipped_update_version: Some("3.0.0".into()),
             announced_update_version: Some("3.0.1".into()),
+            announced_worker_version: Some(6),
             default_thickness: 21,
             ..in_use.clone()
         };

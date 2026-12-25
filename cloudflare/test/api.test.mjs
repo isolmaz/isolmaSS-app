@@ -1,7 +1,7 @@
 import { evictDurableObject, reset, runInDurableObject } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  admin, adminAuth, call, jpeg, navigate, png, postImage, putSettings, sql, store, streamOf, upload,
+  PASSWORD, admin, adminAuth, call, jpeg, navigate, png, postImage, putSettings, sql, store, streamOf, unlock, upload,
 } from './helpers.mjs';
 
 const JSON_TYPE = 'application/json; charset=utf-8';
@@ -25,6 +25,16 @@ describe('upload', () => {
     const { id, url } = await response.json();
     expect(id).toMatch(/^[A-Za-z0-9_-]{32}$/);
     expect(url).toBe(`https://share.test/i/${id}`);
+  });
+
+  it('tells the app the Worker version and which limits are near, counting the image itself', async () => {
+    await putSettings({ daily_upload_limit: 2, warning_percent: 100 });
+    const { version } = await (await admin('/api/setup', { method: 'POST' })).json();
+    const first = await (await postImage(png())).json();
+    expect(first.version).toBe(version);
+    expect(first.warning).toEqual({ uploads: false, views: false, storage: false });
+    const second = await (await postImage(png())).json();
+    expect(second.warning).toEqual({ uploads: true, views: false, storage: false });
   });
 
   it('keeps 400 for malformed images', async () => {
@@ -95,12 +105,19 @@ describe('daily upload limit', () => {
 });
 
 describe('storage limits', () => {
-  it('answers 429 without Retry-After when stopping uploads at the storage threshold', async () => {
+  it('answers 507, which every app version explains as full storage, when stopping uploads at the storage threshold', async () => {
     await putSettings({ max_storage_bytes: 1_048_576, warning_percent: 1, limit_action: 'block_upload' });
     const response = await postImage(png({ size: 20_000 }));
-    expect(response.status).toBe(429);
-    expect(await response.json()).toEqual({ error: LIMIT_MESSAGE });
-    expect(response.headers.get('Retry-After')).toBeNull();
+    expect(response.status).toBe(507);
+    expect(await response.json()).toEqual({ error: 'Free storage limit reached. Delete images or lower retention.' });
+    expect((await postImage(png({ size: 10_000 }))).status).toBe(201);
+  });
+
+  it('accepts images above the storage threshold when only the warning is on', async () => {
+    await putSettings({ max_storage_bytes: 1_048_576, warning_percent: 1, limit_action: 'warn' });
+    const response = await postImage(png({ size: 20_000 }));
+    expect(response.status).toBe(201);
+    expect((await response.json()).warning.storage).toBe(true);
   });
 
   it('answers 507 when the image does not fit at all', async () => {
@@ -175,6 +192,19 @@ describe('storage schema', () => {
     const page = await navigate(`/i/${legacy}`);
     expect(page.status).toBe(200);
     expect(await page.text()).not.toContain('og:image:width');
+  });
+
+  it('adds the attempt counters per visitor to the database of an older Worker and keeps those per link', async () => {
+    const id = await upload(png(), { password: PASSWORD });
+    const hour = Math.floor(Date.now() / 3_600_000);
+    await sql('DROP TABLE visitor_attempts');
+    await sql('INSERT INTO password_attempts(id, hour, failures) VALUES(?, ?, 7)', id, hour);
+    await evictDurableObject(store());
+    expect((await unlock(id, 'definitely not it')).status).toBe(403);
+    expect(await sql('SELECT failures FROM visitor_attempts WHERE id=?', id)).toEqual([{ failures: 1 }]);
+    // The hour can change during the test; the wrong password then starts a new count.
+    const [{ total }] = await sql('SELECT SUM(failures) AS total FROM password_attempts WHERE id=?', id);
+    expect(total).toBe(8);
   });
 
   it('keeps the visitor salt and the cookie key across restarts', async () => {

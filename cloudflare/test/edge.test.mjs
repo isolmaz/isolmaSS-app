@@ -186,13 +186,13 @@ describe('failures behind the edge', () => {
     expect(await api.json()).toEqual({ error: 'Service temporarily unavailable.' });
   });
 
-  it('shows a viewer an HTML page and the app JSON for a hostname the Worker does not serve', async () => {
+  it('shows a viewer an HTML page and the app JSON for a request without HTTPS', async () => {
     const page = await call('http://share.test/i/' + 'G'.repeat(32));
     expect(page.status).toBe(421);
     expect(page.headers.get('Content-Type')).toBe(HTML);
     const api = await call('http://share.test/api/stats', { headers: adminAuth() });
     expect(api.status).toBe(421);
-    expect(await api.json()).toEqual({ error: 'Unknown or insecure hostname.' });
+    expect(await api.json()).toEqual({ error: 'HTTPS required.' });
   });
 
   it('reports an unfinished image as an unavailable page', async () => {

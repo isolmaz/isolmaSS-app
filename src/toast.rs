@@ -5,7 +5,7 @@
 //! on the UI thread after the editor has closed. What it shows and when it may go is
 //! decided in [`crate::upload::card`]; this is its window.
 use crate::upload::card::{self, Action, Card, Closing, Detail, Next, Slot};
-use crate::upload::{Prepared, SendFailure, WM_UPLOAD_DONE, WM_UPLOAD_PROGRESS};
+use crate::upload::{Prepared, SendFailure, Uploaded, WM_UPLOAD_DONE, WM_UPLOAD_PROGRESS};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -94,7 +94,7 @@ impl Drop for InFlight {
 }
 
 enum JobResult {
-    Sent(Result<String, SendFailure>),
+    Sent(Result<Uploaded, SendFailure>),
     /// The link whose image was to be deleted, and how that went.
     Deleted(String, Result<(), String>),
 }

@@ -295,8 +295,10 @@ describe('correct password', () => {
     const id = await upload(png(), { password: PASSWORD });
     for (let attempt = 0; attempt < 5; attempt++) await unlock(id, WRONG);
     expect((await unlock(id, PASSWORD)).status).toBe(303);
-    const [row] = await sql('SELECT failures FROM password_attempts WHERE id=?', id);
-    expect(row.failures).toBe(5);
+    for (const table of ['password_attempts', 'visitor_attempts']) {
+      const [row] = await sql(`SELECT failures FROM ${table} WHERE id=?`, id);
+      expect(row.failures).toBe(5);
+    }
   });
 
   it('redirects an unlock of an unprotected share to the share without a cookie', async () => {
@@ -354,5 +356,60 @@ describe('attempt limit', () => {
     for (let attempt = 0; attempt < 21; attempt++) await unlock(first, WRONG);
     expect((await unlock(first, WRONG)).status).toBe(429);
     expect((await unlock(second, WRONG)).status).toBe(403);
+  });
+
+  it('counts each address separately, so one visitor cannot lock the others out', async () => {
+    const id = await upload(png(), { password: PASSWORD });
+    const guesser = { 'CF-Connecting-IP': '203.0.113.7' };
+    for (let attempt = 0; attempt < 30; attempt++) await unlock(id, WRONG, guesser);
+    expect((await unlock(id, PASSWORD, guesser)).status).toBe(429);
+    expect((await unlock(id, PASSWORD, { 'CF-Connecting-IP': '203.0.113.8' })).status).toBe(303);
+    // Attempts that were refused anyway do not count against the link.
+    const [{ failures }] = await sql('SELECT failures FROM password_attempts WHERE id=?', id);
+    expect(failures).toBe(20);
+  });
+
+  it('allows 200 wrong attempts per link and hour from all addresses together', async () => {
+    const id = await upload(png(), { password: PASSWORD });
+    await sql('INSERT INTO password_attempts(id, hour, failures) VALUES(?, ?, 198)', id, Math.floor(Date.now() / 3_600_000));
+    const from = last => unlock(id, WRONG, { 'CF-Connecting-IP': `203.0.113.${last}` });
+    const statuses = (await Promise.all([1, 2, 3, 4].map(from))).map(response => response.status);
+    expect(statuses.sort()).toEqual([403, 403, 429, 429]);
+    const refused = await unlock(id, PASSWORD, { 'CF-Connecting-IP': '203.0.113.5' });
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('Retry-After'))).toBeGreaterThan(0);
+  });
+
+  it('stores the salted hash that counts views instead of the address of a visitor', async () => {
+    const id = await upload(png(), { password: PASSWORD });
+    await unlock(id, WRONG, { 'CF-Connecting-IP': '203.0.113.7' });
+    const [{ visitor }] = await sql('SELECT visitor FROM visitor_attempts');
+    expect(visitor).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(JSON.stringify(await sql('SELECT * FROM visitor_attempts'))).not.toContain('203.0.113.7');
+    const cookie = cookieOf(await unlock(id, PASSWORD, { 'CF-Connecting-IP': '203.0.113.7' }));
+    await navigate(`/i/${id}`, { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.7' });
+    expect(await sql('SELECT visitor FROM view_marks')).toEqual([{ visitor }]);
+  });
+});
+
+describe('the address of the form after a wrong password', () => {
+  it.each(['GET', 'HEAD'])('leads a %s back to the share', async method => {
+    const id = await upload(png(), { password: PASSWORD });
+    const response = await call(`/i/${id}/unlock`, { method });
+    expect(response.status).toBe(303);
+    expect(response.headers.get('Location')).toBe(`/i/${id}`);
+    expect(response.headers.get('Cache-Control')).toBe('no-store, max-age=0');
+    expect(response.headers.get('X-Robots-Tag')).toBe(ROBOTS);
+    expect(response.headers.get('Set-Cookie')).toBeNull();
+    expect(await sql('SELECT id FROM password_attempts')).toEqual([]);
+  });
+
+  it('refuses other methods and names the allowed ones', async () => {
+    const id = await upload(png(), { password: PASSWORD });
+    const response = await call(`/i/${id}/unlock`, { method: 'PUT' });
+    expect(response.status).toBe(405);
+    expect(response.headers.get('Allow')).toBe('GET, HEAD, POST');
+    expect(response.headers.get('Content-Type')).toBe('text/html; charset=utf-8');
+    expect(await response.text()).toContain('This request could not be processed.');
   });
 });
