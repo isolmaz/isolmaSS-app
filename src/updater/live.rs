@@ -10,7 +10,7 @@ use super::job::{
     take_ready, uptime,
 };
 use super::*;
-use crate::settings_window::{UpdateStatus, report_update_status};
+use crate::settings_window::{UpdateStatus, report_update_status, report_update_version};
 use crate::ui::UpdateChoice;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -224,23 +224,25 @@ fn prompt(owner: HWND, update: UpdateInfo) {
 fn handle_event(owner: HWND, event: Event, allow_install: bool) {
     match event {
         Event::Checked(Ok(Some(update)), true) => {
-            report_update_status(
+            report_update_version(
                 owner,
-                &crate::i18n::tf("Version {} is ready", &[&update.version]),
+                crate::i18n::t("Version {} is ready"),
+                &update.version,
                 UpdateStatus::Idle,
             );
             prompt(owner, update);
         }
         Event::Checked(Ok(Some(update)), false) => announce(update),
         Event::Checked(Ok(None), true) => {
-            let message = &crate::i18n::tf(
-                "isolmaSS {} is the latest version.",
-                &[&env!("CARGO_PKG_VERSION")],
-            );
-            if !report_update_status(owner, message, UpdateStatus::Idle) {
+            // Settings shows this after the version.
+            let status = crate::i18n::t("up to date");
+            if !report_update_status(owner, status, UpdateStatus::Idle) {
                 crate::tray::show_update_notification(
                     crate::i18n::t("isolmaSS is up to date"),
-                    message,
+                    &crate::i18n::tf(
+                        "isolmaSS {} is the latest version.",
+                        &[&env!("CARGO_PKG_VERSION")],
+                    ),
                 );
             }
         }
@@ -269,13 +271,13 @@ fn handle_event(owner: HWND, event: Event, allow_install: bool) {
                 }
                 return;
             }
-            let message = crate::i18n::t("Verified. Save or close Settings to install.");
+            let message = crate::i18n::t("Verified. Close Settings to install.");
             if report_update_status(owner, message, UpdateStatus::Ready) {
                 crate::ui::info(
                     owner,
                     crate::i18n::t("Update ready"),
                     crate::i18n::t(
-                        "The signed installer is ready. Save or close Settings; isolmaSS will install and reopen.",
+                        "The signed installer is ready. Close Settings; isolmaSS will install and reopen.",
                     ),
                 );
             } else {

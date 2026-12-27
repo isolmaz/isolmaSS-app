@@ -305,7 +305,7 @@ fn inactive_note(saved: &HotkeyConfig) -> Option<String> {
     if refused != saved {
         return Some(
             crate::i18n::t(
-                "This shortcut is not active. Save to start it; until then, capture from the tray icon.",
+                "This shortcut is not active. Record it again and close Settings to start it; until then, capture from the tray icon.",
             )
             .to_string(),
         );
@@ -317,11 +317,11 @@ fn inactive_note(saved: &HotkeyConfig) -> Option<String> {
     };
     Some(match &listener.running {
         Some(running) => crate::i18n::tf(
-            "Not active: {} This session captures with {}. Save to try again.",
+            "Not active: {} This session captures with {}. To retry, record the shortcut again and close Settings.",
             &[&reason, &running.description],
         ),
         None => crate::i18n::tf(
-            "Not active: {} Capture from the tray icon, or save to try again.",
+            "Not active: {} Capture from the tray icon. To retry, record the shortcut again and close Settings.",
             &[&reason],
         ),
     })
@@ -338,8 +338,8 @@ pub fn shortcut_note(shown: &HotkeyConfig, saved: &HotkeyConfig) -> Option<Strin
 
 static SETTINGS_SAVED: AtomicBool = AtomicBool::new(false);
 
-/// Records that the user saved Settings, from the tray or from the editor, so that applying
-/// them also retries a shortcut that is not running.
+/// Notes that the user recorded a shortcut that is not running, also the stored one again, so that
+/// applying the settings tries it.
 pub fn request_registration() {
     SETTINGS_SAVED.store(true, Ordering::Release);
 }
@@ -351,8 +351,8 @@ pub fn take_registration_request() -> bool {
 
 /// Whether the listener has to be started for the `saved` shortcut, given the `previous`
 /// setting and the shortcut that is `active`. The two differ while the session fallback or no
-/// shortcut runs; only a save by the user retries then, because settings are also applied
-/// after every capture and a shortcut that is still taken must not be reported each time.
+/// shortcut runs; only recording it again in Settings retries then, because settings are also
+/// applied after every capture and a shortcut that is still taken must not be reported each time.
 pub fn needs_registration(
     previous: &HotkeyConfig,
     saved: &HotkeyConfig,
@@ -404,17 +404,18 @@ pub fn is_windows_snipping_tool_disabled() -> bool {
 /// What Settings offers about the Windows option that opens the Snipping Tool with PrintScreen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrintScreenOption {
-    /// The option does not compete with the shortcut.
+    /// There is nothing to switch.
     Hidden,
     /// It is on and competes with a PrintScreen shortcut.
     TurnOff,
-    /// Someone switched it off, isolmaSS or the user.
+    /// Someone switched it off, isolmaSS or the user, and the shortcut is another one.
     TurnOn,
 }
 
 /// The offer for a shortcut with the key `vk` and the `MOD_*` bits `modifiers`, given the stored
 /// `value` of the option and the Windows `build`. Windows 11 has the option on until it is
-/// changed, Windows 10 off. The option is about PrintScreen alone, not its combinations.
+/// changed, Windows 10 off. The option is about PrintScreen alone, not its combinations; switched
+/// on, it would compete with a shortcut that is that key.
 fn print_screen_offer(
     modifiers: u32,
     vk: u32,
@@ -425,13 +426,11 @@ fn print_screen_offer(
         Some(value) => value != 0,
         None => build.is_some_and(|build| build >= 22_000),
     };
-    let is_bare = modifiers & !MOD_NOREPEAT.0 == 0;
-    if on && is_bare && vk == VK_SNAPSHOT.0 as u32 {
-        PrintScreenOption::TurnOff
-    } else if value == Some(0) {
-        PrintScreenOption::TurnOn
-    } else {
-        PrintScreenOption::Hidden
+    let competes = vk == VK_SNAPSHOT.0 as u32 && modifiers & !MOD_NOREPEAT.0 == 0;
+    match (competes, on) {
+        (true, true) => PrintScreenOption::TurnOff,
+        (false, false) if value.is_some() => PrintScreenOption::TurnOn,
+        _ => PrintScreenOption::Hidden,
     }
 }
 
@@ -1233,7 +1232,7 @@ mod tests {
         assert!(!turkish.contains("already registered"), "{turkish}");
         crate::i18n::set_preference(crate::i18n::LanguagePreference::English);
 
-        // The other program is closed and the user saves again.
+        // The other program is closed and the user records the shortcut again.
         listener_stopped();
         listener_started(saved.clone(), None);
         assert_eq!(note(&saved), None);
@@ -1265,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_printscreen_option_is_offered_when_it_competes_or_was_switched_off() {
+    fn the_windows_printscreen_option_is_offered_off_when_it_competes_and_on_when_it_would_not() {
         use PrintScreenOption::{Hidden, TurnOff, TurnOn};
         const PRINT_SCREEN: u32 = VK_SNAPSHOT.0 as u32;
         const K: u32 = 0x4B;
@@ -1275,8 +1274,23 @@ mod tests {
             (PRINT_SCREEN, None, windows_11, TurnOff, "on by default"),
             (PRINT_SCREEN, None, windows_10, Hidden, "off by default"),
             (PRINT_SCREEN, None, None, Hidden, "an unknown Windows"),
-            (PRINT_SCREEN, Some(0), windows_11, TurnOn, "the way back"),
-            (K, Some(0), windows_11, TurnOn, "also for another key"),
+            (
+                PRINT_SCREEN,
+                Some(0),
+                windows_11,
+                Hidden,
+                "it would compete",
+            ),
+            (
+                PRINT_SCREEN,
+                Some(0),
+                windows_10,
+                Hidden,
+                "it would compete",
+            ),
+            (K, Some(0), windows_11, TurnOn, "the way back"),
+            (K, Some(0), windows_10, TurnOn, "the way back"),
+            (K, None, windows_10, Hidden, "nobody switched it off"),
             (K, Some(1), windows_11, Hidden, "no competition"),
             (K, None, windows_11, Hidden, "no competition by default"),
         ] {
@@ -1295,11 +1309,14 @@ mod tests {
             assert_eq!(offer(Some(0)), TurnOn, "{description}: the way back");
         }
 
-        let shortcut = HotkeyConfig::default();
+        // What this Windows has stored.
+        let another = HotkeyConfig::from_str("Ctrl+Shift+K").expect("a shortcut");
         assert_eq!(
-            print_screen_option(&shortcut) == TurnOn,
+            print_screen_option(&another) == TurnOn,
             is_windows_snipping_tool_disabled()
         );
+        let bare = HotkeyConfig::from_str("PrintScreen").expect("a shortcut");
+        assert_ne!(print_screen_option(&bare), TurnOn);
     }
 
     #[test]

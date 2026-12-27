@@ -666,22 +666,36 @@ fn a_worker_that_cannot_start_is_reported() {
 fn the_toolbar_items_and_the_command_menu_start_the_commands() {
     let window = TestWindow::new();
     let (mut state, _) = state_with(Ok(Vec::new()));
-    state.activate_toolbar_item(
-        window.0,
-        ToolbarItem::Action(ToolbarAction::RedactSensitive),
-        (0, 0),
-    );
+    state.composite_scene();
+    let menu = state.command_menu_buttons().expect("a menu");
+    // Redaction has no button and starts from its row.
+    let redact = ToolbarItem::Action(ToolbarAction::RedactSensitive);
+    state.apply_command_menu_choice(window.0, &menu, Ok(Some(redact)));
     assert_eq!(job_intent(&state), Some(Intent::RedactSensitive));
     settle(&mut state, &window);
 
+    // Copy text is one click on its button.
     let copy_text = ToolbarItem::Action(ToolbarAction::CopyText);
-    state.apply_command_menu_choice(
-        window.0,
-        &[menu_row(copy_text, true, false)],
-        Ok(Some(copy_text)),
-    );
+    let toolbar = state.toolbar.as_ref().expect("a toolbar");
+    let button = toolbar
+        .buttons
+        .iter()
+        .find(|button| button.item == copy_text);
+    let rect = button.expect("the button is shown").rect;
+    let at = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    state.mouse_down(window.0, at, false);
+    assert_eq!(job_intent(&state), None, "a button acts on its release");
+    state.mouse_up(window.0, at, false);
     assert_eq!(job_intent(&state), Some(Intent::CopyText));
     settle(&mut state, &window);
+
+    // The menu replays that click.
+    state.apply_command_menu_choice(window.0, &menu, Ok(Some(copy_text)));
+    let packed = (at.0 as u32 | ((at.1 as u32) << 16)) as isize;
+    for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        let posted = window.take(message).expect("a click is posted");
+        assert_eq!(posted.lParam.0, packed);
+    }
 }
 
 #[test]

@@ -62,7 +62,7 @@ impl OverlayState {
     /// Places the size readout after the toolbar layout of this frame, clear of the
     /// panels, the wheel and every selection grip.
     fn place_capture_hud(&mut self) {
-        self.hud_rect = self.hud_target().map(|selection| {
+        self.hud_rect = self.hud_target().and_then(|selection| {
             let obstacles = self
                 .toolbar
                 .as_ref()
@@ -95,7 +95,7 @@ impl OverlayState {
             .zip(self.toolbar.as_ref())
             .map(|(text, toolbar)| {
                 let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
-                let width = crate::drawing::measure_text(text, -scale(13)).0 + scale(12) * 2;
+                let width = crate::drawing::label_width(text, scale(13)) + scale(12) * 2;
                 let selection = self.committed_selection.unwrap_or_default();
                 place_notice(
                     (width, scale(30)),
@@ -511,14 +511,20 @@ mod tests {
         state.objects.push(AnnotationObject::new(
             1,
             AnnotationKind::Rectangle {
-                rect: Rect::new(60, 100, 250, 160),
+                rect: Rect::new(150, 100, 340, 160),
                 color: RED,
                 thickness: 4,
             },
         ));
         state.composite_scene();
         assert!(count_color(&state, Rect::new(100, 90, 300, 170), RED) > 0);
-        assert_eq!(count_color(&state, Rect::new(54, 100, 66, 160), RED), 0);
+        // The toolbar, which would hide it, is on the other side.
+        let outside = Rect::new(310, 90, 350, 170);
+        let toolbar = state.toolbar.as_ref().expect("a toolbar");
+        for panel in [toolbar.tool_bounds, toolbar.action_bounds] {
+            assert!(!rects_intersect(&outside, &panel), "{panel:?}");
+        }
+        assert_eq!(count_color(&state, outside, RED), 0);
     }
 
     use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect};
@@ -1082,14 +1088,15 @@ mod tests {
         state.objects.push(AnnotationObject::new(
             1,
             AnnotationKind::Highlight {
-                points: vec![(60, 150), (200, 150)],
+                points: vec![(200, 150), (340, 150)],
                 color: [25, 196, 252, 255],
                 thickness: 5,
             },
         ));
         state.composite_scene();
-        assert_eq!(rgb_at(&state, 80, 150), dimmed_rgb());
-        assert_ne!(rgb_at(&state, 150, 150), [0, 0, 0]);
+        // Right of the selection: the toolbar is on its left.
+        assert_eq!(rgb_at(&state, 320, 150), dimmed_rgb());
+        assert_ne!(rgb_at(&state, 250, 150), [0, 0, 0]);
     }
 
     #[test]
@@ -1258,6 +1265,22 @@ mod tests {
         export.notice = Some("Copied #FEAB10".to_string());
         export.composite_export();
         assert_ne!(rgb_at(&export, probe.0, probe.1), accent);
+    }
+
+    #[test]
+    fn a_long_notice_keeps_the_air_beside_its_text() {
+        let mut state = scene();
+        state.notice =
+            Some("Text recognition is still running. Try again when it finishes.".to_string());
+        state.composite_scene();
+        let notice = state.notice_rect.expect("the notice is placed");
+        let accent = bgr(crate::theme::tokens().accent);
+        // The text starts 12 pixels from either edge; anti-aliasing reaches a little further.
+        for x in (3..10).flat_map(|inset| [notice.left + inset, notice.right - 1 - inset]) {
+            for y in notice.top + 6..notice.bottom - 6 {
+                assert_eq!(rgb_at(&state, x, y), accent, "({x}, {y}) in {notice:?}");
+            }
+        }
     }
 
     #[test]

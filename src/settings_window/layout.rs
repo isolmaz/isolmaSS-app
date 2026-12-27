@@ -1,225 +1,234 @@
 //! Where the controls of the Settings window go, in 96-DPI pixels from the top left of its content.
+//! The bounds are those of what shows; [`in_window`] adds the room for the focus ring.
 use super::*;
 
 /// Left, top, width and height.
 type Bounds = (i32, i32, i32, i32);
+/// Top and height of a row.
+type Row = (i32, i32);
 
-pub(super) const WIDTH: i32 = 480;
-pub(super) const TAB_BAR: i32 = 48;
-pub(super) const FOOTER: i32 = 60;
-/// A one-line note under a control.
-pub(super) const NOTE: i32 = 20;
-/// Fluent text box around the line width edit: the edit sits this far inside its painted frame
-/// (horizontal, vertical).
-pub(super) const EDIT_FRAME_INSET: (i32, i32) = (3, 4);
-const MARGIN: i32 = 20;
-const RIGHT: i32 = WIDTH - MARGIN;
-const FULL: i32 = RIGHT - MARGIN;
-const CONTROL_X: i32 = 170;
-/// Width of the controls and notes next to the labels.
-pub(super) const COLUMN: i32 = RIGHT - CONTROL_X;
-const ROW: i32 = 30;
-const PITCH: i32 = 36;
-/// Room between a note and what follows it.
-const NOTE_END: i32 = 4;
-/// Room below the row above that a note under the line width takes.
-const NOTE_GAP: i32 = 18;
-/// Height of a combo box together with its open list.
-const LIST: i32 = 200;
-const SWATCHES_PER_ROW: i32 = 10;
+pub(super) const WIDTH: i32 = 420;
+const LEFT: i32 = 28;
+const RIGHT: i32 = WIDTH - LEFT;
+/// Left and right edge of the rows.
+pub(super) const EDGES: (i32, i32) = (LEFT, RIGHT);
+/// Width of the rows, which the notes wrap to.
+pub(super) const TEXT: i32 = RIGHT - LEFT;
+/// Room that a drawn control has around what it shows, for its focus ring.
+pub(super) const PAD: i32 = 4;
 
-/// What the layout takes from the texts: their size in the current language, 0 for a hidden note.
+/// Top of the key caps.
+const TOP: i32 = 30;
+pub(super) const KEY_CAP: i32 = 47;
+/// From the top of the key caps to the line of text under them.
+pub(super) const CAPTION_Y: i32 = KEY_CAP + 12;
+/// Height of a line of small and of body text.
+pub(super) const SMALL_LINE: i32 = 16;
+const LINE: i32 = 20;
+/// Room above a note and above the button of the PrintScreen option.
+const NOTE_GAP: i32 = 8;
+/// Room between the shortcut with its notes and the rows.
+const SHORTCUT_END: i32 = 26;
+
+const ROW: i32 = 48;
+const MORE_ROW: i32 = 52;
+/// Height of a row that "More settings" shows.
+const OPEN_ROW: i32 = 44;
+/// Height of a combo box, a button and a switch with its label.
+pub(super) const CONTROL: i32 = 32;
+const BUTTON: i32 = 192;
+/// Width of the magnifier's combo box, and of those that "More settings" shows.
+const COMBO: i32 = 96;
+const WIDE_COMBO: i32 = 168;
+/// Width of the label before a value and a link.
+const VALUE_LABEL: i32 = 132;
+/// Room between a link and the text before it.
+const LINK_GAP: i32 = 12;
+
+/// Room between the rows and the version, and between the version and the progress of a check.
+const VERSION_GAP: i32 = 6;
+const PROGRESS: i32 = 8;
+const BOTTOM: i32 = 20;
+
+/// The rows that "More settings" shows: a label with a combo box, or a switch.
+pub(super) const OPEN_ROWS: [(Option<i32>, i32); 8] = [
+    (Some(ID_LABEL_FORMAT), ID_FORMAT),
+    (Some(ID_LABEL_QUALITY), ID_QUALITY),
+    (None, ID_CLOSE_AFTER_ACTION),
+    (None, ID_NOTIFY_AFTER_SAVE),
+    (None, ID_WINDOW_SNAP),
+    (Some(ID_LABEL_THEME), ID_THEME),
+    (Some(ID_LABEL_LANGUAGE), ID_LANGUAGE),
+    (None, ID_CHECK_UPDATES),
+];
+
+/// What the layout depends on.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Measured {
-    pub tabs: [i32; TAB_COUNT],
+    /// Heights of the notes under the shortcut, 0 while there is none.
     pub hotkey_note: i32,
     pub print_screen_note: i32,
-    pub language_note: i32,
+    /// Height of the version with the update status.
+    pub version: i32,
+    /// Widths of the texts of the links.
+    pub folder_link: i32,
+    pub cloud_link: i32,
+    pub check_link: i32,
+    /// Whether "More settings" is open.
+    pub open: bool,
+    /// Whether the format is JPEG, which has a quality.
+    pub jpeg: bool,
+    /// Whether an update is being looked for or downloaded.
+    pub busy: bool,
 }
 
 pub(super) struct Layout {
+    /// The controls that show.
     pub controls: Vec<(i32, Bounds)>,
-    /// Height of the content with the footer.
+    /// The lines between the rows.
+    pub lines: Vec<i32>,
+    /// Height of the content.
     pub height: i32,
 }
 
-fn label(id: i32, y: i32) -> (i32, Bounds) {
-    (id, (MARGIN, y + 6, CONTROL_X - MARGIN - 8, 20))
+/// The width of the text before a link whose text has the width `link`.
+pub(super) const fn before_link(link: i32) -> i32 {
+    TEXT - link - LINK_GAP
 }
 
-/// Height of a note of `height` with the room after it; nothing while it is hidden.
-fn note_room(height: i32) -> i32 {
-    if height == 0 { 0 } else { height + NOTE_END }
+/// Whether the window draws the control `id` itself, with [`PAD`] around what it shows.
+fn is_drawn(id: i32) -> bool {
+    LINK_IDS.contains(&id) || TOGGLES.contains(&id) || matches!(id, ID_MORE | ID_PRINT_SCREEN)
 }
 
-/// Height of the shortcut row with the notes and the button under it, up to the next row.
-fn shortcut_rows(hotkey_note: i32, print_screen_note: i32) -> i32 {
-    let button = if print_screen_note == 0 { 0 } else { PITCH };
-    (ROW + note_room(hotkey_note) + note_room(print_screen_note) + button).max(PITCH)
+/// The bounds of the control `id` in device pixels. The room around a drawn control is scaled by
+/// itself, as `style` takes it off again: what shows then has the place of a label with the same
+/// `bounds` at every scale.
+pub(super) fn in_window(id: i32, bounds: Bounds, dpi: u32) -> Bounds {
+    let (x, y, width, height) = bounds;
+    let room = if is_drawn(id) { scale(PAD, dpi) } else { 0 };
+    (
+        scale(x, dpi) - room,
+        scale(y, dpi) - room,
+        scale(width, dpi) + 2 * room,
+        scale(height, dpi) + 2 * room,
+    )
+}
+
+/// The top of something of this `height` in the middle of the row.
+fn middle((top, row): Row, height: i32) -> i32 {
+    top + (row - height) / 2
+}
+
+/// The label is as high as the combo box, so that rounding moves both texts alike.
+fn labelled_combo([label, combo]: [i32; 2], row: Row, width: i32) -> [(i32, Bounds); 2] {
+    let top = middle(row, CONTROL);
+    [
+        (label, (LEFT, top, TEXT - width - PAD, CONTROL)),
+        (combo, (RIGHT - width, top, width, CONTROL)),
+    ]
+}
+
+fn switch(id: i32, row: Row) -> (i32, Bounds) {
+    (id, (LEFT, middle(row, CONTROL), TEXT, CONTROL))
+}
+
+/// A label, a value at the right and the link after it, whose text has the width `text`.
+fn linked([label, value, link]: [i32; 3], row: Row, text: i32) -> [(i32, Bounds); 3] {
+    let top = middle(row, LINE);
+    let value_x = LEFT + VALUE_LABEL;
+    let value_width = before_link(text) - VALUE_LABEL;
+    [
+        (label, (LEFT, top, VALUE_LABEL, LINE)),
+        (value, (value_x, top, value_width, LINE)),
+        (link, (RIGHT - text, top, text, LINE)),
+    ]
 }
 
 pub(super) fn arrange(measured: &Measured) -> Layout {
-    let mut controls = Vec::with_capacity(ALL_CONTROLS.len() + PALETTE.len() + 2);
+    let mut controls = Vec::with_capacity(ALL_CONTROLS.len());
+    let mut lines = Vec::new();
 
-    // Selector bar: content-width tabs.
-    let mut x = MARGIN - 10;
-    for (id, width) in (ID_TAB_FIRST..).zip(measured.tabs) {
-        controls.push((id, (x, 6, width, 40)));
-        x += width;
+    let shortcut_height = CAPTION_Y + SMALL_LINE;
+    controls.push((ID_HOTKEY_RECORD, (LEFT, TOP, TEXT, shortcut_height)));
+    let mut y = TOP + shortcut_height;
+    for (id, height) in [
+        (ID_HOTKEY_NOTE, measured.hotkey_note),
+        (ID_PRINT_SCREEN_NOTE, measured.print_screen_note),
+    ] {
+        if height > 0 {
+            controls.push((id, (LEFT, y + NOTE_GAP, TEXT, height)));
+            y += NOTE_GAP + height;
+        }
     }
-    let top = TAB_BAR + 16;
-    let mut bottom = top;
-
-    // General
-    let mut y = top;
-    let hotkey_note = y + ROW;
-    let print_screen_note = hotkey_note + note_room(measured.hotkey_note);
-    controls.extend([
-        label(ID_LABEL_HOTKEY, y),
-        (ID_HOTKEY_RECORD, (CONTROL_X, y, COLUMN, ROW)),
-        (
-            ID_HOTKEY_NOTE,
-            (CONTROL_X, hotkey_note, COLUMN, measured.hotkey_note),
-        ),
-        (
-            ID_PRINT_SCREEN_NOTE,
-            (
-                CONTROL_X,
-                print_screen_note,
-                COLUMN,
-                measured.print_screen_note,
-            ),
-        ),
-    ]);
     if measured.print_screen_note > 0 {
-        let button = print_screen_note + note_room(measured.print_screen_note);
-        controls.push((ID_PRINT_SCREEN, (CONTROL_X, button, 190, ROW)));
+        let button = ((WIDTH - BUTTON) / 2, y + NOTE_GAP, BUTTON, CONTROL);
+        controls.push((ID_PRINT_SCREEN, button));
+        y += NOTE_GAP + CONTROL;
     }
-    let shortcut = shortcut_rows(measured.hotkey_note, measured.print_screen_note);
-    // The window always has the room that one line of the shortcut note needs, so showing it does
-    // not resize the dialog.
-    let reserved =
-        shortcut_rows(measured.hotkey_note.max(NOTE), measured.print_screen_note) - shortcut;
-    y += shortcut;
-    controls.extend([
-        label(ID_LABEL_DELAY, y),
-        (ID_DELAY, (CONTROL_X, y, 150, LIST)),
-    ]);
-    y += PITCH;
-    controls.extend([
-        label(ID_LABEL_THEME, y),
-        (ID_THEME, (CONTROL_X, y, 150, LIST)),
-    ]);
-    y += PITCH;
-    controls.extend([
-        label(ID_LABEL_LANGUAGE, y),
-        (ID_LANGUAGE, (CONTROL_X, y, 150, LIST)),
-        (
-            ID_LANGUAGE_NOTE,
-            (CONTROL_X, y + ROW, COLUMN, measured.language_note),
-        ),
-    ]);
-    y += ROW + measured.language_note + 8;
-    controls.push((ID_START_WITH_WINDOWS, (MARGIN, y, FULL, ROW)));
-    y += PITCH;
-    controls.push((ID_NOTIFY_AFTER_SAVE, (MARGIN, y, FULL, ROW)));
-    bottom = bottom.max(y + PITCH + reserved);
+    y += SHORTCUT_END;
 
-    // Saving
-    let mut y = top;
-    controls.extend([
-        label(ID_LABEL_FOLDER, y),
-        (ID_FOLDER_LABEL, (CONTROL_X, y + 6, COLUMN - 96, 20)),
-        (ID_BROWSE, (RIGHT - 88, y, 88, ROW)),
-    ]);
-    y += PITCH;
-    controls.extend([
-        label(ID_LABEL_FORMAT, y),
-        (ID_FORMAT, (CONTROL_X, y, 150, LIST)),
-    ]);
-    y += PITCH;
-    controls.extend([
-        label(ID_LABEL_QUALITY, y),
-        (ID_QUALITY, (CONTROL_X, y, 150, LIST)),
-    ]);
-    y += PITCH;
-    controls.push((ID_SAVE_COPIES, (MARGIN, y, FULL, ROW)));
-    bottom = bottom.max(y + PITCH);
+    let rows = [0, 1, 2, 3, 4].map(|index| (y + index * ROW, ROW));
+    let [folder, magnifier, save_copies, start, cloud] = rows;
+    controls.extend(linked(
+        [ID_LABEL_FOLDER, ID_FOLDER_LABEL, ID_BROWSE],
+        folder,
+        measured.folder_link,
+    ));
+    controls.extend(labelled_combo(
+        [ID_LABEL_MAGNIFIER, ID_MAGNIFIER],
+        magnifier,
+        COMBO,
+    ));
+    controls.push(switch(ID_SAVE_COPIES, save_copies));
+    controls.push(switch(ID_START_WITH_WINDOWS, start));
+    controls.extend(linked(
+        [ID_LABEL_CLOUD, ID_CLOUD_STATUS, ID_OPEN_CLOUD],
+        cloud,
+        measured.cloud_link,
+    ));
+    // Each row has its line as its last pixel.
+    lines.extend(rows.map(|(top, height)| top + height - 1));
+    y += ROW * rows.len() as i32;
 
-    // Editor
-    let mut y = top;
-    controls.extend([
-        (ID_LABEL_COLOR, (MARGIN, y + 6, FULL - 100, 20)),
-        (ID_COLOR_CUSTOM, (RIGHT - 92, y, 92, ROW)),
-    ]);
-    y += PITCH;
-    let cell = FULL / SWATCHES_PER_ROW;
-    for index in 0..PALETTE.len() as i32 {
-        let left = MARGIN + index % SWATCHES_PER_ROW * cell;
-        let swatch_top = y + index / SWATCHES_PER_ROW * swatch::HEIGHT;
-        controls.push((
-            ID_COLOR_FIRST + index,
-            (left, swatch_top, cell, swatch::HEIGHT),
-        ));
+    // With the room for its focus ring it fills the row.
+    controls.push((ID_MORE, (LEFT, y + PAD, TEXT, MORE_ROW - 2 * PAD)));
+    y += MORE_ROW;
+    if measured.open {
+        let shown = OPEN_ROWS
+            .into_iter()
+            .filter(|(_, id)| *id != ID_QUALITY || measured.jpeg);
+        for (index, (label, id)) in shown.enumerate() {
+            if index > 0 {
+                lines.push(y - 1);
+            }
+            let row = (y, OPEN_ROW);
+            match label {
+                Some(label) => controls.extend(labelled_combo([label, id], row, WIDE_COMBO)),
+                None => controls.push(switch(id, row)),
+            }
+            y += OPEN_ROW;
+        }
     }
-    y += 2 * swatch::HEIGHT + 10;
-    // The edit sits inside the 40 × 28 text box painted around it.
-    let (inset_x, inset_y) = EDIT_FRAME_INSET;
+
+    y += VERSION_GAP;
+    let check = measured.check_link;
     controls.extend([
-        label(ID_LABEL_THICKNESS, y),
-        (ID_THICKNESS_SLIDER, (CONTROL_X - 6, y, COLUMN - 64, ROW)),
         (
-            ID_THICKNESS_EDIT,
-            (
-                RIGHT - 62 + inset_x,
-                y + 1 + inset_y,
-                40 - 2 * inset_x,
-                28 - 2 * inset_y,
-            ),
+            ID_UPDATE_STATUS,
+            (LEFT, y, before_link(check), measured.version),
         ),
-        (ID_LABEL_PX, (RIGHT - 18, y + 6, 18, 20)),
-        (ID_THICKNESS_NOTE, (CONTROL_X, y + ROW, COLUMN, NOTE)),
+        (ID_CHECK_UPDATE, (RIGHT - check, y, check, SMALL_LINE)),
     ]);
-    y += PITCH + 4 + NOTE_GAP;
-    controls.push((ID_WINDOW_SNAP, (MARGIN, y, FULL, ROW)));
-    y += PITCH;
-    controls.push((ID_CLOSE_AFTER_ACTION, (MARGIN, y, FULL, ROW)));
-    bottom = bottom.max(y + PITCH);
-
-    // Sharing
-    let mut y = top;
-    controls.push((ID_CLOUD_NOTE, (MARGIN, y, FULL, 60)));
-    y += 70;
-    controls.extend([
-        (ID_CLOUD_STATUS, (MARGIN, y + 6, FULL - 190, 20)),
-        (ID_OPEN_CLOUD, (RIGHT - 180, y, 180, ROW)),
-    ]);
-    bottom = bottom.max(y + PITCH);
-
-    // Updates
-    let mut y = top;
-    controls.push((ID_CHECK_UPDATES, (MARGIN, y, FULL, ROW)));
-    y += PITCH + 4;
-    controls.extend([
-        (ID_VERSION, (MARGIN, y + 6, FULL - 140, 20)),
-        (ID_CHECK_UPDATE, (RIGHT - 128, y, 128, ROW)),
-    ]);
-    y += PITCH;
-    controls.extend([
-        (ID_UPDATE_STATUS, (MARGIN, y, FULL, 40)),
-        (ID_UPDATE_PROGRESS, (MARGIN, y + 44, FULL, 8)),
-    ]);
-    bottom = bottom.max(y + 56);
-
-    let footer = bottom + 8;
-    let y = footer + (FOOTER - ROW - 2) / 2;
-    // Primary action first, as in Windows 11 dialogs.
-    controls.extend([
-        (ID_SAVE, (RIGHT - 196, y, 96, ROW + 2)),
-        (ID_CANCEL, (RIGHT - 92, y, 92, ROW + 2)),
-    ]);
+    y += measured.version;
+    if measured.busy {
+        let progress = (LEFT, y + VERSION_GAP, TEXT, PROGRESS);
+        controls.push((ID_UPDATE_PROGRESS, progress));
+    }
     Layout {
         controls,
-        height: footer + FOOTER,
+        lines,
+        height: y + BOTTOM,
     }
 }
 
@@ -227,33 +236,61 @@ pub(super) fn arrange(measured: &Measured) -> Layout {
 mod tests {
     use super::*;
 
-    /// The heights of the shortcut note and of the PrintScreen note, hidden to several lines.
-    const NOTES: [(i32, i32); 6] = [
-        (0, 0),
-        (NOTE, 0),
-        (4 * NOTE, 0),
-        (0, 3 * NOTE),
-        (NOTE, 3 * NOTE),
-        (4 * NOTE, 3 * NOTE),
-    ];
+    /// What the window looks like when it opens and nothing is wrong.
+    const PLAIN: Measured = Measured {
+        hotkey_note: 0,
+        print_screen_note: 0,
+        version: SMALL_LINE,
+        folder_link: 48,
+        cloud_link: 36,
+        check_link: 42,
+        open: false,
+        jpeg: false,
+        busy: false,
+    };
+    /// Everything that can show does.
+    const FULL: Measured = Measured {
+        hotkey_note: 2 * SMALL_LINE,
+        print_screen_note: 3 * SMALL_LINE,
+        version: 3 * SMALL_LINE,
+        open: true,
+        jpeg: true,
+        busy: true,
+        ..PLAIN
+    };
 
-    fn with_notes((hotkey_note, print_screen_note): (i32, i32)) -> Layout {
-        arrange(&Measured {
-            tabs: [74, 70, 64, 72, 78],
-            hotkey_note,
-            print_screen_note,
-            language_note: 2 * NOTE,
-        })
+    /// Every mix of what comes and goes, from hidden to several lines, with its layout.
+    fn mixes() -> Vec<(Measured, Layout)> {
+        let mut mixes = Vec::new();
+        for hotkey_note in [0, SMALL_LINE, 5 * SMALL_LINE] {
+            for print_screen_note in [0, 3 * SMALL_LINE] {
+                for version in [SMALL_LINE, 3 * SMALL_LINE] {
+                    for flags in 0..8 {
+                        let measured = Measured {
+                            hotkey_note,
+                            print_screen_note,
+                            version,
+                            open: flags & 1 != 0,
+                            jpeg: flags & 2 != 0,
+                            busy: flags & 4 != 0,
+                            ..PLAIN
+                        };
+                        mixes.push((measured, arrange(&measured)));
+                    }
+                }
+            }
+        }
+        mixes
     }
 
-    /// The bounds of a control while no list is open.
+    fn place(layout: &Layout, id: i32) -> Option<Bounds> {
+        let placed = layout.controls.iter().find(|(placed, _)| *placed == id);
+        placed.map(|(_, bounds)| *bounds)
+    }
+
+    #[track_caller]
     fn bounds(layout: &Layout, id: i32) -> Bounds {
-        let (_, (x, y, width, height)) = layout
-            .controls
-            .iter()
-            .find(|(placed, _)| *placed == id)
-            .expect("the control is placed");
-        (*x, *y, *width, if *height == LIST { ROW } else { *height })
+        place(layout, id).expect("the control shows")
     }
 
     fn overlap(a: Bounds, b: Bounds) -> bool {
@@ -262,86 +299,197 @@ mod tests {
 
     #[test]
     fn every_control_of_the_window_has_one_place() {
-        let mut expected: Vec<i32> = ALL_CONTROLS
-            .iter()
-            .copied()
-            .chain(ID_COLOR_FIRST..=ID_COLOR_LAST)
-            .chain([ID_THICKNESS_SLIDER, ID_UPDATE_PROGRESS])
-            .collect();
-        let layout = with_notes((NOTE, NOTE));
-        let mut placed: Vec<i32> = layout.controls.iter().map(|(id, _)| *id).collect();
+        let mut expected = ALL_CONTROLS.to_vec();
+        let mut placed: Vec<i32> = arrange(&FULL).controls.iter().map(|(id, _)| *id).collect();
         expected.sort_unstable();
         placed.sort_unstable();
         assert_eq!(placed, expected);
     }
 
     #[test]
-    fn no_control_overlaps_another_one_that_shows_at_the_same_time() {
-        for notes in NOTES {
-            let layout = with_notes(notes);
-            let ids: Vec<i32> = layout.controls.iter().map(|(id, _)| *id).collect();
-            for (index, &a) in ids.iter().enumerate() {
-                for &b in &ids[index + 1..] {
-                    let together = match (tab_of(a), tab_of(b)) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => true,
-                    };
-                    assert!(
-                        !together || !overlap(bounds(&layout, a), bounds(&layout, b)),
-                        "{a} and {b} with notes {notes:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn scrolling_to_the_end_of_the_content_shows_save_and_cancel() {
-        for notes in NOTES {
-            let layout = with_notes(notes);
-            let footer = layout.height - FOOTER;
-            for &(id, _) in &layout.controls {
-                let (x, y, width, height) = bounds(&layout, id);
-                assert!(x >= 0 && x + width <= WIDTH, "{id} is not cut off");
-                if in_footer(id) {
-                    assert!(y > footer && y + height < layout.height, "{id}");
-                } else {
-                    assert!(y >= 0 && y + height <= footer, "{id} with {notes:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn one_line_of_the_shortcut_note_does_not_resize_the_window() {
-        for print_screen_note in [0, 3 * NOTE] {
-            let height = |hotkey_note| with_notes((hotkey_note, print_screen_note)).height;
-            assert_eq!(height(NOTE), height(0));
-            assert_eq!(height(3 * NOTE), height(0) + 2 * NOTE);
-        }
-    }
-
-    #[test]
-    fn the_notes_follow_the_shortcut_and_push_the_next_row_down() {
-        let plain = with_notes((0, 0));
-        let row = bounds(&plain, ID_HOTKEY_RECORD).1;
-        assert_eq!(bounds(&plain, ID_DELAY).1, row + PITCH);
-        assert!(
-            plain.controls.iter().all(|(id, _)| *id != ID_PRINT_SCREEN),
-            "the button belongs to its note"
-        );
-
-        let explained = with_notes((NOTE, 3 * NOTE));
-        let top = |id| bounds(&explained, id).1;
-        let order = [
-            ID_HOTKEY_RECORD,
-            ID_HOTKEY_NOTE,
-            ID_PRINT_SCREEN_NOTE,
-            ID_PRINT_SCREEN,
-            ID_DELAY,
+    fn the_window_opens_as_in_the_design() {
+        let layout = arrange(&PLAIN);
+        let expected = [
+            // Key caps of 47 at 30, 12 below them a line of 16.
+            (ID_HOTKEY_RECORD, (28, 30, 364, 75)),
+            // Rows of 48 from 131.
+            (ID_LABEL_FOLDER, (28, 145, 132, 20)),
+            (ID_FOLDER_LABEL, (160, 145, 172, 20)),
+            (ID_BROWSE, (344, 145, 48, 20)),
+            (ID_LABEL_MAGNIFIER, (28, 187, 264, 32)),
+            (ID_MAGNIFIER, (296, 187, 96, 32)),
+            (ID_SAVE_COPIES, (28, 235, 364, 32)),
+            (ID_START_WITH_WINDOWS, (28, 283, 364, 32)),
+            (ID_LABEL_CLOUD, (28, 337, 132, 20)),
+            (ID_CLOUD_STATUS, (160, 337, 184, 20)),
+            (ID_OPEN_CLOUD, (356, 337, 36, 20)),
+            // A row of 52 from 371, then the version.
+            (ID_MORE, (28, 375, 364, 44)),
+            (ID_UPDATE_STATUS, (28, 429, 310, 16)),
+            (ID_CHECK_UPDATE, (350, 429, 42, 16)),
         ];
-        assert!(order.is_sorted_by_key(|id| top(*id)));
-        assert_eq!(top(ID_HOTKEY_NOTE), row + ROW, "right under the button");
-        assert_eq!(top(ID_DELAY), top(ID_PRINT_SCREEN) + PITCH);
+        for (id, expected) in expected {
+            assert_eq!(bounds(&layout, id), expected, "{id}");
+        }
+        assert_eq!(layout.controls.len(), expected.len(), "nothing else shows");
+        let more = in_window(ID_MORE, bounds(&layout, ID_MORE), 96);
+        assert_eq!(more, (24, 371, 372, 52), "all of the row reacts to a click");
+        assert_eq!(layout.lines, [178, 226, 274, 322, 370]);
+        assert_eq!(layout.height, 465);
+    }
+
+    #[test]
+    fn more_settings_adds_rows_of_44_and_moves_only_the_version() {
+        let expected = [
+            ID_FORMAT,
+            ID_QUALITY,
+            ID_CLOSE_AFTER_ACTION,
+            ID_NOTIFY_AFTER_SAVE,
+            ID_WINDOW_SNAP,
+            ID_THEME,
+            ID_LANGUAGE,
+            ID_CHECK_UPDATES,
+        ];
+        let closed = arrange(&PLAIN);
+        for jpeg in [false, true] {
+            let open = arrange(&Measured {
+                open: true,
+                jpeg,
+                ..PLAIN
+            });
+            let rows: Vec<i32> = expected
+                .into_iter()
+                .filter(|id| *id != ID_QUALITY || jpeg)
+                .collect();
+            for (index, id) in rows.iter().enumerate() {
+                assert_eq!(place(&closed, *id), None);
+                let (_, y, _, height) = bounds(&open, *id);
+                // From the end of the row "More settings".
+                let row = 423 + 44 * index as i32;
+                assert_eq!(2 * y + height, 2 * row + 44, "{id} is in the middle");
+            }
+            assert_eq!(place(&open, ID_QUALITY).is_some(), jpeg);
+            assert_eq!(place(&open, ID_LABEL_QUALITY).is_some(), jpeg);
+
+            let added = 44 * rows.len() as i32;
+            assert_eq!(open.height, closed.height + added);
+            for &(id, (x, y, width, height)) in &closed.controls {
+                let moved = if matches!(id, ID_UPDATE_STATUS | ID_CHECK_UPDATE) {
+                    added
+                } else {
+                    0
+                };
+                assert_eq!(bounds(&open, id), (x, y + moved, width, height), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_control_overlaps_another_one_or_is_crossed_by_a_line() {
+        for (measured, layout) in mixes() {
+            for (index, &(a, bounds)) in layout.controls.iter().enumerate() {
+                let place = in_window(a, bounds, 96);
+                for &(b, other) in &layout.controls[index + 1..] {
+                    let other = in_window(b, other, 96);
+                    assert!(!overlap(place, other), "{a} and {b} with {measured:?}");
+                }
+                let (_, y, _, height) = place;
+                for line in &layout.lines {
+                    assert!(!(y..y + height).contains(line), "{a} with {measured:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_shows_all_of_every_control_between_its_margins() {
+        for (measured, layout) in mixes() {
+            for &(id, bounds) in &layout.controls {
+                let (x, _, width, _) = bounds;
+                assert!(x >= 28 && x + width <= 392, "{id} with {measured:?}");
+                let (_, y, _, height) = in_window(id, bounds, 96);
+                assert!(width > 0 && height > 0 && y > 0, "{id} with {measured:?}");
+                assert!(y + height <= layout.height - 6, "{id} with {measured:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_and_what_shows_beside_it_have_the_same_height_and_top_at_every_scale() {
+        let layout = arrange(&Measured {
+            open: true,
+            jpeg: true,
+            ..PLAIN
+        });
+        for dpi in 96..=288 {
+            let shown = |id| {
+                let (_, y, _, height) = in_window(id, bounds(&layout, id), dpi);
+                // What `style` takes off a control that it draws.
+                let room = if is_drawn(id) { scale(PAD, dpi) } else { 0 };
+                (y + room, height - 2 * room)
+            };
+            for (label, control) in [
+                (ID_LABEL_FOLDER, ID_BROWSE),
+                (ID_FOLDER_LABEL, ID_BROWSE),
+                (ID_LABEL_MAGNIFIER, ID_MAGNIFIER),
+                (ID_LABEL_CLOUD, ID_OPEN_CLOUD),
+                (ID_CLOUD_STATUS, ID_OPEN_CLOUD),
+                (ID_LABEL_FORMAT, ID_FORMAT),
+                (ID_LABEL_QUALITY, ID_QUALITY),
+                (ID_LABEL_THEME, ID_THEME),
+                (ID_LABEL_LANGUAGE, ID_LANGUAGE),
+                (ID_UPDATE_STATUS, ID_CHECK_UPDATE),
+            ] {
+                assert_eq!(shown(label), shown(control), "{label} at {dpi} DPI");
+            }
+        }
+    }
+
+    #[test]
+    fn the_notes_stand_under_the_shortcut_and_push_the_rest_down() {
+        let plain = arrange(&PLAIN);
+        for (hotkey_note, print_screen_note, expected) in [
+            (16, 0, 8 + 16),
+            (48, 0, 8 + 48),
+            // The option of Windows comes with a button of 32.
+            (0, 48, 8 + 48 + 8 + 32),
+            (16, 48, 8 + 16 + 8 + 48 + 8 + 32),
+        ] {
+            let layout = arrange(&Measured {
+                hotkey_note,
+                print_screen_note,
+                ..PLAIN
+            });
+            assert_eq!(layout.height, plain.height + expected);
+            for &(id, (_, y, ..)) in &plain.controls {
+                let moved = if id == ID_HOTKEY_RECORD { 0 } else { expected };
+                assert_eq!(bounds(&layout, id).1, y + moved, "{id}");
+            }
+            let order: Vec<i32> = layout.controls.iter().map(|(id, _)| *id).collect();
+            let shown = |id| order.contains(&id);
+            assert_eq!(shown(ID_HOTKEY_NOTE), hotkey_note > 0);
+            assert_eq!(shown(ID_PRINT_SCREEN_NOTE), print_screen_note > 0);
+            assert_eq!(shown(ID_PRINT_SCREEN), print_screen_note > 0);
+            let top = |id| bounds(&layout, id).1;
+            let above_the_rows = order.iter().take_while(|id| **id != ID_LABEL_FOLDER);
+            assert!(above_the_rows.is_sorted_by_key(|id| top(*id)));
+        }
+    }
+
+    #[test]
+    fn the_progress_shows_under_the_version_without_resizing_the_window() {
+        for version in [SMALL_LINE, 3 * SMALL_LINE] {
+            let idle = arrange(&Measured { version, ..PLAIN });
+            let busy = arrange(&Measured {
+                version,
+                busy: true,
+                ..PLAIN
+            });
+            assert_eq!(place(&idle, ID_UPDATE_PROGRESS), None);
+            let (_, status, _, height) = bounds(&busy, ID_UPDATE_STATUS);
+            assert_eq!(height, version, "all lines of the status show");
+            assert_eq!(bounds(&busy, ID_UPDATE_PROGRESS).1, status + height + 6);
+            assert_eq!(busy.height, idle.height);
+        }
     }
 }

@@ -464,7 +464,7 @@ impl Card {
             notes.extend(self.warning.text());
             if self.worker_update {
                 notes.push(
-                    crate::i18n::t("Worker update available · Settings › Sharing").to_string(),
+                    crate::i18n::t("Worker update available · Settings › Manage").to_string(),
                 );
             }
         }
@@ -883,7 +883,7 @@ mod tests {
             done,
             [
                 "Near or at a limit: uploads, storage",
-                "Worker update available · Settings › Sharing",
+                "Worker update available · Settings › Manage",
             ]
         );
         assert_eq!(card.auto_close_ms(), Some(DONE_MS), "it stays a quiet hint");

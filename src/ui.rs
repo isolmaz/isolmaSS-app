@@ -178,7 +178,7 @@ pub enum WindowKind {
 }
 
 /// Whether `window` is a native control of the class `name`.
-fn is_class(window: HWND, name: &str) -> bool {
+pub fn is_class(window: HWND, name: &str) -> bool {
     let mut class = [0u16; 16];
     let length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
     String::from_utf16_lossy(&class[..length]).eq_ignore_ascii_case(name)
@@ -269,8 +269,7 @@ pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
         if msg.message == WM_SETTINGCHANGE {
             crate::theme::invalidate_theme_cache();
         }
-        if kind == WindowKind::Settings && crate::settings_window::handle_key_recording(hwnd, &msg)
-        {
+        if kind == WindowKind::Settings && crate::settings_window::handle_key(hwnd, &msg) {
             continue;
         }
         // Escape closes an open combo-box list first, like a native dialog.
@@ -284,12 +283,14 @@ pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
             }
             continue;
         }
-        // The property-sheet shortcuts change tabs; IsDialogMessage would turn
-        // Ctrl+Tab into plain focus navigation.
         if dialog && msg.message == WM_KEYDOWN && !combo_dropped(msg.hwnd) {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
             let held = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
-            if let Some(step) = tab_step(msg.wParam.0 as u32, held(VK_CONTROL.0), held(VK_SHIFT.0))
+            // The property-sheet shortcuts change tabs; IsDialogMessage would turn
+            // Ctrl+Tab into plain focus navigation.
+            if kind == WindowKind::CloudSettings
+                && let Some(step) =
+                    tab_step(msg.wParam.0 as u32, held(VK_CONTROL.0), held(VK_SHIFT.0))
             {
                 unsafe {
                     PostMessageW(hwnd, WM_SWITCH_TAB, WPARAM(step as usize), LPARAM(0))?;

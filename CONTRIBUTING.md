@@ -6,7 +6,7 @@ Bug reports and pull requests are welcome.
 
 - **Never attach real screenshots, Worker URLs, keys, `cloud-credentials.bin` or logs with private paths.** Use a demo window or crop.
 - Security problems go privately to the address in [SECURITY.md](SECURITY.md), not to an issue.
-- Include the version (Settings › Updates), Windows version, display scaling and monitor layout.
+- Include the version (at the bottom of Settings), Windows version, display scaling and monitor layout.
 
 ## Pull requests
 

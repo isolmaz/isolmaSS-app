@@ -77,7 +77,7 @@ impl Offer {
                 "The link and the image are deleted then, or earlier when newer images push it out.",
             ),
             Self::WorkerTooOld => crate::i18n::t(
-                "Your Worker is too old for an expiry of its own. Choose Update Worker in Settings › Sharing › Manage connection.",
+                "Your Worker is too old for an expiry of its own. Choose Update Worker in Settings › Manage.",
             ),
             Self::Unanswered => {
                 crate::i18n::t("Your Worker did not answer, so only the usual expiry is available.")

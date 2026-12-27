@@ -4,11 +4,12 @@
 //! amber (with its ink).
 //!
 //! The light/dark choice follows Windows unless the user picks one. A Windows
-//! contrast theme replaces both with its own colors. These system settings and
-//! the text size are read once and cached until [`invalidate_theme_cache`] runs
-//! (window procs call it from `WM_SETTINGCHANGE`).
+//! contrast theme replaces both with its own colors. These system settings, the
+//! Windows accent color and the text size are read once and cached until
+//! [`invalidate_theme_cache`] runs (window procs call it from `WM_SETTINGCHANGE`).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
 
 /// Current system theme, derived from `AppsUseLightTheme`.
@@ -226,7 +227,7 @@ pub struct Tokens {
 }
 
 /// Converts `#RRGGBB` to the GDI `0x00BBGGRR` layout.
-const fn rgb(hex: u32) -> COLORREF {
+pub(crate) const fn rgb(hex: u32) -> COLORREF {
     COLORREF(((hex & 0xff) << 16) | (hex & 0xff00) | ((hex >> 16) & 0xff))
 }
 
@@ -383,7 +384,7 @@ pub const fn tokens_for(theme: Theme) -> Tokens {
 // ---------------------------------------------------------------------------
 
 /// Whether a Windows contrast theme is on.
-fn high_contrast() -> bool {
+pub fn high_contrast() -> bool {
     match CONTRAST.load(Ordering::Acquire) {
         1 => false,
         2 => true,
@@ -461,7 +462,7 @@ fn luminance(color: COLORREF) -> f64 {
 }
 
 /// WCAG contrast ratio between two colors, from 1 to 21.
-fn contrast(a: COLORREF, b: COLORREF) -> f64 {
+pub(crate) fn contrast(a: COLORREF, b: COLORREF) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -496,6 +497,64 @@ fn contrast_tokens(colors: &SystemColors) -> Tokens {
         selection_text: colors.highlight_text,
         critical: colors.window_text,
         focus_inner: colors.window,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accent color (Windows Settings › Personalization).
+// ---------------------------------------------------------------------------
+
+/// Where Windows keeps its accent color, under `HKEY_CURRENT_USER`.
+const ACCENT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
+// Cached accent color for the light and the dark theme.
+static ACCENT: Mutex<Option<[COLORREF; 2]>> = Mutex::new(None);
+
+/// The accent color for the light and the dark theme from the `AccentPalette` under `subkey`: eight
+/// RGBA shades from light to dark. A shade that is missing is the one of an unchanged Windows.
+fn accent_shades(subkey: &str) -> [COLORREF; 2] {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+    let subkey = windows::core::HSTRING::from(subkey);
+    let mut palette = [0u8; 32];
+    let mut size = palette.len() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            windows::core::w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(palette.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    let known = if status.0 == 0 { size as usize } else { 0 };
+    let shade = |index: usize, default| match palette[..known].get(index * 4..index * 4 + 3) {
+        Some(&[red, green, blue]) => COLORREF(u32::from_le_bytes([red, green, blue, 0])),
+        _ => default,
+    };
+    [shade(4, rgb(0x0067C0)), shade(1, rgb(0x4CC2FF))]
+}
+
+/// The `usual` color for text on `fill`, or the `other` one where nobody could read it.
+fn ink_on(fill: COLORREF, usual: COLORREF, other: COLORREF) -> COLORREF {
+    if contrast(usual, fill) >= TEXT_CONTRAST {
+        usual
+    } else {
+        other
+    }
+}
+
+/// The accent color that the user chose in Windows, in the shade for this theme, and the color of
+/// text on it.
+pub fn accent() -> (COLORREF, COLORREF) {
+    let [light, dark] = *ACCENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(|| accent_shades(ACCENT_KEY));
+    let (white, black) = (rgb(0xFFFFFF), rgb(0x000000));
+    match theme() {
+        Theme::Light => (light, ink_on(light, white, black)),
+        Theme::Dark => (dark, ink_on(dark, black, white)),
     }
 }
 
@@ -669,6 +728,7 @@ pub fn invalidate_theme_cache() {
     THEME.store(0, Ordering::Release);
     CONTRAST.store(0, Ordering::Release);
     TEXT_SCALE.store(0, Ordering::Release);
+    *ACCENT.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 // ---------------------------------------------------------------------------
@@ -818,9 +878,7 @@ unsafe extern "system" fn theme_child(
     let dark = dark.0 != 0;
     if matches!(name.as_str(), "edit" | "combobox") {
         apply_control_theme(child, dark, true);
-    } else if matches!(name.as_str(), "listbox" | "combolbox" | "msctls_trackbar32")
-        || name.starts_with("isolmass_")
-    {
+    } else if matches!(name.as_str(), "listbox" | "combolbox") || name.starts_with("isolmass_") {
         // Our own containers carry WS_VSCROLL/WS_HSCROLL bars.
         apply_control_theme(child, dark, false);
     }

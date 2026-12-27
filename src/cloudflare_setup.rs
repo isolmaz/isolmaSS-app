@@ -1332,11 +1332,11 @@ fn classify_refused_upload(
 pub fn worker_failure_message(failure: WorkerFailure, reset: impl FnOnce() -> String) -> String {
     match failure {
         WorkerFailure::Reconnect => crate::i18n::t(
-            "This computer's key no longer matches your Worker. Choose Repair connection in Settings › Sharing › Manage connection.",
+            "This computer's key no longer matches your Worker. Choose Repair connection in Settings › Manage.",
         )
         .to_string(),
         WorkerFailure::TooLarge(bytes) => crate::i18n::tf(
-            "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › Saving or raise the limit in Cloudflare › Limits.",
+            "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › More settings or raise the limit in Cloudflare › Limits.",
             &[&megabytes(bytes, decimal_separator())],
         ),
         WorkerFailure::DailyLimit => crate::i18n::tf(
@@ -1390,7 +1390,7 @@ fn record_status(status: u32) {
 /// no Worker setting raises.
 pub fn too_large_message(bytes: u64) -> String {
     crate::i18n::tf(
-        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region or lower the JPEG quality in Settings › Saving.",
+        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region, or choose JPEG as the format in Settings › More settings and lower its quality there.",
         &[
             &megabytes(bytes, decimal_separator()),
             &(MAX_UPLOAD_BYTES / (1024 * 1024)),
@@ -1906,7 +1906,7 @@ mod tests {
         assert!(limit.contains("03:00"), "{limit}");
         assert!(large.contains("(7.4 MB)"), "{large}");
         assert!(reconnect.contains("Repair connection"), "{reconnect}");
-        assert!(reconnect.contains("Settings › Sharing"), "{reconnect}");
+        assert!(reconnect.contains("Settings › Manage"), "{reconnect}");
         assert_eq!(other, "Nope.");
         assert!(!asked.get(), "only the daily limit needs the reset time");
     }

@@ -6,7 +6,7 @@
 
 A small, free Windows screenshot editor. Press PrintScreen, draw on the capture, press Ctrl+U, and about a second later a share link is on your clipboard. The image goes only to a private Worker in **your** Cloudflare account, never to someone else's server.
 
-**[Download for Windows 10/11](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-setup.exe)** · [Portable ZIP](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-portable-windows-x64.zip) · [Website](https://ss.isolmaz.com) · Version **0.9.0**
+**[Download for Windows 10/11](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-setup.exe)** · [Portable ZIP](https://github.com/isolmaz/isolmaSS-app/releases/latest/download/isolmass-portable-windows-x64.zip) · [Website](https://ss.isolmaz.com) · Version **0.10.0**
 
 ## Why isolmaSS
 
@@ -22,7 +22,7 @@ Ctrl+U uploads the capture to your Worker and copies the link. Anyone you send i
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/share-dark.gif">
-  <img src="docs/media/share-light.gif" alt="Uploading with Ctrl+U, then the share page in a browser">
+  <img src="docs/media/share-light.gif" alt="Uploading, then the share page in a browser">
 </picture>
 
 The Cloudflare window shows your Worker's usage, warns when a limit is near, sets your limits and lists your images. Deleting an image stops its link at once.
@@ -42,7 +42,7 @@ When the upload card says *Uploaded · link copied*, you can **delete the image 
 
 ## Capture
 
-PrintScreen freezes every monitor; drag a region or click a window. **Ctrl+A** selects the whole monitor under the pointer. **Capture last region** in the tray menu reopens the editor on the region you last copied, saved, uploaded or pinned, until the app quits.
+PrintScreen freezes every monitor; drag a region or click a window. **Ctrl+A** selects the whole monitor under the pointer. **Capture last region** in the tray menu reopens the editor on the region you last copied, saved, uploaded or pinned, until the app quits, and **Take screenshot in 3 seconds** gives you time to open a menu first.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/capture-dark.gif">
@@ -51,7 +51,7 @@ PrintScreen freezes every monitor; drag a region or click a window. **Ctrl+A** s
 
 ## Annotate
 
-Ten tools, each with a one-letter shortcut: frame, ellipse, arrow, line, pen, highlighter, text, numbered steps, blur and opaque redaction. Color and line width (1–64 px) sit in the toolbar. **I** picks a color: click any pixel of the capture and its `#RRGGBB` code is copied. A magnifier shows the pixels around the pointer, here and while you select a region.
+Ten tools, each with a one-letter shortcut: frame, ellipse, arrow, line, pen, highlighter, text, numbered steps, blur and opaque redaction. Color and line width (1–64 px) sit in the toolbar, and the editor remembers them. **I** picks a color: click any pixel of the capture and its `#RRGGBB` code is copied. A magnifier shows the pixels around the pointer, here and while you select a region. Its zoom can be changed or switched off in Settings; the color picker always shows it.
 
 Text can have several lines (**Shift+Enter** adds a line break, Enter finishes) and an optional filled background box (**Ctrl+B**), so a caption stays readable on a busy screenshot.
 
@@ -82,7 +82,7 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 
 ## Copy text from an image
 
-**Ctrl+Shift+C** reads the text in the selection and copies it to the clipboard. Recognition runs on your computer with Windows' built-in text recognition, so nothing is sent anywhere; Windows needs a recognition language installed. A notice in the editor confirms the copy (the editor closes afterwards if **Close after an action** is on). It reads the image as exported, so redactions you already drew stay hidden.
+**Ctrl+Shift+C**, or the **Copy text** button beside **Copy** in the editor, reads the text in the selection and copies it to the clipboard. Recognition runs on your computer with Windows' built-in text recognition, so nothing is sent anywhere; Windows needs a recognition language installed. A notice in the editor confirms the copy (the editor closes afterwards if **Close the editor after copying or saving** is on). It reads the image as exported, so redactions you already drew stay hidden.
 
 ## Pin to screen
 
@@ -92,7 +92,7 @@ Blur is only a visual effect. For secrets use **Redact** (M): it replaces pixels
 
 | Key | Action |
 |---|---|
-| PrintScreen | Capture (configurable, with optional delay; [if the Snipping Tool opens instead](docs/GUIDE.md#settings)) |
+| PrintScreen | Capture (configurable; [if the Snipping Tool opens instead](docs/GUIDE.md#settings)) |
 | V R E A L P T H N B M | Select, frame, ellipse, arrow, line, pen, text, highlighter, steps, blur, redact |
 | I | Pick a color from the capture and copy its hex code |
 | Ctrl+A | Select the whole monitor under the pointer |

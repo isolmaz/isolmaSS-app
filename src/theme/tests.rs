@@ -11,7 +11,7 @@ use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -20,14 +20,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCSTR, PCWSTR, w};
 
-/// Pins the theme preference for one test, without a contrast theme, and restores the
-/// follow-Windows default.
+/// The accent color of a Windows whose user never chose one, for the light and the dark theme.
+const WINDOWS_ACCENT: [COLORREF; 2] = [rgb(0x0067C0), rgb(0x4CC2FF)];
+
+fn set_accent(shades: [COLORREF; 2]) {
+    *ACCENT.lock().expect("no test panicked with it") = Some(shades);
+}
+
+/// Pins the theme preference and the accent color for one test, without a contrast theme, and
+/// restores the follow-Windows default.
 pub(crate) struct ForcedTheme;
 
 impl ForcedTheme {
     pub(crate) fn new(preference: ThemePreference) -> Self {
         set_preference(preference);
         CONTRAST.store(1, Ordering::Release);
+        set_accent(WINDOWS_ACCENT);
         Self
     }
 
@@ -542,6 +550,60 @@ fn only_dword_values_that_exist_are_read() {
     assert_eq!(read_dword(&key.0, "Text"), None, "a string is not a DWORD");
     assert_eq!(read_dword(&key.0, "Missing"), None);
     assert_eq!(read_dword(&format!(r"{}\child", key.0), "Flag"), None);
+}
+
+#[test]
+fn the_accent_comes_from_the_palette_and_a_missing_shade_is_the_one_of_windows() {
+    let key = TestKey::new("accent");
+    assert_eq!(accent_shades(&key.0), WINDOWS_ACCENT, "no value");
+
+    // Shade n is (n0, n1, n2), so that a wrong entry or byte order shows.
+    let palette: Vec<u8> = (0..8u8)
+        .flat_map(|shade| [shade * 16, shade * 16 + 1, shade * 16 + 2, 0xFF])
+        .collect();
+    key.set("AccentPalette", REG_BINARY, &palette);
+    assert_eq!(accent_shades(&key.0), [rgb(0x404142), rgb(0x101112)]);
+    key.set("AccentPalette", REG_BINARY, &palette[..18]);
+    assert_eq!(
+        accent_shades(&key.0),
+        [WINDOWS_ACCENT[0], rgb(0x101112)],
+        "cut off"
+    );
+    key.set("AccentPalette", REG_BINARY, &[]);
+    assert_eq!(accent_shades(&key.0), WINDOWS_ACCENT, "no data");
+    key.set_string("AccentPalette", "4CC2FF");
+    assert_eq!(accent_shades(&key.0), WINDOWS_ACCENT, "not a palette");
+}
+
+#[test]
+fn text_on_the_accent_can_be_read_on_every_accent() {
+    let (white, black) = (rgb(0xFFFFFF), rgb(0x000000));
+    assert_eq!(ink_on(rgb(0x0067C0), white, black), white);
+    assert_eq!(ink_on(rgb(0xFFB900), white, black), black, "yellow");
+    assert_eq!(ink_on(rgb(0x4CC2FF), black, white), black);
+    assert_eq!(ink_on(rgb(0x5B2D90), black, white), white, "purple");
+    for level in (0..=255u32).step_by(5) {
+        for fill in [level << 16, level << 8, level, level * 0x010101] {
+            for (usual, other) in [(white, black), (black, white)] {
+                let ink = ink_on(rgb(fill), usual, other);
+                let ratio = contrast(ink, rgb(fill));
+                assert!(ratio >= TEXT_CONTRAST, "{fill:06X}: {ratio}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_accent_follows_the_theme_and_is_read_again_after_a_change_in_windows() {
+    let _theme = ForcedTheme::new(ThemePreference::Light);
+    let (green, yellow) = (rgb(0x107C10), rgb(0xFFF100));
+    set_accent([green, yellow]);
+    assert_eq!(accent(), (green, rgb(0xFFFFFF)));
+    set_preference(ThemePreference::Dark);
+    assert_eq!(accent(), (yellow, rgb(0x000000)));
+
+    invalidate_theme_cache();
+    assert_eq!(accent().0, accent_shades(ACCENT_KEY)[1]);
 }
 
 #[test]

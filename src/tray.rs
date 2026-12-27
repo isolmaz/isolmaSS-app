@@ -35,6 +35,8 @@ const RESOURCE_ICON_ID: usize = 101;
 const ICON_TIMER: usize = 43;
 /// Timer of the tray window that removes the notification of a delayed capture.
 const COUNTDOWN_TIMER: usize = 44;
+/// How long a delayed capture waits. The menu item names the same time.
+pub const CAPTURE_DELAY_MS: u32 = 3_000;
 // The windows crate does not expose the SDK's `NIN_KEYSELECT` macro.
 const NIN_KEYSELECT_EVENT: u32 = NIN_SELECT + 1;
 
@@ -43,6 +45,8 @@ pub enum TrayCommand {
     Capture(Instant),
     /// A capture that opens the editor on the region of the last export.
     CaptureLastRegion(Instant),
+    /// A capture that starts after [`CAPTURE_DELAY_MS`].
+    CaptureDelayed(Instant),
     CancelCapture,
     Settings,
     CheckUpdates,
@@ -366,6 +370,12 @@ pub fn queue_last_region_capture(triggered: Instant) {
     queue_capture_command(triggered, TrayCommand::CaptureLastRegion(triggered));
 }
 
+/// Queues a capture that starts after a countdown. It counts as pending until then, so Esc
+/// cancels it and no other capture starts meanwhile.
+fn queue_delayed_capture(triggered: Instant) {
+    queue_capture_command(triggered, TrayCommand::CaptureDelayed(triggered));
+}
+
 fn queue_capture_command(triggered: Instant, command: TrayCommand) {
     if capture_is_stale(triggered) {
         return;
@@ -596,10 +606,17 @@ fn show_context_menu(hwnd: HWND, anchor: Option<POINT>) {
         }
         Some(Ok(None)) | None => return,
     };
+    carry_out(hwnd, choice);
+}
+
+fn carry_out(hwnd: HWND, choice: Choice) {
     match choice {
         Choice::Command(TrayCommand::Capture(triggered)) => queue_capture(triggered),
         Choice::Command(TrayCommand::CaptureLastRegion(triggered)) => {
             queue_last_region_capture(triggered);
+        }
+        Choice::Command(TrayCommand::CaptureDelayed(triggered)) => {
+            queue_delayed_capture(triggered);
         }
         Choice::Command(TrayCommand::Settings) => request_settings(),
         Choice::Command(command) => request(command),
@@ -729,17 +746,17 @@ pub fn show_saved_notification(path: &Path) {
     );
 }
 
-/// Announces a capture that starts in `delay_ms`. The notification leaves the screen shortly
-/// before, so that the screenshot does not show it.
-pub fn announce_countdown(delay_ms: u32) {
+/// Announces a delayed capture. The notification leaves the screen shortly before it starts, so
+/// that the screenshot does not show it.
+pub fn announce_countdown() {
     show_notification(
         crate::i18n::t("Capture timer"),
         &crate::i18n::tf(
             "Capturing in {} s. Press Esc to cancel.",
-            &[&(f64::from(delay_ms) / 1000.0)],
+            &[&(CAPTURE_DELAY_MS / 1000)],
         ),
     );
-    let visible_ms = rules::countdown_notice_ms(delay_ms);
+    let visible_ms = rules::countdown_notice_ms(CAPTURE_DELAY_MS);
     if unsafe { SetTimer(window_handle(), COUNTDOWN_TIMER, visible_ms, None) } == 0 {
         clear_notification();
     }
@@ -775,9 +792,7 @@ pub fn show_update_offer(update: UpdateInfo) -> bool {
 pub fn show_startup_offer() -> bool {
     notify(
         crate::i18n::t("Keep isolmaSS ready after a restart?"),
-        crate::i18n::t(
-            "Click here to start it with Windows. Settings › General offers it at any time.",
-        ),
+        crate::i18n::t("Click here to start it with Windows. Settings offers it at any time."),
         false,
         Some(NoticeAction::OfferStartup),
     )
@@ -935,6 +950,32 @@ mod tests {
         assert!(capture_pending());
         queue_last_region_capture(Instant::now());
         assert!(take_commands().is_empty(), "one capture waits at a time");
+        capture_finished();
+    }
+
+    #[test]
+    fn a_delayed_capture_holds_other_captures_back_until_it_is_over() {
+        let _serial = lock(&TEST_STATE);
+        take_commands();
+        capture_finished();
+        let choose = |triggered| {
+            let command = TrayCommand::CaptureDelayed(triggered);
+            carry_out(HWND::default(), Choice::Command(command));
+        };
+        let triggered = Instant::now();
+        choose(triggered);
+        assert_eq!(take_commands(), [TrayCommand::CaptureDelayed(triggered)]);
+        assert!(capture_pending(), "Esc can cancel it");
+
+        choose(Instant::now());
+        queue_capture(Instant::now());
+        queue_last_region_capture(Instant::now());
+        assert!(take_commands().is_empty(), "the countdown goes on alone");
+
+        capture_finished();
+        let next = Instant::now();
+        queue_capture(next);
+        assert_eq!(take_commands(), [TrayCommand::Capture(next)]);
         capture_finished();
     }
 

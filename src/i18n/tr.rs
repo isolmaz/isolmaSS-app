@@ -14,14 +14,11 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "'{}' is unavailable: {}\nKeep the previous shortcut '{}'? If you choose No, you can capture from the tray until you record a new shortcut.",
         "'{}' kullanılamıyor: {}\nÖnceki '{}' kısayolu korunsun mu? Hayır seçerseniz yeni bir kısayol atayana kadar bildirim alanındaki simgeden yakalayabilirsiniz.",
     ),
-    ("1 second", "1 saniye"),
     (
         "1 · Grant permission in Cloudflare",
         "1 · Cloudflare hesabında izin verin",
     ),
     ("2 · Choose the account", "2 · Kurulacak hesabı seçin"),
-    ("3 seconds", "3 saniye"),
-    ("5 seconds", "5 saniye"),
     (
         "A Worker update is available. Press Update Worker.",
         "Worker güncellemesi hazır. “Worker'ı güncelle” düğmesine basın.",
@@ -48,14 +45,11 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Arrow", "Ok"),
     ("At the limit", "Sınıra ulaşınca"),
-    ("Black", "Siyah"),
-    ("Blue", "Mavi"),
     ("Blur", "Bulanıklaştır"),
     (
         "Blur (not secure redaction)",
         "Bulanıklaştır (güvenli gizleme değildir)",
     ),
-    ("Browse…", "Gözat…"),
     ("Cancel", "İptal"),
     (
         "Cancelling the Cloudflare sign-in…",
@@ -78,7 +72,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Check for updates automatically",
         "Güncellemeleri otomatik denetle",
     ),
-    ("Check now", "Şimdi denetle"),
+    ("Change", "Değiştir"),
+    ("Change folder", "Klasörü değiştir"),
+    ("Check", "Denetle"),
+    ("Check for updates", "Güncellemeleri denetle"),
     (
         "Check the error message in the app.",
         "Uygulamadaki hata iletisini kontrol edin.",
@@ -101,6 +98,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Choose what happens at the limit.",
         "Sınıra ulaşıldığında ne olacağını seçin.",
     ),
+    ("Click a window to select it", "Pencereyi tıklayarak seç"),
     (
         "Clipboard text exceeded 32768 bytes and was truncated.",
         "Pano metni 32768 baytı aştı ve kısaltıldı.",
@@ -114,7 +112,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Pano metni için bellek ayrılamadı.",
     ),
     ("Close", "Kapat"),
-    ("Close after an action", "İşlemden sonra kapat"),
+    (
+        "Close the editor after copying or saving",
+        "Kopyalayınca veya kaydedince düzenleyiciyi kapat",
+    ),
     (
         "Close the open isolmaSS window first, then capture again.",
         "Önce açık isolmaSS penceresini kapatın, sonra yeniden yakalayın.",
@@ -210,10 +211,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Command menu failed", "Komut menüsü başarısız"),
     ("Commands", "Komutlar"),
     (
-        "Connect Cloudflare in Settings > Sharing before uploading.",
-        "Yüklemeden önce Ayarlar > Paylaşım bölümünden Cloudflare bağlantısını kurun.",
+        "Connect Cloudflare in Settings before uploading.",
+        "Yüklemeden önce Ayarlar'dan Cloudflare bağlantısını kurun.",
     ),
-    ("Connect to Cloudflare…", "Cloudflare'e bağlan…"),
+    ("Connect", "Bağlan"),
+    ("Connect to Cloudflare", "Cloudflare hesabına bağlan"),
+    ("Manage", "Yönet"),
+    ("Manage Cloudflare sharing", "Cloudflare paylaşımını yönet"),
+    ("Cloudflare sharing", "Cloudflare paylaşımı"),
     ("Connected", "Bağlı"),
     (
         "Connected · No images uploaded yet.",
@@ -223,7 +228,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Connected · Statistics are up to date.",
         "Bağlı · Güncel istatistikler alındı.",
     ),
-    ("Connected · {}", "Bağlı · {}"),
     (
         "Connected. The screenshot is uploading now.",
         "Bağlantı kuruldu. Ekran görüntüsü şimdi yükleniyor.",
@@ -529,12 +533,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Could not write the staged update: {}",
         "Hazırlanan güncelleme yazılamadı: {}",
     ),
-    ("Custom…", "Özel…"),
     ("Daily uploads", "Günlük yükleme"),
     ("Dark", "Koyu"),
-    ("Dark grey", "Koyu gri"),
-    ("Default color", "Varsayılan renk"),
-    ("Delay", "Gecikme"),
     ("Delete", "Sil"),
     ("Delete image", "Görseli sil"),
     ("Deleting image…", "Görsel siliniyor…"),
@@ -549,15 +549,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Görseli başka bir uygulamaya sürükleyin",
     ),
     ("Duplicate OAuth parameter.", "Yinelenen OAuth parametresi."),
-    ("Editor", "Düzenleyici"),
     ("Ellipse", "Elips"),
     (
         "“{}” must be a whole number from {} to {}.",
         "“{}”, {} ile {} arasında bir tam sayı olmalıdır.",
-    ),
-    (
-        "Enter a value from 1 to 64 pixels.",
-        "1 ile 64 piksel arasında bir değer girin.",
     ),
     (
         "Finish the open capture to install.",
@@ -566,9 +561,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Folder", "Klasör"),
     ("Format", "Biçim"),
     ("Frame", "Çerçeve"),
-    ("General", "Genel"),
-    ("Green", "Yeşil"),
-    ("Grey", "Gri"),
     ("HTTP {}, code {}", "HTTP {}, kod {}"),
     ("HTTP {}, code {}: {}", "HTTP {}, kod {}: {}"),
     ("Hide more tools", "Diğer araçları gizle"),
@@ -590,7 +582,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "In the browser, authorize the account that holds the Worker; the address, links and images stay.",
         "Tarayıcıda Worker'ın bulunduğu hesaba izin verin; adres, bağlantılar ve görseller aynen kalır.",
     ),
-    ("Indigo", "Çivit mavisi"),
     ("Install", "Şimdi kur"),
     ("Continue with this account", "Bu hesapla devam et"),
     (
@@ -650,12 +641,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Later", "Daha sonra"),
     ("Latest images kept", "Saklanan son görsel"),
     ("Light", "Açık"),
-    ("Light blue", "Açık mavi"),
-    ("Light green", "Açık yeşil"),
-    ("Light orange", "Açık turuncu"),
-    ("Light purple", "Açık mor"),
-    ("Light red", "Açık kırmızı"),
-    ("Light yellow", "Açık sarı"),
     ("Limits", "Sınırlar"),
     ("Delete older images?", "Eski görseller silinsin mi?"),
     ("Save and delete", "Kaydet ve sil"),
@@ -699,11 +684,11 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Looking for the latest signed release. You can keep using isolmaSS.",
         "En yeni imzalı sürüm aranıyor. isolmaSS'i kullanmaya devam edebilirsiniz.",
     ),
+    ("Magnifier", "Büyüteç"),
     (
         "Malformed Cloudflare callback.",
         "Cloudflare geri çağırması bozuk.",
     ),
-    ("Manage connection…", "Bağlantıyı yönet…"),
     (
         "Missing Cloudflare callback.",
         "Cloudflare geri çağırması eksik.",
@@ -725,18 +710,17 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("No screenshots yet", "Henüz ekran görüntüsü yok"),
     ("No text found in the selection", "Seçimde metin bulunamadı"),
-    ("None", "Yok"),
     (
         "None of the authorized accounts give you Workers access. Connect again and pick an account where you can use Workers on the Cloudflare consent page; if it persists, make sure the app's OAuth client is public.",
         "İzin verilen hesapların hiçbirinde Workers yetkiniz yok. Cloudflare izin sayfasında Workers kullanabildiğiniz hesabı seçerek yeniden bağlanın; sorun sürerse uygulamanın OAuth istemcisinin herkese açık (public) olduğundan emin olun.",
     ),
     (
-        "Not active: {} Capture from the tray icon, or save to try again.",
-        "Etkin değil: {} Bildirim alanı simgesinden yakalayın veya yeniden denemek için kaydedin.",
+        "Not active: {} Capture from the tray icon. To retry, record the shortcut again and close Settings.",
+        "Etkin değil: {} Bildirim alanı simgesinden yakalayın. Yeniden denemek için kısayolu tekrar atayıp Ayarlar'ı kapatın.",
     ),
     (
-        "Not active: {} This session captures with {}. Save to try again.",
-        "Etkin değil: {} Bu oturumda {} ile yakalayabilirsiniz. Yeniden denemek için kaydedin.",
+        "Not active: {} This session captures with {}. To retry, record the shortcut again and close Settings.",
+        "Etkin değil: {} Bu oturumda {} ile yakalayabilirsiniz. Yeniden denemek için kısayolu tekrar atayıp Ayarlar'ı kapatın.",
     ),
     ("Not connected", "Bağlı değil"),
     (
@@ -756,28 +740,29 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Numbered steps", "Numaralandır"),
     ("OK", "Tamam"),
     ("Off", "Kapalı"),
-    ("Olive", "Zeytin yeşili"),
-    ("On", "Açık"),
-    (
-        "Only releases signed by the publisher are installed. Installing restarts the app.",
-        "Yalnızca yayıncı imzalı sürümler kurulur. Kurulum uygulamayı yeniden başlatır.",
-    ),
     (
         "Only the connection of this computer is removed. The Worker {} stays in your Cloudflare account, and existing links stay online until they expire.\n\nTo manage the images again later, connect and choose this Worker. To take everything offline, choose Delete Worker instead, or delete the Worker in the Cloudflare dashboard.",
         "Yalnızca bu bilgisayarın bağlantısı kaldırılır. {} adresindeki Worker Cloudflare hesabınızda kalır ve mevcut bağlantılar süreleri dolana kadar açık kalır.\n\nGörselleri sonra yeniden yönetmek için bağlanıp bu Worker'ı seçin. Her şeyi yayından kaldırmak için bunun yerine “Worker'ı sil” düğmesini kullanın veya Worker'ı Cloudflare panelinden silin.",
     ),
     ("Open", "Aç"),
     ("Open image", "Görseli aç"),
-    ("Orange", "Turuncu"),
     ("Paste failed", "Metin yapıştırma başarısız"),
     ("Pen", "Kalem"),
     ("Permission granted", "İzin alındı"),
     ("Pick color", "Renk seç"),
     ("Pin failed", "Sabitlenemedi"),
     ("Pin to screen", "Ekrana sabitle"),
-    ("Pink", "Pembe"),
-    ("Press keys · Esc cancels", "Tuşlara basın · Esc iptal"),
-    ("Purple", "Mor"),
+    ("Esc cancels", "Esc iptal eder"),
+    ("Press the new shortcut", "Yeni kısayola basın"),
+    (
+        "Press to take a screenshot",
+        "Ekran görüntüsü almak için basın",
+    ),
+    ("More settings", "Diğer ayarlar"),
+    (
+        "format, theme, language, notifications",
+        "biçim, tema, dil, bildirim",
+    ),
     ("Quit requested", "Çıkış istendi"),
     ("isolmaSS stays open", "isolmaSS açık kalıyor"),
     (
@@ -795,8 +780,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Reading the text…", "Metin okunuyor…"),
     ("Recent screenshots", "Son ekran görüntüleri"),
-    ("Record shortcut", "Kısayol ata"),
-    ("Red", "Kırmızı"),
     ("Redact", "Karart"),
     ("Redact (opaque)", "Karart (opak)"),
     (
@@ -814,10 +797,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Retention (days)", "Saklama (gün)"),
     ("Save", "Kaydet"),
     ("Save as…", "Farklı kaydet…"),
-    (
-        "Save copied screenshots too",
-        "Kopyalanan görüntüleri de kaydet",
-    ),
+    ("Save copied screenshots too", "Kopyalananları da kaydet"),
     ("Save failed", "Kaydetme başarısız"),
     ("Save limits", "Sınırları kaydet"),
     ("Save password", "Şifreyi kaydet"),
@@ -826,7 +806,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Save your work first. After verification isolmaSS closes, installs the update and starts again. Continue?",
         "Önce çalışmanızı kaydedin. Doğrulamadan sonra isolmaSS kapanır, güncelleme kurulur ve uygulama yeniden başlatılır. Devam edilsin mi?",
     ),
-    ("Saving", "Kayıt"),
     ("Saving limits…", "Sınırlar kaydediliyor…"),
     ("Screenshot saved", "Ekran görüntüsü kaydedildi"),
     (
@@ -869,8 +848,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Setup did not finish. Choose Continue with Cloudflare again.",
         "Kurulum tamamlanamadı. “Cloudflare ile devam et” düğmesine yeniden basın.",
     ),
-    ("Sharing", "Paylaşım"),
-    ("Shortcut", "Kısayol"),
     ("Shortcut conflict", "Kısayol çakışması"),
     ("Shortcut unavailable", "Kısayol kullanılamıyor"),
     (
@@ -882,16 +859,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Tarayıcıda Cloudflare'e giriş yapıp izin verin. Bu sırada hiçbir şey yüklenmez.",
     ),
     ("Skip this version", "Bu sürümü atla"),
-    ("Snap to windows", "Pencerelere yapış"),
     (
-        "Start isolmaSS whenever you sign in to Windows? You can switch this off in Settings › General.",
-        "Windows oturumunu her açtığınızda isolmaSS başlatılsın mı? Bunu Ayarlar › Genel bölümünden kapatabilirsiniz.",
+        "Start isolmaSS whenever you sign in to Windows? You can switch this off in Settings.",
+        "Windows oturumunu her açtığınızda isolmaSS başlatılsın mı? Bunu Ayarlar'dan kapatabilirsiniz.",
     ),
     ("Start with Windows", "Windows ile başlat"),
     ("Stop new uploads", "Yeni yüklemeleri durdur"),
     ("Stopped", "İşlem durdu"),
     ("System", "Sistem"),
-    ("Teal", "Camgöbeği"),
     ("Text", "Metin"),
     ("Text background", "Metin arka planı"),
     ("Text copied", "Metin kopyalandı"),
@@ -1005,10 +980,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Geçerli ayarlar korunuyor. {}",
     ),
     (
-        "The delay must not exceed 5 seconds.",
-        "Gecikme 5 saniyeyi aşmamalıdır.",
-    ),
-    (
         "The downloaded installer does not match its signed SHA-256 digest.",
         "İndirilen kurulum dosyası imzalı SHA-256 özetiyle eşleşmiyor.",
     ),
@@ -1047,6 +1018,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The link could not be opened in the browser.",
         "Bağlantı tarayıcıda açılamadı.",
+    ),
+    (
+        "The magnifier must be off, 4×, 8× or 12×.",
+        "Büyüteç kapalı, 4×, 8× veya 12× olmalıdır.",
     ),
     (
         "The link will stop working permanently. Continue?",
@@ -1161,8 +1136,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bu kısayol desteklenmiyor. Başka bir kısayol atayın.",
     ),
     (
-        "The signed installer is ready. Save or close Settings; isolmaSS will install and reopen.",
-        "İmzalı kurulum dosyası hazır. Ayarları kaydedin veya kapatın; isolmaSS kurulup yeniden açılacak.",
+        "The signed installer is ready. Close Settings; isolmaSS will install and reopen.",
+        "İmzalı kurulum dosyası hazır. Ayarlar'ı kapatın; isolmaSS kurulup yeniden açılacak.",
     ),
     (
         "The staged installer exceeds the allowed size.",
@@ -1284,7 +1259,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Güncelleme işlemi iptal edildi.",
     ),
     ("Update ready", "Güncelleme hazır"),
-    ("Updates", "Güncellemeler"),
     (
         "Updating the Worker; keep this window open…",
         "Worker güncelleniyor; pencereyi kapatmayın…",
@@ -1475,8 +1449,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bağlantı ve görsel o zaman silinir; daha yeni görseller yerini alırsa daha erken de silinebilir.",
     ),
     (
-        "Your Worker is too old for an expiry of its own. Choose Update Worker in Settings › Sharing › Manage connection.",
-        "Worker'ınız eski olduğu için bu yüklemeye ayrı bir süre verilemiyor. Ayarlar › Paylaşım › Bağlantıyı yönet bölümünde “Worker'ı güncelle” düğmesine basın.",
+        "Your Worker is too old for an expiry of its own. Choose Update Worker in Settings › Manage.",
+        "Worker'ınız eski olduğu için bu yüklemeye ayrı bir süre verilemiyor. Ayarlar › Yönet bölümünde “Worker'ı güncelle” düğmesine basın.",
     ),
     (
         "Your Worker did not answer, so only the usual expiry is available.",
@@ -1487,10 +1461,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Süre uygulanmadı: önce Worker'ınızı güncelleyin",
     ),
     ("Upload failed", "Yüklenemedi"),
-    (
-        "Upload sends the screenshot to the Worker in your own Cloudflare account and copies the link. Images go to no other server.",
-        "“Yükle” düğmesi ekran görüntüsünü kendi Cloudflare hesabınızdaki Worker'a gönderir ve bağlantıyı panoya kopyalar. Ekran görüntüleri başka bir sunucuya gitmez.",
-    ),
     ("Uploaded", "Yüklendi"),
     ("Uploaded · link copied", "Yüklendi · bağlantı kopyalandı"),
     ("Uploading…", "Yükleniyor…"),
@@ -1499,8 +1469,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Doğrulama başarısız. Güncellemeyi yeniden deneyin.",
     ),
     (
-        "Verified. Save or close Settings to install.",
-        "Doğrulandı. Kurulum için Ayarlar'ı kaydedin ya da kapatın.",
+        "Verified. Close Settings to install.",
+        "Doğrulandı. Kurulum için Ayarlar'ı kapatın.",
     ),
     (
         "Verifying the signed installer. isolmaSS restarts after installation.",
@@ -1514,7 +1484,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Warn only", "Yalnızca uyar"),
     ("Warn/stop at (%)", "Uyarı/durdurma eşiği (%)"),
-    ("White", "Beyaz"),
     (
         "Windows denied access to the folder. Check its permissions or choose another folder.",
         "Windows klasöre erişime izin vermedi. Klasörün izinlerini kontrol edin veya başka bir klasör seçin.",
@@ -1590,10 +1559,9 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Yarım kalan {} Worker'ı silinemedi. İçinde görsel yok; Cloudflare panelinden silebilirsiniz.",
     ),
     (
-        "Worker update available · Settings › Sharing",
-        "Worker güncellemesi var · Ayarlar › Paylaşım",
+        "Worker update available · Settings › Manage",
+        "Worker güncellemesi var · Ayarlar › Yönet",
     ),
-    ("Yellow", "Sarı"),
     ("Yes", "Evet"),
     (
         "Your screenshots are uploaded only to the Worker in your own Cloudflare account. Nothing is sent until you connect.",
@@ -1609,6 +1577,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "isolmaSS işlemi tamamlayamadı",
     ),
     ("isolmaSS is up to date", "isolmaSS güncel"),
+    ("up to date", "güncel"),
     ("isolmaSS upload", "isolmaSS yüklemesi"),
     (
         "isolmaSS will quit after the current capture or window closes.",
@@ -1668,6 +1637,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("{} · {} KB · {} view{}", "{} · {} KB · {} görüntülenme{}"),
     ("{}%", "%{}"),
     ("&Take screenshot", "&Ekran görüntüsü al"),
+    (
+        "Take screenshot in 3 seconds",
+        "3 saniye sonra ekran görüntüsü al",
+    ),
     ("&Settings", "&Ayarlar"),
     ("Screenshots &folder", "Ekran görüntüsü &klasörü"),
     ("Check for &updates", "Güncellemeleri &denetle"),
@@ -1691,14 +1664,9 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Windows da PrintScreen ile kendi Ekran Alıntısı Aracı'nı açar. Özellikle yönetici olarak çalışan uygulamaların üzerinde isolmaSS yerine o açılabilir.",
     ),
     (
-        "Applies at once. Cancel restores the previous language.",
-        "Hemen uygulanır. İptal önceki dili geri getirir.",
-    ),
-    (
         "{} is reserved. Choose another shortcut.",
         "{} ayrılmış bir kısayoldur. Başka bir kısayol seçin.",
     ),
-    ("{} · Change", "{} · Değiştir"),
     (
         "No uploads yet. Use Upload in the editor to share a screenshot.",
         "Henüz yüklenen görsel yok. Ekran görüntüsünü paylaşmak için düzenleyicide “Yükle” düğmesini kullanın.",
@@ -1769,16 +1737,16 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bir ekran görüntüsü yükleniyor.",
     ),
     (
-        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region or lower the JPEG quality in Settings › Saving.",
-        "Bu ekran görüntüsü JPEG olarak bile {} MB; bir yükleme en fazla {} MB olabilir. Daha küçük bir alan seçin veya Ayarlar › Kayıt bölümünde JPEG kalitesini düşürün.",
+        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region, or choose JPEG as the format in Settings › More settings and lower its quality there.",
+        "Bu ekran görüntüsü JPEG olarak bile {} MB; bir yükleme en fazla {} MB olabilir. Daha küçük bir alan seçin veya Ayarlar › Diğer ayarlar bölümünde biçim olarak JPEG'i seçip kalitesini düşürün.",
     ),
     (
-        "This computer's key no longer matches your Worker. Choose Repair connection in Settings › Sharing › Manage connection.",
-        "Bu bilgisayarın anahtarı artık Worker'ınızla eşleşmiyor. Ayarlar › Paylaşım › Bağlantıyı yönet bölümünde “Bağlantıyı onar” düğmesine basın.",
+        "This computer's key no longer matches your Worker. Choose Repair connection in Settings › Manage.",
+        "Bu bilgisayarın anahtarı artık Worker'ınızla eşleşmiyor. Ayarlar › Yönet bölümünde “Bağlantıyı onar” düğmesine basın.",
     ),
     (
-        "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › Saving or raise the limit in Cloudflare › Limits.",
-        "Bu ekran görüntüsü ({} MB), Worker'ınızın görsel başına sınırından büyük. Ayarlar › Kayıt bölümünde JPEG'e geçin veya Cloudflare › Sınırlar bölümünden sınırı artırın.",
+        "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › More settings or raise the limit in Cloudflare › Limits.",
+        "Bu ekran görüntüsü ({} MB), Worker'ınızın görsel başına sınırından büyük. Ayarlar › Diğer ayarlar bölümünde JPEG'e geçin veya Cloudflare › Sınırlar bölümünden sınırı artırın.",
     ),
     (
         "Today's upload limit is reached. It resets at {}, or raise it in Cloudflare › Limits.",
@@ -1814,16 +1782,16 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Seçenekler için buraya tıklayın veya daha sonra bildirim alanı menüsünden Güncellemeleri denetle'yi seçin.",
     ),
     (
-        "Click here to start it with Windows. Settings › General offers it at any time.",
-        "Windows ile başlatmak için buraya tıklayın. Bu seçenek Ayarlar › Genel bölümünde her zaman var.",
+        "Click here to start it with Windows. Settings offers it at any time.",
+        "Windows ile başlatmak için buraya tıklayın. Bu seçenek Ayarlar'da her zaman var.",
     ),
     (
         "This portable copy does not update itself. The download page has the new portable ZIP and the release notes.",
         "Bu taşınabilir kopya kendini güncellemez. Yeni taşınabilir ZIP ve sürüm notları indirme sayfasındadır.",
     ),
     (
-        "This shortcut is not active. Save to start it; until then, capture from the tray icon.",
-        "Bu kısayol etkin değil. Etkinleştirmek için kaydedin; o zamana kadar bildirim alanı simgesinden yakalayın.",
+        "This shortcut is not active. Record it again and close Settings to start it; until then, capture from the tray icon.",
+        "Bu kısayol etkin değil. Etkinleştirmek için yeniden atayıp Ayarlar'ı kapatın; o zamana kadar bildirim alanı simgesinden yakalayın.",
     ),
     ("Open download page", "İndirme sayfasını aç"),
     ("Release notes", "Sürüm notları"),
