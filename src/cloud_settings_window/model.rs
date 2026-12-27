@@ -1,12 +1,12 @@
 //! The Cloudflare window without its controls: the limits and the values the Worker accepts,
 //! what saving them deletes, the loaded part of the image list, the questions before a Worker
-//! is replaced, deleted or left, the status after loading and what closing the window means
-//! while something runs.
-use crate::cloudflare_oauth::{ExistingWorker, WORKER_VERSION};
+//! is replaced, deleted or left, what the page says about the connection and what closing the
+//! window means while something runs.
+use crate::cloudflare_oauth::{Account, ExistingWorker, WORKER_VERSION};
 use crate::cloudflare_setup::{LimitWarning, decimal_separator, local_date_time};
 use serde_json::{Map, Value};
 
-/// A number of the Limits tab.
+/// A number that the user sets under Limits.
 pub struct Limit {
     /// The Worker's name for the setting.
     pub field: &'static str,
@@ -24,6 +24,11 @@ pub const LIMITS: [Limit; 7] = [
         range: (1, 5000),
     },
     Limit {
+        field: "retention_days",
+        unit: 1,
+        range: (1, 3650),
+    },
+    Limit {
         field: "daily_upload_limit",
         unit: 1,
         range: (1, 1000),
@@ -34,19 +39,14 @@ pub const LIMITS: [Limit; 7] = [
         range: (1, 20_000),
     },
     Limit {
-        field: "max_image_bytes",
-        unit: 1024 * 1024,
-        range: (1024, 10 * 1024 * 1024),
-    },
-    Limit {
         field: "max_storage_bytes",
         unit: 1_000_000,
         range: (1_048_576, 800_000_000),
     },
     Limit {
-        field: "retention_days",
-        unit: 1,
-        range: (1, 3650),
+        field: "max_image_bytes",
+        unit: 1024 * 1024,
+        range: (1024, 10 * 1024 * 1024),
     },
     Limit {
         field: "warning_percent",
@@ -58,13 +58,78 @@ pub const LIMITS: [Limit; 7] = [
 pub fn limit_labels() -> [&'static str; LIMITS.len()] {
     [
         crate::i18n::t("Latest images kept"),
-        crate::i18n::t("Daily uploads"),
-        crate::i18n::t("View warning (daily)"),
-        crate::i18n::t("Image size (MB)"),
-        crate::i18n::t("Total storage (MB)"),
         crate::i18n::t("Retention (days)"),
+        crate::i18n::t("Daily uploads"),
+        crate::i18n::t("Daily views"),
+        crate::i18n::t("Total storage (MB)"),
+        crate::i18n::t("Image size (MB)"),
         crate::i18n::t("Warn/stop at (%)"),
     ]
+}
+
+/// What the statistics say about each limit, empty where nothing is counted.
+pub fn usage(stats: &Value) -> [String; LIMITS.len()] {
+    let now = |used: &dyn std::fmt::Display| crate::i18n::tf("now {}", &[used]);
+    let today = |field: &str| crate::i18n::tf("today {}", &[&count(&stats["daily"], field)]);
+    [
+        now(&count(&stats["images"], "active")),
+        String::new(),
+        today("uploads"),
+        today("views"),
+        now(&megabytes(count(&stats["images"], "stored_bytes"))),
+        String::new(),
+        String::new(),
+    ]
+}
+
+/// Which of the limits are near.
+pub fn near(warning: LimitWarning) -> [bool; LIMITS.len()] {
+    LIMITS.map(|limit| match limit.field {
+        "daily_upload_limit" => warning.uploads,
+        "daily_view_limit" => warning.views,
+        "max_storage_bytes" => warning.storage,
+        _ => false,
+    })
+}
+
+/// A number in the JSON of the Worker.
+pub fn count(value: &Value, key: &str) -> u64 {
+    value[key].as_u64().unwrap_or(0)
+}
+
+/// Decimal megabytes, as storage is counted, to a tenth.
+fn megabytes(bytes: u64) -> String {
+    let tenths = (bytes + 50_000) / 100_000;
+    format!("{}{}{}", tenths / 10, decimal_separator(), tenths % 10)
+}
+
+/// How many images the Worker stores and how large they are.
+pub fn stored_text(stats: &Value) -> String {
+    let images = &stats["images"];
+    let size = megabytes(count(images, "stored_bytes"));
+    match count(images, "active") {
+        0 => crate::i18n::t("No images yet").to_owned(),
+        1 => crate::i18n::tf("1 image · {} MB", &[&size]),
+        active => crate::i18n::tf("{} images · {} MB", &[&active, &size]),
+    }
+}
+
+/// What the Worker counted this month.
+pub fn month_text(stats: &Value) -> String {
+    let month = &stats["monthly"];
+    let uploads = match count(month, "uploads") {
+        1 => crate::i18n::t("1 upload").to_owned(),
+        uploads => crate::i18n::tf("{} uploads", &[&uploads]),
+    };
+    format!("{uploads} · {}", views_text(month))
+}
+
+/// How many views there were, of an image or of all of them.
+fn views_text(counted: &Value) -> String {
+    match count(counted, "views") {
+        1 => crate::i18n::t("1 view").to_owned(),
+        views => crate::i18n::tf("{} views", &[&views]),
+    }
 }
 
 impl Limit {
@@ -84,6 +149,20 @@ impl Limit {
         format!("{}{}{}", tenths / 10, decimal_separator(), tenths % 10)
     }
 
+    /// The text of the field for the Worker's `settings`, empty when they do not have the value.
+    pub fn text(&self, settings: &Value) -> String {
+        let stored = settings[self.field].as_u64();
+        stored.map_or_else(String::new, |stored| self.shown(stored))
+    }
+
+    /// Whether `text` stands for the value in the Worker's `settings`.
+    pub fn shows(&self, settings: &Value, text: &str) -> bool {
+        let entered = text.parse::<u64>().ok();
+        let entered = entered.map(|number| number.saturating_mul(self.unit));
+        self.text(settings) == text
+            || (entered.is_some() && entered == settings[self.field].as_u64())
+    }
+
     /// The stored value among the Worker's `settings`, if the field still shows it as `text`.
     fn unchanged(&self, settings: &Value, text: &str) -> Option<u64> {
         let (min, max) = self.range;
@@ -91,6 +170,12 @@ impl Limit {
             .as_u64()
             .filter(|&stored| (min..=max).contains(&stored) && self.shown(stored) == text)
     }
+}
+
+/// Whether a limit field has another value than `stored`.
+pub fn limits_changed(texts: &[String; LIMITS.len()], stored: &Value) -> bool {
+    let mut fields = LIMITS.iter().zip(texts);
+    fields.any(|(limit, text)| !limit.shows(stored, text))
 }
 
 /// The settings for the Worker from the texts of the limit fields, or the first field it would
@@ -162,6 +247,16 @@ impl ImageList {
         self.total
     }
 
+    /// How many images there are, and how many of them are listed when that is not all.
+    pub fn status(&self) -> String {
+        match (self.len(), self.more()) {
+            (0, None) => String::new(),
+            (1, None) => crate::i18n::t("1 image").to_owned(),
+            (listed, None) => crate::i18n::tf("{} images", &[&listed]),
+            (listed, Some(_)) => crate::i18n::tf("{} of {} images", &[&listed, &self.total]),
+        }
+    }
+
     pub fn set_total(&mut self, total: u64) {
         self.total = total;
     }
@@ -224,10 +319,18 @@ impl ImageList {
         let number = |field: &str| settings.get(field).and_then(Value::as_u64);
         let mut effects = Vec::new();
         if let Some(kept) = number("max_active").filter(|&kept| kept < self.total) {
-            effects.push(crate::i18n::tf(
-                "Only the latest {} images are kept. Older images deleted now, with their links: {}.",
-                &[&kept, &(self.total - kept)],
-            ));
+            let deleted = self.total - kept;
+            effects.push(if kept == 1 {
+                crate::i18n::tf(
+                    "Only the latest image is kept. Older images deleted now, with their links: {}.",
+                    &[&deleted],
+                )
+            } else {
+                crate::i18n::tf(
+                    "Only the latest {} images are kept. Older images deleted now, with their links: {}.",
+                    &[&kept, &deleted],
+                )
+            });
         }
         if let Some(days) = number("retention_days")
             .filter(|&days| self.holds_older_than(days, now, days < retention_days))
@@ -263,44 +366,129 @@ pub fn limit_warning(stats: &Value) -> LimitWarning {
     serde_json::from_value(stats["warning"].clone()).unwrap_or_default()
 }
 
-/// The status line once everything is loaded.
-pub fn loaded_status(outdated: bool, nothing_stored: bool, warning: LimitWarning) -> String {
-    let status = if outdated {
-        crate::i18n::t("A Worker update is available. Press Update Worker.")
-    } else if nothing_stored {
-        crate::i18n::t("Connected · No images uploaded yet.")
+/// What the window knows about the connection of this computer.
+#[derive(Clone, Copy, Default)]
+pub struct Status<'a> {
+    /// The Worker is deleted, and only the connection of this computer to it is left.
+    pub deleted: bool,
+    /// This computer has no key that the Worker takes.
+    pub broken: bool,
+    /// The last try to load the statistics failed.
+    pub unreachable: bool,
+    /// The Worker runs older code than the app bundles.
+    pub outdated: bool,
+    /// The statistics have been loaded at least once.
+    pub loaded: bool,
+    /// What went wrong last, empty when nothing did.
+    pub problem: &'a str,
+    pub warning: LimitWarning,
+}
+
+/// The main button of the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Main {
+    Repair,
+    Retry,
+    Update,
+}
+
+/// What the page says before its groups, and which of those show.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Head {
+    pub title: &'static str,
+    /// What is wrong, empty when nothing is.
+    pub alert: String,
+    /// What to know before the main button is pressed, empty without one.
+    pub note: &'static str,
+    pub main: Option<Main>,
+    /// Whether the groups with the images and the limits show.
+    pub numbers: bool,
+    /// Whether the group with the password for new uploads shows.
+    pub password: bool,
+}
+
+pub fn head(status: Status) -> Head {
+    if status.deleted {
+        return Head {
+            title: crate::i18n::t("Worker deleted"),
+            alert: status.problem.to_owned(),
+            note: "",
+            main: None,
+            numbers: false,
+            password: false,
+        };
+    }
+    if status.broken {
+        return Head {
+            title: crate::i18n::t("The connection needs a repair"),
+            alert: status.problem.to_owned(),
+            note: crate::i18n::t(
+                "This computer has no valid key for your Worker.\nIn the browser, allow the account that owns this address.",
+            ),
+            main: Some(Main::Repair),
+            numbers: false,
+            password: false,
+        };
+    }
+    if status.unreachable {
+        return Head {
+            title: crate::i18n::t("Could not reach the Worker"),
+            alert: status.problem.to_owned(),
+            note: "",
+            main: Some(Main::Retry),
+            numbers: status.loaded,
+            password: true,
+        };
+    }
+    let problem = (!status.problem.is_empty()).then(|| status.problem.to_owned());
+    let alerts: Vec<String> = problem.into_iter().chain(status.warning.text()).collect();
+    let (note, main) = if status.outdated {
+        let note = crate::i18n::t(
+            "A Worker update is available.\nIn the browser, allow the account that owns this address.",
+        );
+        (note, Some(Main::Update))
     } else {
-        crate::i18n::t("Connected · Statistics are up to date.")
+        ("", None)
     };
-    match warning.text() {
-        Some(near) => format!("{near}\r\n{status}"),
-        None => status.to_owned(),
+    Head {
+        title: crate::i18n::t("Connected"),
+        alert: alerts.join("\n"),
+        note,
+        main,
+        numbers: true,
+        password: true,
     }
 }
 
-/// The text of an image's row: what it is and, on a second line, when its link ends.
+/// An image in the list: when it was uploaded, and on a second line what else is known about it.
 pub fn image_label(record: &Value) -> String {
     let time = |field: &str| record[field].as_i64().map(local_date_time);
-    let created = time("created_at").unwrap_or_default();
-    let bytes = record["size_bytes"].as_u64().unwrap_or(0);
-    let size = format!("{:.0}", bytes as f64 / 1024.0);
-    let views = record["views"].as_u64().unwrap_or(0);
+    let size = count(record, "size_bytes") as f64 / 1024.0;
+    let mut parts = vec![format!("{size:.0} KB"), views_text(record)];
     let protected = &record["password_protected"];
-    let password = if protected.as_i64() == Some(1) || protected.as_bool() == Some(true) {
-        crate::i18n::t(" · password")
-    } else {
-        ""
-    };
-    let args: [&dyn std::fmt::Display; 4] = [&created, &size, &views, &password];
-    let image = if views == 1 {
-        crate::i18n::tf("{} · {} KB · {} view{}", &args)
-    } else {
-        crate::i18n::tf("{} · {} KB · {} views{}", &args)
-    };
-    match time("expires_at") {
-        Some(end) => format!("{image}\n{}", crate::i18n::tf("Link expires {}", &[&end])),
-        None => image,
+    if protected.as_i64() == Some(1) || protected.as_bool() == Some(true) {
+        parts.push(crate::i18n::t("password").to_owned());
     }
+    if let Some(end) = time("expires_at") {
+        parts.push(crate::i18n::tf("expires {}", &[&end]));
+    }
+    let created = time("created_at").unwrap_or_default();
+    format!("{created}\n{}", parts.join(" · "))
+}
+
+/// An account in the choice of the guided setup. Two accounts can have the same name.
+pub fn account_label(account: &Account) -> String {
+    let id = crate::i18n::tf("Account ID …{}", &[&&account.id[24..]]);
+    format!("{}\n{id}", account.name)
+}
+
+/// The last entry in the choice of the Worker.
+pub fn new_worker_label() -> String {
+    format!(
+        "{}\n{}",
+        crate::i18n::t("Create a new Worker"),
+        crate::i18n::t("Existing ones stay as they are")
+    )
 }
 
 /// The entry of a Worker in the choice of the guided setup.
@@ -313,7 +501,8 @@ pub fn worker_label(worker: &ExistingWorker) -> String {
         crate::i18n::Language::Turkish => format!("{day}.{month}.{year}"),
         crate::i18n::Language::English => format!("{year}-{month}-{day}"),
     };
-    crate::i18n::tf("{} · last changed {}", &[&worker.name, &date])
+    let changed = crate::i18n::tf("last changed {}", &[&date]);
+    format!("{}\n{changed}", worker.name)
 }
 
 /// What to ask before the bundled version replaces the code of `worker`; `None` when it is
@@ -336,14 +525,14 @@ pub fn replace_question(worker: &ExistingWorker) -> Option<String> {
 /// which no Worker holds.
 fn password_warning() -> &'static str {
     crate::i18n::t(
-        "If you use a password for new uploads, set it again afterwards in Cloudflare › Connection: this computer cannot read it, and until then new uploads have none.",
+        "If you use a password for new uploads, set it again afterwards in the Cloudflare window: this computer cannot read it, and until then new uploads have none.",
     )
 }
 
 /// What to know after such a pairing.
-fn password_reminder() -> &'static str {
+pub fn password_reminder() -> &'static str {
     crate::i18n::t(
-        "New uploads have no password: anyone with the link can open the image. If you used a password before, set it again in Cloudflare › Connection.",
+        "New uploads have no password: anyone with the link can open the image. If you used a password before, set it again in the Cloudflare window.",
     )
 }
 
@@ -372,12 +561,6 @@ pub fn repair_question(worker: &str, password_known: bool) -> String {
     } else {
         format!("{question}\n\n{}", password_warning())
     }
-}
-
-/// The message after a repair that could not keep the password for new uploads.
-pub fn repaired_without_password() -> String {
-    let repaired = crate::i18n::t("The connection is repaired.");
-    format!("{repaired}\n\n{}", password_reminder())
 }
 
 /// What to ask before the Worker is deleted. `images` is how many it stores, if that is known.
@@ -452,10 +635,12 @@ pub struct SetupEnd {
 /// The message at the end of the guided setup.
 pub fn ready_message(end: SetupEnd) -> String {
     let message = match (end.ready, end.uploads) {
-        (true, true) => crate::i18n::t("Connected. The screenshot is uploading now."),
+        (true, true) => {
+            crate::i18n::t("Connected. The screenshot is uploaded when you close this window.")
+        }
         (true, false) => crate::i18n::t("Connected. You can now use Upload."),
         (false, true) => crate::i18n::t(
-            "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried now, and if it fails, try again shortly.",
+            "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried when you close this window, and if it fails, try again shortly.",
         ),
         (false, false) => crate::i18n::t(
             "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online.",
@@ -492,11 +677,12 @@ pub enum Purpose {
 }
 
 impl Purpose {
-    /// The status while the browser waits for the user.
-    pub fn status(self) -> &'static str {
+    /// What the sign-in leads to, shown while the browser waits for the user; for the setup also
+    /// before that.
+    pub fn text(self) -> &'static str {
         match self {
             Self::Setup => crate::i18n::t(
-                "Sign in to Cloudflare in the browser and grant permission. Nothing is uploaded meanwhile.",
+                "Your screenshots are uploaded only to the Worker in your own Cloudflare account. Nothing is sent until you connect.",
             ),
             Self::Update => crate::i18n::t(
                 "In the browser, authorize the account that holds the Worker; the address, links and images stay.",
@@ -505,7 +691,7 @@ impl Purpose {
                 "In the browser, authorize the account that holds the Worker; it then gets new keys for this computer.",
             ),
             Self::DeleteWorker => crate::i18n::t(
-                "In the browser, authorize the account that holds the Worker; it is deleted right after that. Close this window to cancel.",
+                "In the browser, authorize the account that holds the Worker; it is deleted right after that.",
             ),
         }
     }
@@ -514,8 +700,10 @@ impl Purpose {
 /// What the window's background thread is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task {
-    /// Reads statistics, images or the Workers of an account.
+    /// Reads the statistics with the first images, or the Workers of an account.
     Load,
+    /// Reads the next images of the list, which can be used meanwhile.
+    LoadMore,
     /// Waits for the consent in the browser.
     SignIn,
     /// Changes something in the cloud: the Worker, its settings or an image.
@@ -527,7 +715,7 @@ impl Task {
     /// once because nobody needs the result.
     pub fn closing_status(self) -> Option<&'static str> {
         match self {
-            Self::Load => None,
+            Self::Load | Self::LoadMore => None,
             Self::SignIn => Some(crate::i18n::t("Cancelling the Cloudflare sign-in…")),
             Self::Change => Some(crate::i18n::t(
                 "The window closes as soon as the running Cloudflare step has ended…",
@@ -597,7 +785,7 @@ mod tests {
         values.map(str::to_owned)
     }
 
-    const DEFAULTS: [&str; 7] = ["50", "20", "1000", "10", "800", "30", "90"];
+    const DEFAULTS: [&str; 7] = ["50", "30", "20", "1000", "800", "10", "90"];
 
     #[test]
     fn the_defaults_of_the_worker_survive_loading_and_saving() {
@@ -629,16 +817,21 @@ mod tests {
             let mut fields = shown();
             assert_eq!(
                 fields,
-                texts(["50", "20", "1000", "1.4", "524.3", "30", "90"])
+                texts(["50", "30", "20", "1000", "524.3", "1.4", "90"])
             );
             let unchanged = read_limits(&fields, &stored).map(Value::Object);
             assert_eq!(unchanged, Ok(stored.clone()));
+            assert!(
+                !limits_changed(&fields, &stored),
+                "there is nothing to save"
+            );
 
-            fields[3] = "2".to_owned();
+            fields[5] = "2".to_owned();
+            assert!(limits_changed(&fields, &stored));
             let changed = read_limits(&fields, &stored).expect("valid limits");
             assert_eq!(changed["max_image_bytes"], 2 * 1024 * 1024);
             assert_eq!(changed["max_storage_bytes"], 524_288_000);
-            assert_eq!(LIMITS[3].shown(1024), "0.1", "never shown as nothing");
+            assert_eq!(LIMITS[5].shown(1024), "0.1", "never shown as nothing");
 
             // A stored value that the Worker would refuse is not sent back to it.
             let refused = json!({"max_storage_bytes": 900_500_000});
@@ -659,11 +852,11 @@ mod tests {
         in_english(|| {
             let ranges = [
                 (1, 5000),
+                (1, 3650),
                 (1, 1000),
                 (1, 20_000),
-                (1, 10),
                 (2, 800),
-                (1, 3650),
+                (1, 10),
                 (1, 100),
             ];
             for (index, (min, max)) in ranges.into_iter().enumerate() {
@@ -782,7 +975,7 @@ mod tests {
     fn warning(list: &ImageList, kept: &str, days: &str) -> Option<String> {
         let mut fields = texts(DEFAULTS);
         fields[0] = kept.to_owned();
-        fields[5] = days.to_owned();
+        fields[1] = days.to_owned();
         // The lowest storage limit, which deletes nothing.
         fields[4] = "2".to_owned();
         let settings = read_limits(&fields, &Value::Null).expect("valid limits");
@@ -817,7 +1010,8 @@ mod tests {
                 )
             );
             let both = warning(&list, "1", "1").expect("a warning");
-            assert!(both.contains("Only the latest 1 images"), "{both}");
+            assert!(both.contains("Only the latest image is kept"), "{both}");
+            assert!(both.contains("with their links: 2."), "{both}");
             assert!(both.contains("older than 1 day are"), "{both}");
         });
     }
@@ -835,24 +1029,179 @@ mod tests {
     }
 
     #[test]
-    fn the_status_puts_a_near_limit_first() {
+    fn the_first_field_out_of_line_with_its_stored_value_makes_the_limits_worth_saving() {
+        let stored = json!({"max_active": 50});
+        let mut fields: [String; LIMITS.len()] =
+            std::array::from_fn(|index| LIMITS[index].text(&stored));
+        assert_eq!(fields, texts(["50", "", "", "", "", "", ""]));
+        assert!(!limits_changed(&fields, &stored));
+        for index in 0..fields.len() {
+            let shown = std::mem::replace(&mut fields[index], "7".to_owned());
+            assert!(limits_changed(&fields, &stored), "field {index}");
+            fields[index] = shown;
+        }
+        fields[0] = "5".to_owned();
+        assert!(limits_changed(&fields, &stored), "half of a number");
+        fields[0] = "050".to_owned();
+        assert!(!limits_changed(&fields, &stored), "the same number");
+    }
+
+    /// The statistics as the Worker sends them.
+    fn stats(images: u64, bytes: u64) -> Value {
+        json!({
+            "daily": {"uploads": 2, "views": 14}, "monthly": {"uploads": 9, "views": 48},
+            "images": {"active": images, "stored_bytes": bytes},
+        })
+    }
+
+    #[test]
+    fn the_numbers_stand_where_they_matter() {
         in_english(|| {
-            let calm = LimitWarning::default();
+            let some = stats(6, 2_460_000);
+            assert_eq!(stored_text(&some), "6 images · 2.5 MB");
+            assert_eq!(stored_text(&stats(1, 40_000)), "1 image · 0.0 MB");
+            assert_eq!(stored_text(&stats(0, 0)), "No images yet");
+            assert_eq!(month_text(&some), "9 uploads · 48 views");
+            let one = json!({"monthly": {"uploads": 1, "views": 1}});
+            assert_eq!(month_text(&one), "1 upload · 1 view");
+            let used = ["now 6", "", "today 2", "today 14", "now 2.5", "", ""];
+            assert_eq!(usage(&some), used);
+        });
+        let _lock = lock(&TEST_LANGUAGE_LOCK);
+        set_preference(LanguagePreference::Turkish);
+        let some = stats(6, 2_460_000);
+        let turkish = [
+            stored_text(&some),
+            month_text(&some),
+            usage(&some)[2].clone(),
+        ];
+        set_preference(LanguagePreference::System);
+        let expected = [
+            "6 görsel · 2,5 MB",
+            "9 yükleme · 48 görüntülenme",
+            "bugün 2",
+        ];
+        assert_eq!(turkish, expected);
+    }
+
+    #[test]
+    fn a_near_limit_is_marked_at_the_number_it_is_about() {
+        let warning = |field: &str| limit_warning(&json!({"warning": {field: true}}));
+        for (field, limit) in [
+            ("uploads", "daily_upload_limit"),
+            ("views", "daily_view_limit"),
+            ("storage", "max_storage_bytes"),
+        ] {
+            let marked = near(warning(field));
+            let expected = LIMITS.map(|limit_field| limit_field.field == limit);
+            assert_eq!(marked, expected, "{field}");
+        }
+        assert_eq!(near(limit_warning(&json!({}))), [false; LIMITS.len()]);
+    }
+
+    #[test]
+    fn the_page_says_what_is_wrong_and_offers_the_way_out() {
+        const NEAR: LimitWarning = LimitWarning {
+            uploads: true,
+            views: false,
+            storage: true,
+        };
+        const NEAR_TEXT: &str = "Near or at a limit: uploads, storage";
+        let loaded = Status {
+            loaded: true,
+            ..Status::default()
+        };
+        in_english(|| {
+            let fine = head(loaded);
+            assert_eq!((fine.title, fine.main), ("Connected", None));
+            assert_eq!((fine.alert.as_str(), fine.note), ("", ""));
+            assert!(fine.numbers && fine.password);
+            assert_eq!(head(Status::default()), fine, "nothing moves after loading");
+
+            // A near limit and an update do not hide each other.
+            let update = head(Status {
+                outdated: true,
+                warning: NEAR,
+                ..loaded
+            });
             assert_eq!(
-                loaded_status(false, false, calm),
-                "Connected · Statistics are up to date."
+                (update.title, update.main),
+                ("Connected", Some(Main::Update))
             );
-            assert_eq!(
-                loaded_status(false, true, calm),
-                "Connected · No images uploaded yet."
-            );
-            let stats = json!({"warning": {"uploads": true, "views": false, "storage": true}});
-            assert_eq!(
-                loaded_status(true, false, limit_warning(&stats)),
-                "Near or at a limit: uploads, storage\r\n\
-                 A Worker update is available. Press Update Worker."
-            );
-            assert_eq!(limit_warning(&json!({})), calm);
+            assert_eq!(update.alert, NEAR_TEXT);
+            assert!(update.note.starts_with("A Worker update"), "{update:?}");
+            assert!(update.numbers && update.password);
+
+            let failed = head(Status {
+                problem: "It did not work.",
+                warning: NEAR,
+                ..loaded
+            });
+            assert_eq!(failed.alert, format!("It did not work.\n{NEAR_TEXT}"));
+            assert_eq!(failed.main, None);
+
+            let unreachable = Status {
+                unreachable: true,
+                outdated: true,
+                problem: "No answer.",
+                warning: NEAR,
+                ..Status::default()
+            };
+            let head_of = head(unreachable);
+            assert_eq!(head_of.title, "Could not reach the Worker");
+            assert_eq!(head_of.main, Some(Main::Retry));
+            assert_eq!((head_of.alert.as_str(), head_of.note), ("No answer.", ""));
+            assert!(!head_of.numbers && head_of.password, "nothing was loaded");
+            let before = head(Status {
+                loaded: true,
+                ..unreachable
+            });
+            assert!(before.numbers, "the numbers from before stay");
+
+            // Without a key nothing else can be done, also when the numbers are there.
+            for problem in ["", "The key file cannot be read."] {
+                let broken = head(Status {
+                    broken: true,
+                    loaded: true,
+                    problem,
+                    ..unreachable
+                });
+                assert_eq!(broken.title, "The connection needs a repair");
+                assert_eq!(broken.main, Some(Main::Repair));
+                assert_eq!(broken.alert, problem);
+                assert!(broken.note.contains("no valid key"), "{broken:?}");
+                assert!(!broken.numbers && !broken.password);
+            }
+
+            // Of a deleted Worker only the connection to it can still be removed.
+            let deleted = head(Status {
+                deleted: true,
+                broken: true,
+                loaded: true,
+                problem: "The settings cannot be written.",
+                ..unreachable
+            });
+            assert_eq!((deleted.title, deleted.main), ("Worker deleted", None));
+            assert_eq!(deleted.alert, "The settings cannot be written.");
+            assert_eq!(deleted.note, "");
+            assert!(!deleted.numbers && !deleted.password);
+        });
+    }
+
+    #[test]
+    fn the_line_under_the_list_counts_what_it_shows() {
+        in_english(|| {
+            let mut list = ImageList::new(3);
+            list.append(&page(&[record(1, 0), record(2, 1)], Some(2)), ORIGIN);
+            assert_eq!(list.status(), "2 of 3 images");
+            list.append(&page(&[record(3, 2)], None), ORIGIN);
+            assert_eq!(list.status(), "3 images");
+            for number in [1, 2] {
+                list.remove(&id(number));
+            }
+            assert_eq!(list.status(), "1 image");
+            list.remove(&id(3));
+            assert_eq!(list.status(), "", "the view says that there is none");
         });
     }
 
@@ -868,14 +1217,14 @@ mod tests {
             assert_ne!(created, end);
             assert_eq!(
                 image_label(&record),
-                format!("{created} · 2 KB · 1 view · password\nLink expires {end}")
+                format!("{created}\n2 KB · 1 view · password · expires {end}")
             );
             record["views"] = json!(3);
             record["password_protected"] = json!(false);
             record["expires_at"] = Value::Null;
             assert_eq!(
                 image_label(&record),
-                format!("{created} · 2 KB · 3 views"),
+                format!("{created}\n2 KB · 3 views"),
                 "a Worker that names no end"
             );
         });
@@ -895,9 +1244,13 @@ mod tests {
         in_english(|| {
             assert_eq!(
                 worker_label(&dated),
-                "isolmass-share-abc · last changed 2026-11-05"
+                "isolmass-share-abc\nlast changed 2026-11-05"
             );
             assert_eq!(worker_label(&worker("", None)), "isolmass-share-abc");
+            assert_eq!(
+                new_worker_label(),
+                "Create a new Worker\nExisting ones stay as they are"
+            );
         });
         let _lock = lock(&TEST_LANGUAGE_LOCK);
         set_preference(LanguagePreference::Turkish);
@@ -970,9 +1323,13 @@ mod tests {
             for text in &before {
                 assert!(text.contains("set it again afterwards"), "{text}");
             }
-            for text in after.iter().chain([&repaired_without_password()]) {
+            for text in after
+                .iter()
+                .map(String::as_str)
+                .chain([password_reminder()])
+            {
                 assert!(text.contains("New uploads have no password"), "{text}");
-                assert!(text.contains("Cloudflare › Connection"), "{text}");
+                assert!(text.contains("in the Cloudflare window"), "{text}");
             }
         });
     }
@@ -1030,11 +1387,14 @@ mod tests {
                 })
             };
             let ready = message(true, true);
-            assert_eq!(ready, "Connected. The screenshot is uploading now.");
+            assert_eq!(
+                ready,
+                "Connected. The screenshot is uploaded when you close this window."
+            );
             let idle = message(true, false);
             assert_eq!(idle, "Connected. You can now use Upload.");
             let trying = message(false, true);
-            assert!(trying.contains("the upload is tried now"), "{trying}");
+            assert!(trying.contains("tried when you close"), "{trying}");
             let waiting = message(false, false);
             assert!(waiting.ends_with("to come online."), "{waiting}");
             // The user learns that there may be another Worker with older images.
@@ -1087,21 +1447,32 @@ mod tests {
     fn the_sign_in_tells_what_follows_it() {
         in_english(|| {
             for (purpose, part) in [
-                (Purpose::Setup, "Nothing is uploaded"),
+                (Purpose::Setup, "Nothing is sent until you connect"),
                 (Purpose::Update, "links and images stay"),
                 (Purpose::Repair, "new keys"),
                 (Purpose::DeleteWorker, "is deleted right after that"),
             ] {
-                let status = purpose.status();
-                assert!(status.contains(part), "{purpose:?}: {status}");
+                let text = purpose.text();
+                assert!(text.contains(part), "{purpose:?}: {text}");
             }
         });
     }
 
     #[test]
+    fn an_account_in_the_choice_is_told_from_one_with_the_same_name() {
+        let account = Account {
+            id: "0123456789abcdef01234567".to_owned() + "9f3a12c4",
+            name: "Deniz".to_owned(),
+        };
+        in_english(|| assert_eq!(account_label(&account), "Deniz\nAccount ID …9f3a12c4"));
+    }
+
+    #[test]
     fn closing_waits_only_for_what_changes_something() {
         in_english(|| {
-            assert_eq!(Task::Load.closing_status(), None);
+            for reading in [Task::Load, Task::LoadMore] {
+                assert_eq!(reading.closing_status(), None);
+            }
             let sign_in = Task::SignIn.closing_status().expect("a status");
             let change = Task::Change.closing_status().expect("a status");
             assert!(sign_in.starts_with("Cancelling"), "{sign_in}");

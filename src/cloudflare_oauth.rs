@@ -44,6 +44,12 @@ pub struct Authorization {
 pub struct AccessToken(String);
 
 impl AccessToken {
+    /// One without the form of a token, which is not revoked, for the tests of other modules.
+    #[cfg(test)]
+    pub(crate) fn invalid() -> Self {
+        Self(String::new())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

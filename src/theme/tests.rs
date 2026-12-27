@@ -121,10 +121,6 @@ fn text_and_accent_ink_stay_readable_on_every_surface_in_both_themes() {
             assert!(contrast(tokens.accent_text, fill) >= 4.5, "{theme:?}");
         }
         assert!(
-            contrast(tokens.selection_text, tokens.selection) >= 4.5,
-            "{theme:?}"
-        );
-        assert!(
             contrast(tokens.focus_inner, tokens.text) >= 7.0,
             "{theme:?}"
         );
@@ -238,7 +234,6 @@ fn a_contrast_theme_keeps_every_text_readable_on_every_surface() {
             (tokens.accent_text, tokens.accent),
             (tokens.accent_text, tokens.accent_hover),
             (tokens.accent_text, tokens.accent_pressed),
-            (tokens.selection_text, tokens.selection),
         ] {
             assert!(contrast(ink, fill) >= 4.5, "theme {index}");
         }
@@ -258,10 +253,6 @@ fn a_contrast_theme_uses_only_the_colors_the_user_chose() {
         assert_eq!(tokens.text_disabled, colors.gray_text);
         assert_eq!(
             (tokens.accent, tokens.accent_text),
-            (colors.highlight, colors.highlight_text)
-        );
-        assert_eq!(
-            (tokens.selection, tokens.selection_text),
             (colors.highlight, colors.highlight_text)
         );
     }

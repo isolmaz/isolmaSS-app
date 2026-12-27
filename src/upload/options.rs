@@ -86,6 +86,13 @@ impl Offer {
     }
 }
 
+/// Why a password cannot be used.
+pub fn password_refusal() -> &'static str {
+    crate::i18n::t(
+        "The password needs at least 12 characters and at most 128 UTF-8 bytes; leave it empty for the usual setting.",
+    )
+}
+
 /// The password typed into the dialog, `None` for an empty field, or why it cannot be used.
 pub fn read_password(text: String) -> Result<Option<String>, &'static str> {
     if text.is_empty() {
@@ -93,9 +100,7 @@ pub fn read_password(text: String) -> Result<Option<String>, &'static str> {
     } else if crate::cloudflare_setup::valid_image_password(&text) {
         Ok(Some(text))
     } else {
-        Err(crate::i18n::t(
-            "The password needs at least 12 characters and at most 128 UTF-8 bytes; leave it empty for the usual setting.",
-        ))
+        Err(password_refusal())
     }
 }
 

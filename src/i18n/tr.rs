@@ -5,7 +5,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         " You may lack Workers access in the chosen account, or the app's OAuth client may be private to its own account; try another account.",
         " Seçilen hesapta Workers yetkiniz olmayabilir ya da uygulamanın OAuth istemcisi yalnızca kendi hesabına açık (private) olabilir; başka bir hesap seçmeyi deneyin.",
     ),
-    (" · password", " · şifreli"),
     (
         "%LOCALAPPDATA% is unavailable; the upload keys cannot be protected.",
         "%LOCALAPPDATA% kullanılamıyor; yükleme anahtarları korunamaz.",
@@ -15,13 +14,25 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "'{}' kullanılamıyor: {}\nÖnceki '{}' kısayolu korunsun mu? Hayır seçerseniz yeni bir kısayol atayana kadar bildirim alanındaki simgeden yakalayabilirsiniz.",
     ),
     (
-        "1 · Grant permission in Cloudflare",
-        "1 · Cloudflare hesabında izin verin",
+        "Share with your Cloudflare account",
+        "Cloudflare hesabınızla paylaşın",
     ),
-    ("2 · Choose the account", "2 · Kurulacak hesabı seçin"),
     (
-        "A Worker update is available. Press Update Worker.",
-        "Worker güncellemesi hazır. “Worker'ı güncelle” düğmesine basın.",
+        "Sign in to Cloudflare on the page that opens in the browser.",
+        "Tarayıcıda açılan sayfada Cloudflare'e giriş yapın.",
+    ),
+    (
+        "Allow the account that should host your Worker. If you have several accounts, allow only that one.",
+        "Worker'ınızı barındıracak hesaba izin verin. Birden fazla hesabınız varsa yalnızca o hesaba izin verin.",
+    ),
+    (
+        "Come back to this window; setup finishes here.",
+        "Bu pencereye dönün; kurulum burada tamamlanır.",
+    ),
+    ("Choose the account", "Hesabı seçin"),
+    (
+        "A Worker update is available.\nIn the browser, allow the account that owns this address.",
+        "Worker güncellemesi hazır.\nTarayıcıda bu adresin bulunduğu hesaba izin verin.",
     ),
     (
         "Access to the Cloudflare Workers subdomain was denied.",
@@ -44,7 +55,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Başka bir işlem isolmaSS ayarlarını güncelliyor; yeniden kaydetmeyi deneyin.",
     ),
     ("Arrow", "Ok"),
-    ("At the limit", "Sınıra ulaşınca"),
+    (
+        "Stop new uploads near a limit",
+        "Sınıra yaklaşınca yüklemeyi durdur",
+    ),
     ("Blur", "Bulanıklaştır"),
     (
         "Blur (not secure redaction)",
@@ -86,17 +100,12 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Checking for updates", "Güncellemeler denetleniyor"),
     (
-        "Choose an account; a new Worker is created only in the account you choose.",
-        "Hesabı seçin; yalnızca seçilen hesabınızda yeni Worker oluşturulur.",
+        "A new Worker is created only in the account you choose.",
+        "Yeni Worker yalnızca seçtiğiniz hesapta oluşturulur.",
     ),
-    ("Choose an account.", "Bir hesap seçin."),
     (
         "Choose the screenshots folder",
         "Ekran görüntüsü klasörünü seçin",
-    ),
-    (
-        "Choose what happens at the limit.",
-        "Sınıra ulaşıldığında ne olacağını seçin.",
     ),
     ("Click a window to select it", "Pencereyi tıklayarak seç"),
     (
@@ -220,17 +229,12 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Manage Cloudflare sharing", "Cloudflare paylaşımını yönet"),
     ("Cloudflare sharing", "Cloudflare paylaşımı"),
     ("Connected", "Bağlı"),
+    ("No images yet", "Henüz görsel yok"),
+    ("Could not reach the Worker", "Worker'a ulaşılamadı"),
+    ("The connection needs a repair", "Bağlantı onarılmalı"),
     (
-        "Connected · No images uploaded yet.",
-        "Bağlı · Henüz yüklenmiş görsel yok.",
-    ),
-    (
-        "Connected · Statistics are up to date.",
-        "Bağlı · Güncel istatistikler alındı.",
-    ),
-    (
-        "Connected. The screenshot is uploading now.",
-        "Bağlantı kuruldu. Ekran görüntüsü şimdi yükleniyor.",
+        "Connected. The screenshot is uploaded when you close this window.",
+        "Bağlantı kuruldu. Bu pencereyi kapattığınızda ekran görüntüsü yüklenir.",
     ),
     (
         "Connected. You can now use Upload.",
@@ -526,10 +530,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Yükleme başlatılamadı: {}",
     ),
     (
-        "Could not update the Worker; see the message for details.",
-        "Worker güncellenemedi; ayrıntılar açılan iletide.",
-    ),
-    (
         "Could not write the staged update: {}",
         "Hazırlanan güncelleme yazılamadı: {}",
     ),
@@ -572,9 +572,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Image deleted.", "Görsel silindi."),
     ("Image password", "Görsel şifresi"),
+    ("Password for new uploads", "Yeni yüklemelerin şifresi"),
     (
-        "Image password for new uploads (empty: none)",
-        "Yeni yüklemeler için görsel şifresi (boş: şifresiz)",
+        "At least 12 characters. If you leave it empty, new uploads have no password.",
+        "En az 12 karakter. Boş bırakırsanız yeni yüklemeler şifresiz olur.",
+    ),
+    (
+        "New uploads have no password now.",
+        "Yeni yüklemeler artık şifresiz.",
     ),
     ("Image size (MB)", "Görsel boyutu (MB)"),
     ("Images", "Görseller"),
@@ -645,6 +650,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Delete older images?", "Eski görseller silinsin mi?"),
     ("Save and delete", "Kaydet ve sil"),
     (
+        "Only the latest image is kept. Older images deleted now, with their links: {}.",
+        "Yalnızca en son görsel saklanır. Bağlantılarıyla birlikte şimdi silinecek eski görsel sayısı: {}.",
+    ),
+    (
         "Only the latest {} images are kept. Older images deleted now, with their links: {}.",
         "Yalnızca son {} görsel saklanır. Bağlantılarıyla birlikte şimdi silinecek eski görsel sayısı: {}.",
     ),
@@ -667,15 +676,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Link copied to the clipboard.",
         "Bağlantı panoya kopyalandı.",
     ),
-    (
-        "Load the current limits with Refresh first.",
-        "Önce “Yenile” düğmesiyle güncel sınırları alın.",
-    ),
-    (
-        "Loading statistics and images…",
-        "İstatistikler ve görseller yükleniyor…",
-    ),
-    ("Loading statistics…", "İstatistikler yükleniyor…"),
+    ("Saved.", "Kaydedildi."),
+    ("Loading…", "Yükleniyor…"),
     (
         "Looking for emails and phone numbers…",
         "E-posta ve telefon numaraları aranıyor…",
@@ -724,10 +726,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Not connected", "Bağlı değil"),
     (
-        "Not connected · The screenshot stays on this computer.",
-        "Bağlantı kurulmadı · Ekran görüntüsü bu bilgisayarda kalır.",
-    ),
-    (
         "Not exported: the redaction is still running. Try again when it finishes.",
         "Dışa aktarılmadı: karartma sürüyor. Bitince yeniden deneyin.",
     ),
@@ -758,11 +756,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Press to take a screenshot",
         "Ekran görüntüsü almak için basın",
     ),
-    ("More settings", "Diğer ayarlar"),
-    (
-        "format, theme, language, notifications",
-        "biçim, tema, dil, bildirim",
-    ),
+    ("Capture", "Yakalama"),
+    ("Copying and saving", "Kopyalama ve kaydetme"),
+    ("Sharing", "Paylaşım"),
+    ("App", "Uygulama"),
     ("Quit requested", "Çıkış istendi"),
     ("isolmaSS stays open", "isolmaSS açık kalıyor"),
     (
@@ -812,10 +809,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Select a screen region first.",
         "Önce bir ekran bölgesi seçin.",
     ),
-    (
-        "Select an image in the list first.",
-        "Önce listeden bir görsel seçin.",
-    ),
     ("Select the whole monitor", "Monitörün tamamını seç"),
     ("All commands", "Tüm komutlar"),
     (
@@ -844,27 +837,20 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Settings were invalid and have been reset. The original was preserved at {}.",
         "Ayarlar geçersizdi ve sıfırlandı. Özgün dosya {} konumunda saklandı.",
     ),
-    (
-        "Setup did not finish. Choose Continue with Cloudflare again.",
-        "Kurulum tamamlanamadı. “Cloudflare ile devam et” düğmesine yeniden basın.",
-    ),
     ("Shortcut conflict", "Kısayol çakışması"),
     ("Shortcut unavailable", "Kısayol kullanılamıyor"),
     (
         "Show or hide extra tools",
         "Diğer araçları göster veya gizle",
     ),
-    (
-        "Sign in to Cloudflare in the browser and grant permission. Nothing is uploaded meanwhile.",
-        "Tarayıcıda Cloudflare'e giriş yapıp izin verin. Bu sırada hiçbir şey yüklenmez.",
-    ),
+    ("Continue in the browser", "Tarayıcıda devam edin"),
+    ("One moment", "Biraz bekleyin"),
     ("Skip this version", "Bu sürümü atla"),
     (
         "Start isolmaSS whenever you sign in to Windows? You can switch this off in Settings.",
         "Windows oturumunu her açtığınızda isolmaSS başlatılsın mı? Bunu Ayarlar'dan kapatabilirsiniz.",
     ),
     ("Start with Windows", "Windows ile başlat"),
-    ("Stop new uploads", "Yeni yüklemeleri durdur"),
     ("Stopped", "İşlem durdu"),
     ("System", "Sistem"),
     ("Text", "Metin"),
@@ -902,10 +888,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The Cloudflare keys could not be opened for this Windows user: {}",
         "Cloudflare anahtarları bu Windows kullanıcısı için açılamadı: {}",
-    ),
-    (
-        "The Cloudflare operation failed; see the message for details.",
-        "Cloudflare işlemi başarısız; ayrıntılar açılan iletide.",
     ),
     (
         "The Cloudflare request has an invalid address or key.",
@@ -956,8 +938,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Worker hesabınıza kuruldu ve bu bilgisayarla eşleştirildi. workers.dev adresinin etkinleşmesi birkaç dakika sürebilir.",
     ),
     (
-        "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried now, and if it fails, try again shortly.",
-        "Worker hesabınıza kuruldu ve bu bilgisayarla eşleştirildi. workers.dev adresinin etkinleşmesi birkaç dakika sürebilir; yükleme şimdi denenecek, olmazsa biraz sonra tekrar deneyin.",
+        "The Worker is installed in your account and paired with this computer. Its workers.dev address can take a few minutes to come online; the upload is tried when you close this window, and if it fails, try again shortly.",
+        "Worker hesabınıza kuruldu ve bu bilgisayarla eşleştirildi. workers.dev adresinin etkinleşmesi birkaç dakika sürebilir; bu pencereyi kapattığınızda yükleme denenir, olmazsa biraz sonra tekrar deneyin.",
     ),
     (
         "The Worker was installed but the local connection could not be saved.",
@@ -970,10 +952,6 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     (
         "The capture overlay could not be made visible.",
         "Yakalama katmanı görünür hâle getirilemedi.",
-    ),
-    (
-        "The consent page opens in the browser. After granting permission, come back to this window; setup finishes here.",
-        "İzin sayfası tarayıcıda açılır. İzin verdikten sonra bu pencereye dönün; kurulum burada tamamlanır.",
     ),
     (
         "The current settings are kept. {}",
@@ -1217,16 +1195,21 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bu bilgisayarın Worker'ı Cloudflare'de aranamadı ({}).",
     ),
     ("This version was skipped.", "Bu sürüm atlandı."),
-    (
-        "Today: uploads {} · views {}\r\nThis month: uploads {} · views {}\r\nActive images: {} · {} MB\r\nWatch your Cloudflare account's overall usage in its dashboard.",
-        "Bugün: {} yükleme · {} görüntülenme\r\nBu ay: {} yükleme · {} görüntülenme\r\nEtkin görsel: {} · {} MB\r\nCloudflare hesabınızın genel kullanımını kendi panelinizden izleyin.",
-    ),
+    ("Stored", "Saklanan"),
+    ("Show the stored images", "Saklanan görselleri göster"),
+    ("This month", "Bu ay"),
+    ("1 upload", "1 yükleme"),
+    ("{} uploads", "{} yükleme"),
+    ("1 image · {} MB", "1 görsel · {} MB"),
+    ("{} images · {} MB", "{} görsel · {} MB"),
+    ("now {}", "şu an {}"),
+    ("today {}", "bugün {}"),
     (
         "Too many update redirects.",
         "Çok fazla güncelleme yönlendirmesi.",
     ),
     ("Tools", "Araçlar"),
-    ("Total storage (MB)", "Toplam depolama alanı (MB)"),
+    ("Total storage (MB)", "Toplam alan (MB)"),
     ("Try again", "Tekrar dene"),
     ("Turn off in Windows", "Windows'ta kapat"),
     ("Turn on in Windows", "Windows'ta aç"),
@@ -1299,7 +1282,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Looking for existing Workers in {}…",
         "{} hesabındaki mevcut Worker'lar aranıyor…",
     ),
-    ("{} · Choose the Worker", "{} · Worker'ı seçin"),
+    ("Choose the Worker", "Worker'ı seçin"),
     (
         "{} already has a Worker of isolmaSS. Reconnect to it to manage its images, or create a new one.",
         "{} hesabında isolmaSS'e ait bir Worker var. Görsellerini yönetmek için ona yeniden bağlanın veya yeni bir Worker oluşturun.",
@@ -1309,21 +1292,26 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Yeniden bağlanınca Worker'ın görselleri, bağlantıları ve ayarları kalır; Worker bu bilgisayar için yeni anahtarlar alır. Aynı Worker'ı kullanan başka bir bilgisayar erişimini kaybeder.",
     ),
     (
-        "If you use a password for new uploads, set it again afterwards in Cloudflare › Connection: this computer cannot read it, and until then new uploads have none.",
-        "Yeni yüklemeler için parola kullanıyorsanız sonrasında Cloudflare › Bağlantı bölümünden yeniden belirleyin: Bu bilgisayar parolayı okuyamıyor ve o zamana kadar yeni yüklemeler parolasız olur.",
+        "If you use a password for new uploads, set it again afterwards in the Cloudflare window: this computer cannot read it, and until then new uploads have none.",
+        "Yeni yüklemeler için şifre kullanıyorsanız sonrasında Cloudflare penceresinden yeniden belirleyin: Bu bilgisayar şifreyi okuyamıyor ve o zamana kadar yeni yüklemeler şifresiz olur.",
     ),
     (
-        "New uploads have no password: anyone with the link can open the image. If you used a password before, set it again in Cloudflare › Connection.",
-        "Yeni yüklemeler parolasız: Bağlantıya sahip olan herkes görseli açabilir. Daha önce parola kullandıysanız Cloudflare › Bağlantı bölümünden yeniden belirleyin.",
+        "New uploads have no password: anyone with the link can open the image. If you used a password before, set it again in the Cloudflare window.",
+        "Yeni yüklemeler şifresiz: Bağlantıya sahip olan herkes görseli açabilir. Daha önce şifre kullandıysanız Cloudflare penceresinden yeniden belirleyin.",
     ),
     (
         "The password for new uploads is deleted from this computer too. Set it again after you connect again.",
-        "Yeni yüklemelerin parolası da bu bilgisayardan silinir. Yeniden bağlandıktan sonra parolayı tekrar belirleyin.",
+        "Yeni yüklemelerin şifresi de bu bilgisayardan silinir. Yeniden bağlandıktan sonra şifreyi tekrar belirleyin.",
     ),
-    ("The connection is repaired.", "Bağlantı onarıldı."),
+    ("Connection repaired", "Bağlantı onarıldı"),
     ("Reconnect to this Worker", "Bu Worker'a yeniden bağlan"),
     ("Create a new Worker", "Yeni Worker oluştur"),
-    ("{} · last changed {}", "{} · son değişiklik {}"),
+    ("last changed {}", "son değişiklik {}"),
+    (
+        "Existing ones stay as they are",
+        "Mevcut olanlar aynen kalır",
+    ),
+    ("Account ID …{}", "Hesap kimliği …{}"),
     (
         "Replace the Worker's code?",
         "Worker'ın kodu değiştirilsin mi?",
@@ -1351,8 +1339,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Repair connection", "Bağlantıyı onar"),
     (
-        "This computer has no valid key for your Worker. Press Repair connection.",
-        "Bu bilgisayarda Worker'ınız için geçerli bir anahtar yok. “Bağlantıyı onar” düğmesine basın.",
+        "This computer has no valid key for your Worker.\nIn the browser, allow the account that owns this address.",
+        "Bu bilgisayarda Worker'ınız için geçerli bir anahtar yok.\nTarayıcıda bu adresin bulunduğu hesaba izin verin.",
     ),
     (
         "The Worker {} gets new keys, which are stored on this computer. Its images, links and settings stay.\n\nA Worker accepts the keys of one computer only: another computer that uses this Worker loses access to it.",
@@ -1367,12 +1355,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bu bilgisayarın Worker'ı aranıyor…",
     ),
     (
-        "The connection is not repaired; see the message for details.",
-        "Bağlantı onarılamadı; ayrıntılar açılan iletide.",
-    ),
-    (
-        "The connection is repaired, but the Worker does not answer yet. Press Refresh in a few minutes.",
-        "Bağlantı onarıldı ancak Worker henüz yanıt vermiyor. Birkaç dakika sonra “Yenile” düğmesine basın.",
+        "The connection is repaired, but the Worker does not answer yet. Try again in a few minutes.",
+        "Bağlantı onarıldı ancak Worker henüz yanıt vermiyor. Birkaç dakika sonra tekrar deneyin.",
     ),
     ("Delete Worker", "Worker'ı sil"),
     ("Delete permanently", "Kalıcı olarak sil"),
@@ -1386,17 +1370,15 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Cloudflare önce tarayıcıda izninizi ister.",
     ),
     (
-        "In the browser, authorize the account that holds the Worker; it is deleted right after that. Close this window to cancel.",
-        "Tarayıcıda Worker'ın bulunduğu hesaba izin verin; Worker hemen ardından silinir. Vazgeçmek için bu pencereyi kapatın.",
+        "In the browser, authorize the account that holds the Worker; it is deleted right after that.",
+        "Tarayıcıda Worker'ın bulunduğu hesaba izin verin; Worker hemen ardından silinir.",
     ),
     (
         "Deleting the Worker; keep this window open…",
         "Worker siliniyor; pencereyi kapatmayın…",
     ),
-    (
-        "The connection stays; see the message for details.",
-        "Bağlantı duruyor; ayrıntılar açılan iletide.",
-    ),
+    ("This computer", "Bu bilgisayar"),
+    ("The Worker and all its images", "Worker ve tüm görselleri"),
     (
         "The Worker is deleted, but the connection of this computer is not removed yet. Press Disconnect.",
         "Worker silindi ancak bu bilgisayarın bağlantısı henüz kaldırılmadı. “Bağlantıyı kaldır” düğmesine basın.",
@@ -1477,12 +1459,11 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "İmzalı kurulum doğrulanıyor. Kurulum sonrası isolmaSS yeniden başlatılır.",
     ),
     ("Version {} is ready", "{} sürümü hazır"),
-    ("View warning (daily)", "Görüntüleme uyarısı (günlük)"),
+    ("Daily views", "Günlük görüntülenme"),
     (
         "Viewing is never blocked; limits count this Worker only and do not guarantee the bill.",
         "Görüntüleme hiç engellenmez; sınırlar yalnızca bu Worker'ı sayar ve faturanın bu sınırda kalacağını garanti etmez.",
     ),
-    ("Warn only", "Yalnızca uyar"),
     ("Warn/stop at (%)", "Uyarı/durdurma eşiği (%)"),
     (
         "Windows denied access to the folder. Check its permissions or choose another folder.",
@@ -1633,8 +1614,10 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "{} is used by Windows or another app. The previous shortcut was kept; choose another key combination.",
         "{} Windows veya başka bir uygulama tarafından kullanılıyor. Eski kısayol korundu; başka bir tuş birleşimi seçin.",
     ),
-    ("{} · {} KB · {} views{}", "{} · {} KB · {} görüntülenme{}"),
-    ("{} · {} KB · {} view{}", "{} · {} KB · {} görüntülenme{}"),
+    ("{} views", "{} görüntülenme"),
+    ("1 view", "1 görüntülenme"),
+    ("password", "şifreli"),
+    ("expires {}", "bitiş {}"),
     ("{}%", "%{}"),
     ("&Take screenshot", "&Ekran görüntüsü al"),
     (
@@ -1671,16 +1654,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "No uploads yet. Use Upload in the editor to share a screenshot.",
         "Henüz yüklenen görsel yok. Ekran görüntüsünü paylaşmak için düzenleyicide “Yükle” düğmesini kullanın.",
     ),
+    ("Back", "Geri"),
+    ("1 image", "1 görsel"),
+    ("{} images", "{} görsel"),
+    ("{} of {} images", "{} / {} görsel"),
     (
-        "Recent images · Double-click to open",
-        "Son görseller · Açmak için çift tıklayın",
+        "Scroll the list to try again.",
+        "Tekrar denemek için listeyi kaydırın.",
     ),
-    (
-        "{} of {} images · Double-click to open",
-        "{} / {} görsel · Açmak için çift tıklayın",
-    ),
-    ("Load more", "Daha fazla"),
-    ("Loading more images…", "Diğer görseller yükleniyor…"),
     ("Uploading… {}%", "Yükleniyor… %{}"),
     ("Finishing…", "Tamamlanıyor…"),
     ("Copied", "Kopyalandı"),
@@ -1737,16 +1718,16 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "Bir ekran görüntüsü yükleniyor.",
     ),
     (
-        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region, or choose JPEG as the format in Settings › More settings and lower its quality there.",
-        "Bu ekran görüntüsü JPEG olarak bile {} MB; bir yükleme en fazla {} MB olabilir. Daha küçük bir alan seçin veya Ayarlar › Diğer ayarlar bölümünde biçim olarak JPEG'i seçip kalitesini düşürün.",
+        "This capture is {} MB even as JPEG, and an upload can be at most {} MB. Select a smaller region, or choose JPEG as the format in Settings › Copying and saving and lower its quality there.",
+        "Bu ekran görüntüsü JPEG olarak bile {} MB; bir yükleme en fazla {} MB olabilir. Daha küçük bir alan seçin veya Ayarlar › Kopyalama ve kaydetme bölümünde biçim olarak JPEG'i seçip kalitesini düşürün.",
     ),
     (
         "This computer's key no longer matches your Worker. Choose Repair connection in Settings › Manage.",
         "Bu bilgisayarın anahtarı artık Worker'ınızla eşleşmiyor. Ayarlar › Yönet bölümünde “Bağlantıyı onar” düğmesine basın.",
     ),
     (
-        "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › More settings or raise the limit in Cloudflare › Limits.",
-        "Bu ekran görüntüsü ({} MB), Worker'ınızın görsel başına sınırından büyük. Ayarlar › Diğer ayarlar bölümünde JPEG'e geçin veya Cloudflare › Sınırlar bölümünden sınırı artırın.",
+        "This capture ({} MB) is larger than your Worker's per-image limit. Switch to JPEG in Settings › Copying and saving or raise the limit in Cloudflare › Limits.",
+        "Bu ekran görüntüsü ({} MB), Worker'ınızın görsel başına sınırından büyük. Ayarlar › Kopyalama ve kaydetme bölümünde JPEG'e geçin veya Cloudflare › Sınırlar bölümünden sınırı artırın.",
     ),
     (
         "Today's upload limit is reached. It resets at {}, or raise it in Cloudflare › Limits.",
@@ -1804,12 +1785,4 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Choose color…", "Renk seç…"),
     ("Line width…", "Çizgi kalınlığı…"),
     ("Cut failed", "Metin kesme başarısız"),
-    (
-        "On the Cloudflare page, allow the account that should host your Worker. If you have several accounts, allow only that one.",
-        "Cloudflare sayfasında, Worker'ınızı barındıracak hesaba izin verin. Birden fazla hesabınız varsa yalnızca o hesaba izin verin.",
-    ),
-    (
-        "On the Cloudflare page, allow the account that owns {}.",
-        "Cloudflare sayfasında, {} adresine sahip olan hesaba izin verin.",
-    ),
 ];

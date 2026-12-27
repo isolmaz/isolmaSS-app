@@ -1,9 +1,11 @@
 //! Shared Win32 lifetime and modal-loop rules. Child windows never quit the UI thread.
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
 pub mod focus;
+pub mod form;
 pub mod scroll;
 #[cfg(test)]
 pub(crate) mod test_dialog;
@@ -170,7 +172,7 @@ impl Drop for OwnedWindow {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WindowKind {
     Overlay,
     Settings,
@@ -189,34 +191,56 @@ fn combo_dropped(target: HWND) -> bool {
         && unsafe { SendMessageW(target, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)) }.0 != 0
 }
 
-/// Posted by [`window_loop`] to a tabbed dialog for Ctrl+Tab / Ctrl+PageDown
-/// (`wparam` 1) and Ctrl+Shift+Tab / Ctrl+PageUp (`wparam` −1, which is
-/// `usize::MAX`). The dialog answers with [`next_tab`].
-pub const WM_SWITCH_TAB: u32 = WM_APP + 120;
-
-/// The tab a [`WM_SWITCH_TAB`] `wparam` selects from `current`, wrapping around
-/// the `count` tabs.
-pub fn next_tab(current: usize, count: usize, wparam: WPARAM) -> usize {
-    let step = (wparam.0 as isize).signum();
-    (current as isize + step).rem_euclid(count as isize) as usize
+/// Lets Enter press the button of the dialog that has the focus. Windows does that only for push
+/// buttons, not for switches. Returns whether the message was that key.
+fn press_with_enter(hwnd: HWND, message: &MSG) -> bool {
+    if message.message != WM_KEYDOWN
+        || message.wParam.0 != VK_RETURN.0 as usize
+        || !unsafe { IsChild(hwnd, message.hwnd) }.as_bool()
+        || !is_class(message.hwnd, "Button")
+    {
+        return false;
+    }
+    unsafe { SendMessageW(message.hwnd, BM_CLICK, WPARAM(0), LPARAM(0)) };
+    true
 }
 
-/// The tab-switch direction (1 or −1) a key press asks for, if any.
-fn tab_step(key: u32, ctrl: bool, shift: bool) -> Option<isize> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NEXT, VK_PRIOR, VK_TAB};
-    if !ctrl {
-        return None;
+/// Whether the message repeats Enter or Esc because the key is held down.
+fn is_held(message: &MSG) -> bool {
+    let keys = [VK_RETURN, VK_ESCAPE].map(|key| usize::from(key.0));
+    message.message == WM_KEYDOWN
+        && message.lParam.0 & (1 << 30) != 0
+        && keys.contains(&message.wParam.0)
+}
+
+/// Does what a key does in a whole dialog, whatever control has the focus. Returns whether the
+/// message needs nothing else.
+pub fn dialog_key(hwnd: HWND, kind: WindowKind, message: &MSG) -> Result<bool> {
+    // The first press can have opened or closed something, which must not get the key as well.
+    if is_held(message)
+        || (kind == WindowKind::Settings && crate::settings_window::handle_key(hwnd, message))
+        || press_with_enter(hwnd, message)
+    {
+        return Ok(true);
     }
-    match key {
-        key if key == VK_TAB.0 as u32 => Some(if shift { -1 } else { 1 }),
-        key if key == VK_NEXT.0 as u32 => Some(1),
-        key if key == VK_PRIOR.0 as u32 => Some(-1),
-        _ => None,
+    // Escape closes an open combo-box list first, like a native dialog.
+    if message.message != WM_KEYDOWN || combo_dropped(message.hwnd) {
+        return Ok(false);
     }
+    if message.wParam.0 == VK_ESCAPE.0 as usize {
+        // What it leaves depends on the view in the Cloudflare window.
+        let (command, id) = match kind {
+            WindowKind::CloudSettings => (WM_COMMAND, IDCANCEL.0 as usize),
+            _ => (WM_CLOSE, 0),
+        };
+        unsafe { PostMessageW(hwnd, command, WPARAM(id), LPARAM(0))? };
+        return Ok(true);
+    }
+    Ok(scroll::on_key(hwnd, message.hwnd, message.wParam.0 as u32))
 }
 
 /// What the Settings and Cloudflare windows do alike: the focus goes back to the control that had
-/// it when the window is activated, and content that does not fit the screen scrolls. `Some` is the
+/// it when the window is activated, and content that does not fit the window scrolls. `Some` is the
 /// answer to a message that needs nothing else.
 pub fn dialog_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match msg {
@@ -269,37 +293,8 @@ pub fn window_loop(hwnd: HWND, kind: WindowKind) -> Result<()> {
         if msg.message == WM_SETTINGCHANGE {
             crate::theme::invalidate_theme_cache();
         }
-        if kind == WindowKind::Settings && crate::settings_window::handle_key(hwnd, &msg) {
+        if dialog && dialog_key(hwnd, kind, &msg)? {
             continue;
-        }
-        // Escape closes an open combo-box list first, like a native dialog.
-        if dialog
-            && msg.message == WM_KEYDOWN
-            && msg.wParam == WPARAM(27)
-            && !combo_dropped(msg.hwnd)
-        {
-            unsafe {
-                PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0))?;
-            }
-            continue;
-        }
-        if dialog && msg.message == WM_KEYDOWN && !combo_dropped(msg.hwnd) {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
-            let held = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
-            // The property-sheet shortcuts change tabs; IsDialogMessage would turn
-            // Ctrl+Tab into plain focus navigation.
-            if kind == WindowKind::CloudSettings
-                && let Some(step) =
-                    tab_step(msg.wParam.0 as u32, held(VK_CONTROL.0), held(VK_SHIFT.0))
-            {
-                unsafe {
-                    PostMessageW(hwnd, WM_SWITCH_TAB, WPARAM(step as usize), LPARAM(0))?;
-                }
-                continue;
-            }
-            if scroll::on_key(hwnd, msg.hwnd, msg.wParam.0 as u32) {
-                continue;
-            }
         }
         if dialog
             && msg.message == WM_MOUSEWHEEL
@@ -369,16 +364,6 @@ fn task_dialog(
 
 pub fn error(owner: HWND, title: &str, message: &str) {
     crate::diagnostics::record(title, message);
-    show_error(owner, title, message);
-}
-
-/// [`error`] for a message that names Cloudflare accounts: only the title is logged.
-pub fn private_error(owner: HWND, title: &str, message: &str) {
-    crate::diagnostics::record(title, "The message names accounts and is not logged.");
-    show_error(owner, title, message);
-}
-
-fn show_error(owner: HWND, title: &str, message: &str) {
     let _suspend = crate::hotkey::OverlayInputSuspension::new();
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
@@ -483,33 +468,5 @@ fn ask(
             }
             selected == IDYES
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_NEXT, VK_PRIOR, VK_TAB};
-
-    #[test]
-    fn tab_switch_wraps_in_both_directions() {
-        let forward = WPARAM(1);
-        let backward = WPARAM(usize::MAX);
-        assert_eq!(next_tab(0, 5, forward), 1);
-        assert_eq!(next_tab(4, 5, forward), 0);
-        assert_eq!(next_tab(2, 5, backward), 1);
-        assert_eq!(next_tab(0, 5, backward), 4);
-    }
-
-    #[test]
-    fn tab_shortcuts_need_control() {
-        let (tab, next, prior) = (VK_TAB.0 as u32, VK_NEXT.0 as u32, VK_PRIOR.0 as u32);
-        assert_eq!(tab_step(tab, true, false), Some(1));
-        assert_eq!(tab_step(tab, true, true), Some(-1));
-        assert_eq!(tab_step(next, true, false), Some(1));
-        assert_eq!(tab_step(prior, true, false), Some(-1));
-        assert_eq!(tab_step(tab, false, false), None);
-        assert_eq!(tab_step(tab, false, true), None);
-        assert_eq!(tab_step(0x41, true, false), None);
     }
 }

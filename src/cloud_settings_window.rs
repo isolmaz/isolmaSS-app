@@ -1,277 +1,615 @@
-//! Cloudflare sharing dialog in the same compact Windows 11 style as Settings:
-//! a guided connection page, or — once paired — tabs for the
-//! connection, quotas and recent images, with status in the footer band. What it decides
-//! without its controls is in [`model`].
+//! The Cloudflare window in the look of Settings: the guided setup, one step at a time, or — once
+//! connected — one scrolling page with the connection, the limits and the password for new uploads,
+//! and a view with the images. It has one size and shows one [`View`] at a time. What it decides
+//! without its controls is in [`model`], where they go is in [`layout`], and [`controls`] has what
+//! they are.
 use crate::cloudflare_oauth::{self, Account, Authorization, ExistingWorker, Installed, Paired};
-use crate::cloudflare_setup::{self, AdminFailure, LimitWarning};
+use crate::cloudflare_setup::{self, AdminFailure, CloudCredentials};
+use crate::drawing::{Align, Look, TextStyle};
 use crate::settings::Settings;
+use crate::ui::form::rows::{self, LINE, Rows, VIEW, WIDTH};
+use crate::ui::form::{self, Palette, combo, edit, list, scale};
 use crate::ui::{focus, scroll};
-use model::{Image, ImageList, LIMITS, Opener, Purpose, SetupEnd, Task, limit_labels};
-use serde_json::{Value, json};
+use controls::*;
+use model::{Head, Image, ImageList, LIMITS, Main, Opener, Purpose, SetupEnd, Status, Task};
+use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, HMONITOR,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MapWindowPoints, MonitorFromPoint,
-    MonitorFromWindow, PAINTSTRUCT, PATCOPY, PS_SOLID, PatBlt, RDW_ALLCHILDREN, RDW_ERASE,
-    RDW_FRAME, RDW_INVALIDATE, RectVisible, RedrawWindow, ReleaseDC, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, HBRUSH, HDC, HFONT,
+    HGDIOBJ, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+    RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetTextColor,
+};
+use windows::Win32::UI::Accessibility::{
+    IAccPropServices, LiveSetting_Property_GUID, NotifyWinEvent,
 };
 use windows::Win32::UI::Controls::{
-    CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETMARGINS, EM_SETSEL, MEASUREITEMSTRUCT,
-    NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
+    BPBF_COMPATIBLEBITMAP, BST_CHECKED, BST_UNCHECKED, BeginBufferedPaint, CDDS_PREPAINT,
+    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_GETMODIFY, EM_SETMODIFY, EM_SETSEL, EndBufferedPaint,
+    NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, IsWindowEnabled, SetActiveWindow, SetFocus,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetActiveWindow, SetFocus, VIRTUAL_KEY,
+    VK_C, VK_CONTROL, VK_DELETE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
+mod controls;
+mod layout;
 mod model;
 mod upload_options;
 
 pub use upload_options::ask as ask_upload_options;
 
 const CLASS: PCWSTR = w!("isolmaSS_CloudSettings");
+/// The background thread has left what came of its task.
 const WM_CLOUD_RESULT: u32 = WM_APP + 215;
-const ID_CONNECT: i32 = 1001;
-const ID_ACCOUNT: i32 = 1002;
-const ID_INSTALL: i32 = 1003;
-const ID_FORGET: i32 = 1004;
-const ID_REFRESH: i32 = 1005;
-const ID_STATUS: i32 = 1006;
-const ID_STATS: i32 = 1007;
-const ID_LIMIT_FIRST: i32 = 1020;
-const ID_MODE: i32 = 1027;
-const ID_SAVE_LIMITS: i32 = 1028;
-const ID_IMAGES: i32 = 1029;
-const ID_DELETE: i32 = 1030;
-const ID_CLOSE: i32 = 1031;
-const ID_PASSWORD: i32 = 1032;
-const ID_SAVE_PASSWORD: i32 = 1033;
-const ID_OPEN_IMAGE: i32 = 1034;
-const ID_COPY_IMAGE: i32 = 1035;
-const ID_UPDATE_WORKER: i32 = 1036;
-const ID_LOAD_MORE: i32 = 1037;
-const ID_WORKER: i32 = 1038;
-const ID_RECONNECT: i32 = 1039;
-const ID_NEW_WORKER: i32 = 1040;
-const ID_REPAIR: i32 = 1041;
-const ID_DELETE_WORKER: i32 = 1042;
-/// The choice of an expiry in the dialog of a single upload.
-const ID_EXPIRY: i32 = 1043;
-// Labels.
-const ID_INTRO: i32 = 1101;
-const ID_STEP_ACCOUNT: i32 = 1102;
-const ID_PASSWORD_LABEL: i32 = 1104;
-const ID_MODE_LABEL: i32 = 1106;
-const ID_IMAGES_LABEL: i32 = 1107;
-const ID_COST_NOTE: i32 = 1108;
-const ID_IMAGES_EMPTY: i32 = 1109;
-const ID_STEP_CONSENT: i32 = 1110;
-const ID_CONSENT_NOTE: i32 = 1111;
-const ID_ACCOUNT_GUIDE: i32 = 1112;
-const ID_STEP_WORKER: i32 = 1113;
-const ID_WORKER_NOTE: i32 = 1114;
-const ID_LIMIT_LABEL_FIRST: i32 = 1200;
-const ID_TAB_FIRST: i32 = 1300;
-const TAB_COUNT: usize = 3;
-const IMAGES_TAB: usize = 2;
+/// Posted when the text of the field `wparam` has changed. That can happen while the window is
+/// being laid out, which what follows from it would do again.
+const WM_EDITED: u32 = WM_APP + 217;
+/// The timer that moves the progress bar.
+const PROGRESS_TIMER: usize = 1;
+/// The arrow of the button that goes back, in the icon font.
+const BACK_GLYPH: u16 = 0xe72b;
 /// Images requested at a time.
 const IMAGE_PAGE: u64 = 50;
+/// The types of text in the dialogs, each with a font of its own.
+const STYLES: [TextStyle; 4] = [form::TITLE, form::HEADING, form::LABEL, form::SMALL];
+/// The texts that a screen reader reads when they change.
+const LIVE: [i32; 5] = [
+    ID_TITLE,
+    ID_ALERT,
+    ID_LIMITS_STATUS,
+    ID_PASSWORD_NOTE,
+    ID_STATUS,
+];
 
-fn tab_names() -> [&'static str; TAB_COUNT] {
-    [
-        crate::i18n::t("Connection"),
-        crate::i18n::t("Limits"),
-        crate::i18n::t("Images"),
-    ]
+/// What the window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    /// What the setup does, before the sign-in.
+    Consent,
+    /// The accounts to choose from.
+    Account,
+    /// The Workers of the account to choose from.
+    Worker,
+    /// A sign-in or a long task that is running.
+    Busy,
+    /// How such a task has ended.
+    Done,
+    /// The connection.
+    Page,
+    Images,
 }
 
-/// What to do on Cloudflare's consent page, shown before the browser opens: with an
-/// existing Worker (`cloud_url`) the account that owns it, otherwise any one account.
-fn account_guidance(cloud_url: Option<&str>) -> String {
-    match cloud_url {
-        Some(url) => crate::i18n::tf(
-            "On the Cloudflare page, allow the account that owns {}.",
-            &[&url.trim_start_matches("https://").trim_end_matches('/')],
-        ),
-        None => crate::i18n::t(
-            "On the Cloudflare page, allow the account that should host your Worker. If you have several accounts, allow only that one.",
-        )
-        .to_owned(),
-    }
-}
-
-// Design grid (96-DPI pixels), shared with the Settings dialog.
-const WIDTH: i32 = 480;
-const MARGIN: i32 = 20;
-const TAB_BAR: i32 = 48;
-const ROW: i32 = 30;
-/// Room for a footer status of three lines.
-const FOOTER: i32 = 64;
-const CONTENT_TOP: i32 = TAB_BAR + 12;
-/// One line of label text.
-const LABEL: i32 = 20;
-/// Text-box frame height, equal to a button's.
-const FIELD: i32 = 32;
-const LABEL_GAP: i32 = 2;
-const CELL_HEIGHT: i32 = LABEL + LABEL_GAP + FIELD;
-/// Limits grid: row distance and the gutter between its two columns.
-const GRID_PITCH: i32 = CELL_HEIGHT + 4;
-const GUTTER: i32 = 20;
-const SAVE_LIMITS_WIDTH: i32 = 150;
-const IMAGE_LIST_HEIGHT: i32 = 254;
-/// Height of an image row, as a Windows 11 list item with two lines.
-const IMAGE_ROW: i32 = 48;
-/// Side room of the empty-list text inside the list.
-const EMPTY_INSET: i32 = 24;
-/// Footer status: left of the Close button.
-const STATUS_WIDTH: i32 = WIDTH - 2 * MARGIN - 100 - 12;
-/// Horizontal and vertical gap between an edit and its frame. The dialog
-/// paints the frame, which a child cannot, so the edit sits inset in it.
-const EDIT_PAD: (i32, i32) = (2, 6);
-/// The same for the image list, whose frame hugs it.
-const LIST_PAD: (i32, i32) = (1, 1);
-/// Text margin inside an edit, on top of its inset.
-const EDIT_MARGIN: i32 = 4;
-
-// Static control styles (the SystemServices feature is not enabled).
-const SS_CENTER: u32 = 0x1;
-const SS_NOPREFIX: u32 = 0x80;
-const SS_ENDELLIPSIS: u32 = 0x4000;
-
-/// Top of the Limits grid cell `index` (row-major, two columns); `column` is
-/// the cell width.
-fn limit_cell(index: i32, column: i32) -> (i32, i32) {
-    (
-        MARGIN + index % 2 * (column + GUTTER),
-        CONTENT_TOP + index / 2 * GRID_PITCH,
-    )
-}
-
-/// Where the cost note and the Save button start: below the grid, whose last
-/// cell holds the "At the limit" choice after the limit fields.
-fn limits_note_top() -> i32 {
-    let rows = (LIMITS.len() as i32 + 2) / 2;
-    CONTENT_TOP + (rows - 1) * GRID_PITCH + CELL_HEIGHT + 12
-}
-
-/// Bottom of the Limits tab for a cost note `note` design pixels tall.
-fn limits_bottom(note: i32) -> i32 {
-    limits_note_top() + note.max(ROW + 2)
-}
-
-/// Where the buttons of the Images tab start, for a heading `heading` design pixels tall.
-fn image_actions_top(heading: i32) -> i32 {
-    CONTENT_TOP + heading + 6 + IMAGE_LIST_HEIGHT + 8
-}
-
-/// Design pixels for `pixels` device pixels at `dpi`, rounded up so measured
-/// text always fits.
+/// Design pixels for `pixels` device pixels at `dpi`, rounded up so that measured text always fits.
 fn design(pixels: i32, dpi: u32) -> i32 {
     (pixels * 96 + dpi as i32 - 1) / dpi as i32
 }
 
-/// The button Enter presses while focus rests on control `id`: the one that
-/// applies the edits of the focused section, otherwise the dialog's own.
-fn default_for(id: i32) -> i32 {
-    match id {
-        ID_PASSWORD => ID_SAVE_PASSWORD,
-        ID_MODE => ID_SAVE_LIMITS,
-        ID_IMAGES => ID_OPEN_IMAGE,
-        _ if is_limit_edit(id) => ID_SAVE_LIMITS,
-        _ => ID_CLOSE,
+fn control(hwnd: HWND, id: i32) -> Option<HWND> {
+    unsafe { GetDlgItem(hwnd, id).ok() }
+}
+
+fn current_text(child: HWND) -> String {
+    let length = unsafe { GetWindowTextLengthW(child) }.max(0) as usize;
+    let mut buffer = vec![0u16; length + 1];
+    let copied = unsafe { GetWindowTextW(child, &mut buffer) }.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..copied])
+}
+
+/// Gives a control its text and returns whether it had another one.
+fn set_text(hwnd: HWND, id: i32, text: &str) -> bool {
+    let Some(child) = control(hwnd, id).filter(|child| current_text(*child) != text) else {
+        return false;
+    };
+    let _ = unsafe { SetWindowTextW(child, &HSTRING::from(text)) };
+    true
+}
+
+/// The text of a field without the spaces around it.
+fn get_text(hwnd: HWND, id: i32) -> std::result::Result<String, String> {
+    let child = control(hwnd, id).ok_or(crate::i18n::t("Cloudflare field not found."))?;
+    if unsafe { GetWindowTextLengthW(child) } > 512 {
+        return Err(crate::i18n::t("Cloudflare field is too long.").into());
+    }
+    Ok(current_text(child).trim().to_owned())
+}
+
+/// The text that a control shows.
+fn shown_text(hwnd: HWND, id: i32) -> String {
+    if id == ID_SHOW_IMAGES {
+        // A screen reader reads the text of the window, which says of what.
+        return crate::i18n::t("Show").to_owned();
+    }
+    control(hwnd, id).map(current_text).unwrap_or_default()
+}
+
+/// Gives the focus to a control, or to the window itself, where Tab and Esc still work.
+fn focus_on(hwnd: HWND, id: Option<i32>) {
+    let target = id.and_then(|id| control(hwnd, id)).unwrap_or(hwnd);
+    let _ = unsafe { SetFocus(target) };
+}
+
+/// Gives the focus to a field whose text cannot be used, ready to be typed over.
+fn select_field(hwnd: HWND, id: i32) {
+    focus_on(hwnd, Some(id));
+    if let Some(field) = control(hwnd, id) {
+        unsafe { SendMessageW(field, EM_SETSEL, WPARAM(0), LPARAM(-1)) };
     }
 }
 
-fn is_limit_edit(id: i32) -> bool {
-    (ID_LIMIT_FIRST..ID_LIMIT_FIRST + LIMITS.len() as i32).contains(&id)
+fn send(hwnd: HWND, id: i32, msg: u32, wparam: usize) -> isize {
+    control(hwnd, id).map_or(0, |child| {
+        unsafe { SendMessageW(child, msg, WPARAM(wparam), LPARAM(0)) }.0
+    })
 }
 
-/// Controls that report focus changes and selections through WM_COMMAND.
-fn is_input(id: i32) -> bool {
-    matches!(id, ID_PASSWORD | ID_MODE | ID_IMAGES) || is_limit_edit(id)
+/// Adds items to a list or, with their messages, entries to a combo box.
+fn add_texts(hwnd: HWND, id: i32, msg: u32, texts: impl IntoIterator<Item = String>) {
+    let Some(child) = control(hwnd, id) else {
+        return;
+    };
+    for text in texts {
+        let text = HSTRING::from(text);
+        let text = LPARAM(text.as_ptr() as isize);
+        unsafe { SendMessageW(child, msg, WPARAM(0), text) };
+    }
 }
 
-fn frame_padding(id: i32) -> (i32, i32) {
-    if id == ID_IMAGES { LIST_PAD } else { EDIT_PAD }
+/// Replaces the items of a list and selects the first one.
+fn fill_list(hwnd: HWND, id: i32, items: impl IntoIterator<Item = String>) {
+    send(hwnd, id, LB_RESETCONTENT, 0);
+    add_texts(hwnd, id, LB_ADDSTRING, items);
+    send(hwnd, id, LB_SETCURSEL, 0);
 }
 
-/// The fills of a Cloudflare dialog.
-struct Brushes {
-    /// Dialog content: the lighter layer.
-    content: HBRUSH,
-    /// Command band with the status and the dialog's own buttons.
-    footer: HBRUSH,
-    input: HBRUSH,
+/// The selected item of a list.
+fn selected_item(hwnd: HWND, id: i32) -> Option<usize> {
+    control(hwnd, id)?;
+    usize::try_from(send(hwnd, id, LB_GETCURSEL, 0)).ok()
 }
-impl Brushes {
-    fn new() -> Self {
-        let tokens = crate::theme::tokens();
+
+fn delete_objects<const N: usize>(objects: [*mut std::ffi::c_void; N]) {
+    for object in objects.into_iter().filter(|object| !object.is_null()) {
+        let _ = unsafe { DeleteObject(HGDIOBJ(object)) };
+    }
+}
+
+/// The button that a `WM_NOTIFY` asks the window to draw.
+fn button_to_draw<'a>(lparam: LPARAM) -> Option<&'a NMCUSTOMDRAW> {
+    let header = unsafe { (lparam.0 as *const NMHDR).as_ref() }?;
+    if header.code != NM_CUSTOMDRAW {
+        return None;
+    }
+    let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+    (draw.dwDrawStage == CDDS_PREPAINT).then_some(draw)
+}
+
+/// What the Cloudflare window and the upload options have in common: their controls at the scale of
+/// the screen, and all that is drawn.
+struct Surface {
+    /// The scale of everything: the DPI, enlarged by the Windows text size.
+    dpi: u32,
+    /// The controls in the order of Tab.
+    ids: &'static [i32],
+    /// Where they are now, and the lines between them.
+    rows: Rows,
+    /// The controls whose text is an error or is about a limit that is near.
+    critical: Vec<i32>,
+    fonts: [HFONT; STYLES.len()],
+    page_brush: HBRUSH,
+    input_brush: HBRUSH,
+    /// What makes the controls of [`LIVE`] read out; taken away before the window goes.
+    live: Vec<(HWND, IAccPropServices)>,
+}
+
+impl Surface {
+    fn new(ids: &'static [i32]) -> Self {
+        let mut surface = Self {
+            dpi: 96,
+            ids,
+            rows: Rows::default(),
+            critical: Vec::new(),
+            fonts: [HFONT::default(); STYLES.len()],
+            page_brush: HBRUSH::default(),
+            input_brush: HBRUSH::default(),
+            live: Vec::new(),
+        };
+        surface.refresh_brushes();
+        surface
+    }
+
+    fn refresh_brushes(&mut self) {
+        let palette = form::palette();
+        delete_objects([self.page_brush.0, self.input_brush.0]);
         unsafe {
-            Self {
-                content: CreateSolidBrush(tokens.card),
-                footer: CreateSolidBrush(tokens.page),
-                input: CreateSolidBrush(tokens.control_fill),
+            self.page_brush = CreateSolidBrush(palette.page);
+            self.input_brush = CreateSolidBrush(palette.control);
+        }
+    }
+
+    /// Creates the controls, each with the text that `text` has for it, at the scale of the screen.
+    fn create_controls(&mut self, hwnd: HWND, text: impl Fn(i32) -> &'static str) -> Result<()> {
+        for &id in self.ids {
+            let child = create(hwnd, id, text(id))?;
+            if LIVE.contains(&id)
+                && let Some(services) = crate::toast::live_region(child)
+            {
+                self.live.push((child, services));
+            }
+        }
+        self.rescale(hwnd);
+        form::theme_window(hwnd);
+        Ok(())
+    }
+
+    fn font(&self, id: i32) -> HFONT {
+        let mut fonts = STYLES.into_iter().zip(self.fonts);
+        let found = fonts.find(|(style, _)| *style == text_style(id));
+        found.map(|(_, font)| font).unwrap_or_default()
+    }
+
+    /// Whether the content of the window has another scale on the screen it is on now.
+    fn is_stale(&self, hwnd: HWND) -> bool {
+        // A minimized window follows when it is restored.
+        !unsafe { IsIconic(hwnd) }.as_bool() && current_scale(hwnd) != self.dpi
+    }
+
+    /// Fits the controls to the scale of the screen; the layout comes after that.
+    fn rescale(&mut self, hwnd: HWND) {
+        self.dpi = current_scale(hwnd);
+        let fonts =
+            STYLES.map(|(size, weight)| crate::theme::create_ui_font(self.dpi, size, weight));
+        let previous = std::mem::replace(&mut self.fonts, fonts);
+        for &id in self.ids {
+            let Some(child) = control(hwnd, id) else {
+                continue;
+            };
+            let font = WPARAM(self.font(id).0 as usize);
+            unsafe { SendMessageW(child, WM_SETFONT, font, LPARAM(0)) };
+            match kind(id) {
+                Kind::Field => edit::set_margins(child, self.dpi),
+                Kind::List => list::attach(child, self.dpi),
+                Kind::Combo => combo::attach(child, self.dpi),
+                _ => {}
+            }
+        }
+        delete_objects(previous.map(|font| font.0));
+    }
+
+    /// Takes over the colors of the theme.
+    fn follow_theme(&mut self, hwnd: HWND) {
+        crate::theme::invalidate_theme_cache();
+        self.refresh_brushes();
+        form::theme_window(hwnd);
+        let flags = RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN;
+        let _ = unsafe { RedrawWindow(hwnd, None, None, flags) };
+    }
+
+    /// Device pixels that `text` is high in the font of the control `id`, broken to this `width`.
+    fn measured(&self, hwnd: HWND, id: i32, text: &str, width: i32) -> i32 {
+        let mut text: Vec<u16> = text.encode_utf16().collect();
+        let mut rect = RECT {
+            right: width,
+            ..Default::default()
+        };
+        // As the controls break it: also in a word that is wider than the line.
+        let format = DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+        unsafe {
+            let dc = GetDC(hwnd);
+            let previous = SelectObject(dc, HGDIOBJ(self.font(id).0));
+            DrawTextW(dc, &mut text, &mut rect, format);
+            SelectObject(dc, previous);
+            ReleaseDC(hwnd, dc);
+        }
+        rect.bottom
+    }
+
+    /// Design pixels that the control `id` needs to show `text` at this `width`, 0 for no text.
+    fn text_height(&self, hwnd: HWND, id: i32, text: &str, width: i32) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let line = if text_style(id) == form::SMALL {
+            layout::SMALL_LINE
+        } else {
+            LINE
+        };
+        let height = self.measured(hwnd, id, text, scale(width, self.dpi));
+        design(height, self.dpi).max(line)
+    }
+
+    /// Design pixels that `text` is wide in a link, a button or a value.
+    fn text_width(&self, hwnd: HWND, text: &str) -> i32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let width = unsafe {
+            let dc = GetDC(hwnd);
+            let width = crate::drawing::text_width(dc, &text, self.dpi, form::LABEL);
+            ReleaseDC(hwnd, dc);
+            width
+        };
+        design(width, self.dpi)
+    }
+
+    /// Shows the controls that have a place in `rows` there, and hides the others. `view` is the
+    /// height of a window that has the same one with any content, and `previous` the scale of the
+    /// layout before.
+    fn lay_out(
+        &mut self,
+        hwnd: HWND,
+        rows: Rows,
+        view: Option<i32>,
+        previous: u32,
+        place: scroll::Place,
+    ) {
+        let dpi = self.dpi;
+        let content = (scale(WIDTH, dpi), scale(rows.bottom, dpi));
+        let view = view.map(|view| scale(view, dpi));
+        let right = view.map_or(content.0, |view| {
+            let (window, visible) = scroll::visible_size(hwnd, content.0, view, place);
+            if content.1 > visible {
+                content.0
+            } else {
+                window
+            }
+        });
+        let place_of = |id, bounds| match kind(id) {
+            Kind::Field => edit::place(bounds, dpi),
+            Kind::List => {
+                // Its scroll bar stands at the edge of the window or beside the one of the page,
+                // whatever width Windows gives them. Its lower edge cuts no item.
+                let (x, y, _, height) = rows::in_window(bounds, false, dpi);
+                (x, y, right - x, height - height % list::item_height(dpi))
+            }
+            _ => rows::in_window(bounds, has_ring_room(id), dpi),
+        };
+        let controls: Vec<_> = self
+            .ids
+            .iter()
+            .filter_map(|&id| {
+                let bounds = rows.bounds(id).map(|bounds| place_of(id, bounds));
+                Some((control(hwnd, id)?, bounds))
+            })
+            .collect();
+        let lists = self.ids.iter().filter(|&&id| kind(id) == Kind::List);
+        let followed: Vec<HWND> = lists
+            .filter(|&&id| rows.bounds(id).is_some())
+            .filter_map(|&id| control(hwnd, id))
+            .filter(|&child| list::keeps_selection(child))
+            .collect();
+        // The new layout is painted with these.
+        self.rows = rows;
+        scroll::lay_out(hwnd, &controls, content, view, (previous, dpi), place);
+        followed.into_iter().for_each(list::show_selection);
+    }
+
+    /// Marks the text of a control as an error, or as none, and returns whether it was not before.
+    fn mark(&mut self, id: i32, critical: bool) -> bool {
+        let marked = self.critical.contains(&id);
+        if critical && !marked {
+            self.critical.push(id);
+        } else if !critical {
+            self.critical.retain(|&other| other != id);
+        }
+        marked != critical
+    }
+
+    /// Repaints the buttons after a change of what they can do.
+    fn repaint_buttons(&self, hwnd: HWND) {
+        let drawn = self.ids.iter().filter(|&&id| has_ring_room(id));
+        for button in drawn.filter_map(|&id| control(hwnd, id)) {
+            let _ = unsafe { InvalidateRect(button, None, false) };
+        }
+    }
+
+    /// Repaints the box of a field that gained or lost the focus.
+    fn repaint_field(&self, hwnd: HWND, id: i32) {
+        if let Some(bounds) = self.rows.bounds(id) {
+            let frame = edit::frame(hwnd, bounds, self.dpi);
+            let _ = unsafe { InvalidateRect(hwnd, Some(&frame), false) };
+        }
+    }
+
+    fn paint(&self, hwnd: HWND) {
+        let mut paint = PAINTSTRUCT::default();
+        let mut buffer = HDC::default();
+        unsafe {
+            let hdc = BeginPaint(hwnd, &mut paint);
+            let area = paint.rcPaint;
+            // The boxes of the fields are drawn over the page, which would flicker.
+            let buffered = BeginBufferedPaint(hdc, &area, BPBF_COMPATIBLEBITMAP, None, &mut buffer);
+            self.paint_on(hwnd, if buffered == 0 { hdc } else { buffer }, &area);
+            let _ = EndBufferedPaint(buffered, true);
+            let _ = EndPaint(hwnd, &paint);
+        }
+    }
+
+    /// Paints what is behind and between the controls: the page, the lines between the rows, the
+    /// numbers of the steps and the boxes of the fields.
+    fn paint_on(&self, hwnd: HWND, hdc: HDC, area: &RECT) {
+        let dpi = self.dpi;
+        let palette = form::palette();
+        let _ = unsafe { FillRect(hdc, area, self.page_brush) };
+        let scrolled = scroll::offset(hwnd);
+        let (left, right) = (scale(rows::EDGES.0, dpi), scale(rows::EDGES.1, dpi));
+        for &line in &self.rows.lines {
+            let y = scale(line, dpi) - scrolled;
+            form::line(hdc, (left, right), y, dpi, palette.line);
+        }
+        for (number, id) in (1..).zip(GUIDES) {
+            let Some((text_left, top, ..)) = self.rows.bounds(id) else {
+                continue;
+            };
+            let number = format!("{number}");
+            let top = scale(top, dpi) - scrolled;
+            // Beside the first line of the text.
+            let rect = RECT {
+                left,
+                top,
+                right: scale(text_left, dpi),
+                bottom: top + self.measured(hwnd, id, &number, right),
+            };
+            let canvas = form::Canvas {
+                hdc,
+                rect,
+                dpi,
+                look: Look::default(),
+                palette: &palette,
+            };
+            canvas.text(&number, rect, form::LABEL, palette.tertiary, Align::Left);
+        }
+        let focus = unsafe { GetFocus() };
+        for &(id, bounds) in &self.rows.controls {
+            if kind(id) == Kind::Field {
+                let frame = edit::frame(hwnd, bounds, dpi);
+                let focused = control(hwnd, id) == Some(focus);
+                edit::paint(hdc, frame, focused, dpi, &palette);
             }
         }
     }
-}
-impl Drop for Brushes {
-    fn drop(&mut self) {
-        for brush in [self.content, self.footer, self.input] {
-            if !brush.is_invalid() {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(brush.0));
+
+    /// Draws a button, a link, the switch or the progress at its step `frame`. One that `rests`
+    /// looks disabled.
+    fn draw_button(&self, hwnd: HWND, draw: &NMCUSTOMDRAW, rests: bool, frame: u8) {
+        let id = draw.hdr.idFrom as i32;
+        let palette = form::palette();
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(draw.hdr.hwndFrom, &mut rect);
+            let _ = FillRect(draw.hdc, &rect, self.page_brush);
+        }
+        let mut look = Look::from_custom_draw(draw);
+        look.disabled |= rests;
+        let canvas = form::Canvas {
+            hdc: draw.hdc,
+            rect,
+            dpi: self.dpi,
+            look,
+            palette: &palette,
+        };
+        let text = shown_text(hwnd, id);
+        let ink = |usual| match id {
+            ID_DELETE | ID_DELETE_WORKER => palette.critical,
+            _ => usual,
+        };
+        match kind(id) {
+            Kind::Main => canvas.main_button(&text),
+            Kind::Link => canvas.link(&text, ink(palette.link)),
+            Kind::Back => canvas.icon_button(BACK_GLYPH),
+            Kind::Switch => canvas.switch(&text),
+            Kind::Progress => canvas.progress(frame),
+            _ => canvas.button(&text, ink(palette.text)),
+        }
+    }
+
+    /// The color of a text.
+    fn ink(&self, id: i32, palette: &Palette) -> COLORREF {
+        match id {
+            ID_ALERT => palette.critical,
+            _ if self.critical.contains(&id) => palette.critical,
+            ID_TEXT
+            | ID_ADDRESS
+            | ID_NOTE
+            | ID_STORED
+            | ID_MONTH
+            | ID_LIMITS_STATUS
+            | ID_COST_NOTE
+            | ID_PASSWORD_NOTE
+            | ID_IMAGES_EMPTY
+            | ID_STATUS
+            | ID_EXPIRY_NOTE
+            | ID_USAGE_FIRST.. => palette.secondary,
+            _ => palette.text,
+        }
+    }
+
+    /// Answers a `WM_CTLCOLOR…` message with the colors of a native control.
+    fn colors(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let hdc = HDC(wparam.0 as *mut _);
+        let child = HWND(lparam.0 as *mut _);
+        let id = unsafe { GetDlgCtrlID(child) };
+        let palette = form::palette();
+        let (ink, back, brush) = match kind(id) {
+            // Windows asks for a disabled field as for a text.
+            Kind::Field if !unsafe { IsWindowEnabled(child) }.as_bool() => {
+                (palette.tertiary, palette.control, self.input_brush)
+            }
+            Kind::Field => (palette.text, palette.control, self.input_brush),
+            Kind::List => (palette.text, palette.page, self.page_brush),
+            // The open list of a combo box.
+            _ if msg == WM_CTLCOLORLISTBOX => (palette.text, palette.control, self.input_brush),
+            _ => (self.ink(id, &palette), palette.page, self.page_brush),
+        };
+        unsafe {
+            let _ = SetTextColor(hdc, ink);
+            let _ = SetBkColor(hdc, back);
+        }
+        LRESULT(brush.0 as isize)
+    }
+
+    /// Answers the messages that are the same in both windows, `None` for any other.
+    fn answer(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                self.paint(hwnd);
+                Some(LRESULT(0))
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                Some(self.colors(msg, wparam, lparam))
+            }
+            WM_DESTROY => {
+                for (child, services) in self.live.drain(..) {
+                    let property = [LiveSetting_Property_GUID];
+                    let _ = unsafe {
+                        services.ClearHwndProps(
+                            child,
+                            OBJID_CLIENT.0 as u32,
+                            CHILDID_SELF,
+                            &property,
+                        )
+                    };
                 }
+                None
             }
+            _ => None,
         }
     }
 }
 
-/// A step of the guided setup.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Step {
-    Consent,
-    /// After consent with several accounts.
-    Account,
-    /// When the account already has Workers of the app.
-    Worker,
+impl Drop for Surface {
+    fn drop(&mut self) {
+        delete_objects(self.fonts.map(|font| font.0));
+        delete_objects([self.page_brush.0, self.input_brush.0]);
+    }
 }
-impl Step {
-    fn controls(self) -> &'static [i32] {
-        match self {
-            Self::Consent => &[
-                ID_STEP_CONSENT,
-                ID_CONSENT_NOTE,
-                ID_ACCOUNT_GUIDE,
-                ID_CONNECT,
-            ],
-            Self::Account => &[ID_STEP_ACCOUNT, ID_ACCOUNT, ID_INSTALL],
-            Self::Worker => &[
-                ID_STEP_WORKER,
-                ID_WORKER,
-                ID_WORKER_NOTE,
-                ID_RECONNECT,
-                ID_NEW_WORKER,
-            ],
-        }
-    }
 
-    /// The button Enter presses, and the control that gets the focus.
-    fn entry(self) -> (i32, i32) {
-        match self {
-            Self::Consent => (ID_CONNECT, ID_CONNECT),
-            Self::Account => (ID_INSTALL, ID_ACCOUNT),
-            Self::Worker => (ID_RECONNECT, ID_WORKER),
+/// Has a screen reader read the text of a control of [`LIVE`].
+fn announce(hwnd: HWND, id: i32) {
+    if let Some(child) = control(hwnd, id) {
+        unsafe {
+            NotifyWinEvent(
+                EVENT_OBJECT_LIVEREGIONCHANGED,
+                child,
+                OBJID_CLIENT.0,
+                CHILDID_SELF as i32,
+            );
         }
     }
+}
+
+/// The scale for the content of the window on the screen it is on.
+fn current_scale(hwnd: HWND) -> u32 {
+    crate::ui::dialog_dpi(hwnd, unsafe { GetDpiForWindow(hwnd) }, WIDTH)
 }
 
 /// The existing Workers of the chosen account, for the user to choose from.
@@ -279,12 +617,39 @@ struct WorkerChoice {
     authorization: Authorization,
     account: Account,
     workers: Vec<ExistingWorker>,
+    /// What to know before one of them is used.
+    note: String,
 }
+
+/// What a view of the setup or of a task says.
+struct Step {
+    title: &'static str,
+    text: String,
+    /// What to know before the button is pressed, empty for nothing.
+    note: String,
+}
+
+impl Step {
+    fn consent() -> Self {
+        Self {
+            title: crate::i18n::t("Share with your Cloudflare account"),
+            text: Purpose::Setup.text().to_owned(),
+            note: String::new(),
+        }
+    }
+}
+
+/// Asks before something that cannot be undone or needs the browser: the title, the question, the
+/// text of the button that goes on, and whether something is destroyed.
+type Confirm = fn(HWND, &str, &str, &str, bool) -> bool;
 
 struct State {
     settings: Settings,
     saved: bool,
     opener: Opener,
+    view: View,
+    /// What the view says, unless that is the page or the images.
+    step: Step,
     /// What the background thread is doing.
     task: Option<Task>,
     /// Asks the running task to stop where it can.
@@ -293,35 +658,81 @@ struct State {
     closing: bool,
     /// What the running or last sign-in is for.
     purpose: Purpose,
-    /// The Worker runs older code than the app bundles.
-    outdated: bool,
+    /// What went wrong with the connection or the setup last, empty when nothing did.
+    problem: String,
     /// This computer has no key that the Worker takes.
     broken: bool,
+    /// The last try to load the statistics failed.
+    unreachable: bool,
+    /// The Worker runs older code than the app bundles.
+    outdated: bool,
     /// The Worker has a name the app gives, so the app may delete it.
     deletable: bool,
+    /// The app has deleted the Worker, but could not remove the connection to it.
+    deleted: bool,
     authorization: Option<Authorization>,
     choice: Option<WorkerChoice>,
     /// The Workers of the chosen account could not be listed.
     unlisted: bool,
+    /// The statistics have been loaded at least once.
     loaded: bool,
+    stats: Value,
     /// The settings the Worker applies now.
     limits: Value,
-    /// The limits that are near.
-    warning: LimitWarning,
-    tab: usize,
     images: ImageList,
     response: Arc<Mutex<Option<Completion>>>,
-    dpi: u32,
+    /// Asks the user; a test answers itself.
+    confirm: Confirm,
+    /// The step of the progress bar.
+    frame: u8,
     owner: Option<HWND>,
-    /// Push button Enter presses; it is drawn with the accent fill.
-    default_id: i32,
-    font: HFONT,
-    heading_font: HFONT,
-    brushes: Brushes,
+    surface: Surface,
 }
+
 impl State {
-    fn guided(&self) -> bool {
-        self.settings.cloud_url.is_none()
+    fn new(current: &Settings, owner: Option<HWND>, opener: Opener) -> Self {
+        crate::theme::set_preference(current.theme_preference);
+        crate::i18n::set_preference(current.language);
+        let mut state = Self {
+            settings: current.clone(),
+            saved: false,
+            opener,
+            view: if current.cloud_url.is_some() {
+                View::Page
+            } else {
+                View::Consent
+            },
+            step: Step::consent(),
+            task: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            closing: false,
+            purpose: Purpose::Setup,
+            problem: String::new(),
+            broken: false,
+            unreachable: false,
+            outdated: false,
+            deletable: false,
+            deleted: false,
+            authorization: None,
+            choice: None,
+            unlisted: false,
+            loaded: false,
+            stats: Value::Null,
+            limits: Value::Null,
+            images: ImageList::default(),
+            response: Arc::new(Mutex::new(None)),
+            confirm: crate::ui::confirm_action,
+            frame: 0,
+            owner,
+            surface: Surface::new(ALL_CONTROLS),
+        };
+        state.deletable = state.deletable_worker().is_some();
+        state
+    }
+
+    /// The address of the connected Worker.
+    fn origin(&self) -> Option<String> {
+        self.settings.cloud_url.clone()
     }
 
     /// This computer's connection, with what is stored about it now.
@@ -330,47 +741,77 @@ impl State {
         Paired::new(origin, cloudflare_setup::load_credentials(origin).ok())
     }
 
-    fn refresh_fonts(&mut self, hwnd: HWND) {
-        let previous = [self.font, self.heading_font];
-        self.font = crate::theme::create_ui_font(self.dpi, crate::theme::FONT_BODY_PX, 400);
-        self.heading_font = crate::theme::create_ui_font(
-            self.dpi,
-            crate::theme::FONT_BODY_PX,
-            crate::theme::FONT_WEIGHT_SECTION,
-        );
-        for id in 1000..=1310 {
-            if let Some(child) = control(hwnd, id) {
-                let font = if matches!(id, ID_STEP_CONSENT | ID_STEP_ACCOUNT | ID_STEP_WORKER) {
-                    self.heading_font
+    /// The paired Worker, if it has a name the app gives. The app deletes no other.
+    fn deletable_worker(&self) -> Option<Paired> {
+        self.paired()
+            .filter(|paired| cloudflare_setup::is_app_worker(&paired.worker))
+    }
+
+    /// What the page says before its groups.
+    fn head(&self) -> Head {
+        model::head(Status {
+            deleted: self.deleted,
+            broken: self.broken,
+            unreachable: self.unreachable,
+            outdated: self.outdated,
+            loaded: self.loaded,
+            problem: &self.problem,
+            warning: model::limit_warning(&self.stats),
+        })
+    }
+
+    /// Whether the sign-in still waits for the user and can be cancelled.
+    fn signs_in(&self) -> bool {
+        self.task == Some(Task::SignIn) && !self.closing
+    }
+
+    /// The button of the view: its main one, or the one that cancels.
+    fn button(&self) -> Option<i32> {
+        match self.view {
+            View::Consent => Some(ID_CONNECT),
+            View::Account => Some(ID_INSTALL),
+            View::Worker => Some(ID_RECONNECT),
+            View::Busy => self.signs_in().then_some(ID_CANCEL),
+            View::Done => Some(ID_DONE),
+            View::Page => self.head().main.map(|main| match main {
+                Main::Repair => ID_REPAIR,
+                Main::Retry => ID_RETRY,
+                Main::Update => ID_UPDATE_WORKER,
+            }),
+            View::Images => None,
+        }
+    }
+
+    /// The control that gets the focus when the view opens, and later when the one that had it is
+    /// gone. While nothing can be done, that is the window itself.
+    fn entry(&self) -> Option<i32> {
+        match self.view {
+            View::Account | View::Worker => Some(ID_CHOICE),
+            View::Images if self.images.nothing_stored() => Some(ID_BACK),
+            View::Images => Some(ID_IMAGES),
+            View::Page => self.button().or_else(|| {
+                let first = if self.head().numbers {
+                    ID_SHOW_IMAGES
                 } else {
-                    self.font
+                    ID_FORGET
                 };
-                unsafe {
-                    SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-                }
-            }
+                Some(first)
+            }),
+            _ => self.button(),
         }
-        fit_inputs(hwnd, self.dpi);
-        for font in previous {
-            if !font.is_invalid() {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(font.0));
-                }
-            }
+    }
+
+    /// The button that Enter presses while `focused`, which is no button itself, has the focus.
+    fn default_for(&self, focused: i32) -> Option<i32> {
+        match focused {
+            ID_PASSWORD => Some(ID_SAVE_PASSWORD),
+            ID_IMAGES => Some(ID_OPEN_IMAGE),
+            _ if is_limit(focused) => Some(ID_SAVE_LIMITS),
+            _ => self.button(),
         }
     }
 }
-impl Drop for State {
-    fn drop(&mut self) {
-        for font in [self.font, self.heading_font] {
-            if !font.is_invalid() {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(font.0));
-                }
-            }
-        }
-    }
-}
+
 enum Completion {
     Authorization(std::result::Result<Authorization, String>),
     /// The Workers of the app that the chosen account already has.
@@ -396,684 +837,222 @@ enum Completion {
     Refresh(std::result::Result<(Value, Value), AdminFailure>),
     /// The next page of images.
     Page(std::result::Result<Value, AdminFailure>),
-    Limits(std::result::Result<(), AdminFailure>),
+    /// The limits that the Worker applies from now on.
+    Limits(std::result::Result<Map<String, Value>, AdminFailure>),
+    /// What the Worker does near a limit from now on.
+    LimitAction(std::result::Result<&'static str, AdminFailure>),
     /// The deleted image, and the statistics after that if they could be read.
     Delete(std::result::Result<(String, Option<Value>), AdminFailure>),
     /// `None`: cancelled before the Worker was changed.
-    WorkerUpdate(std::result::Result<Option<cloudflare_setup::CloudCredentials>, String>),
+    WorkerUpdate(std::result::Result<Option<CloudCredentials>, String>),
 }
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
-}
-fn control(hwnd: HWND, id: i32) -> Option<HWND> {
-    unsafe { GetDlgItem(hwnd, id).ok() }
-}
-fn set_text(hwnd: HWND, id: i32, text: &str) {
-    if let Some(child) = control(hwnd, id) {
-        let value = wide(text);
-        unsafe {
-            let _ = SetWindowTextW(child, PCWSTR(value.as_ptr()));
-        }
-    }
-}
-fn get_text(hwnd: HWND, id: i32) -> std::result::Result<String, String> {
-    let child = control(hwnd, id).ok_or(crate::i18n::t("Cloudflare field not found."))?;
-    let size = unsafe { GetWindowTextLengthW(child) };
-    if !(0..=512).contains(&size) {
-        return Err(crate::i18n::t("Cloudflare field is too long.").into());
-    }
-    let mut buffer = vec![0u16; size as usize + 1];
-    let count = unsafe { GetWindowTextW(child, &mut buffer) };
-    Ok(String::from_utf16_lossy(&buffer[..count.max(0) as usize])
-        .trim()
-        .to_string())
-}
-/// Replaces the entries of a combo box or list and selects the first one.
-fn fill_combo(hwnd: HWND, id: i32, entries: impl IntoIterator<Item = String>) {
-    let Some(combo) = control(hwnd, id) else {
-        return;
+
+/// Shows what the state calls for: the texts of the view and its controls, each at its place. The
+/// scale of the layout before was `previous`.
+fn lay_out(hwnd: HWND, state: &mut State, previous: u32, place: scroll::Place) {
+    let head = state.head();
+    let step = &state.step;
+    let (title, alert, note) = match state.view {
+        View::Page => (head.title, head.alert.as_str(), head.note),
+        View::Consent => (step.title, state.problem.as_str(), ""),
+        _ => (step.title, "", step.note.as_str()),
     };
-    unsafe {
-        SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-        for entry in entries {
-            let text = wide(&entry);
-            SendMessageW(
-                combo,
-                CB_ADDSTRING,
-                WPARAM(0),
-                LPARAM(text.as_ptr() as isize),
-            );
-        }
-        SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-    }
-}
-/// The selected entry of a combo box.
-fn combo_choice(hwnd: HWND, id: i32) -> Option<usize> {
-    let combo = control(hwnd, id)?;
-    let index = unsafe { SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)) }.0;
-    usize::try_from(index).ok()
-}
-fn create(hwnd: HWND, class: PCWSTR, id: i32, text: &str, style: WINDOW_STYLE) -> Result<HWND> {
-    let text = wide(text);
-    unsafe {
-        CreateWindowExW(
-            Default::default(),
-            class,
-            PCWSTR(text.as_ptr()),
-            WS_CHILD | WS_VISIBLE | style,
-            0,
-            0,
-            0,
-            0,
-            hwnd,
-            HMENU(id as *mut _),
-            HINSTANCE::default(),
-            None,
-        )
-    }
-}
-fn button(hwnd: HWND, id: i32, text: &str) -> Result<HWND> {
-    push_button(hwnd, id, text, BS_PUSHBUTTON)
-}
-/// The button Enter presses when the dialog opens.
-fn default_button(hwnd: HWND, id: i32, text: &str) -> Result<HWND> {
-    push_button(hwnd, id, text, BS_DEFPUSHBUTTON)
-}
-fn push_button(hwnd: HWND, id: i32, text: &str, style: i32) -> Result<HWND> {
-    create(
-        hwnd,
-        w!("BUTTON"),
-        id,
-        text,
-        WINDOW_STYLE(WS_TABSTOP.0 | style as u32),
-    )
-}
-/// Wrapping text; its row is sized with [`measure_text`].
-fn label(hwnd: HWND, id: i32, text: &str) -> Result<HWND> {
-    create(hwnd, w!("STATIC"), id, text, WINDOW_STYLE(SS_NOPREFIX))
-}
-/// One line that ends in an ellipsis when it is too long for its row.
-/// SS_ENDELLIPSIS forces single-line rendering, so wrapping text must use
-/// [`label`].
-fn single_line_label(hwnd: HWND, id: i32, text: &str) -> Result<HWND> {
-    create(
-        hwnd,
-        w!("STATIC"),
-        id,
-        text,
-        WINDOW_STYLE(SS_NOPREFIX | SS_ENDELLIPSIS),
-    )
-}
-/// A single-line text box; `kind` is `ES_PASSWORD` or `ES_NUMBER`.
-fn edit(hwnd: HWND, id: i32, kind: i32) -> Result<HWND> {
-    create(
-        hwnd,
-        w!("EDIT"),
-        id,
-        "",
-        WINDOW_STYLE(WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | kind as u32),
-    )
-}
-fn scale(value: i32, dpi: u32) -> i32 {
-    value * dpi as i32 / 96
-}
-fn place(hwnd: HWND, id: i32, (x, y, width, height): (i32, i32, i32, i32), dpi: u32) {
-    if let Some(child) = control(hwnd, id) {
-        unsafe {
-            let _ = MoveWindow(
-                child,
-                scale(x, dpi),
-                scale(y, dpi) - scroll::offset(hwnd),
-                scale(width, dpi),
-                scale(height, dpi),
-                false,
-            );
-        }
-    }
-}
-/// Places an input inside the frame the dialog paints around it.
-fn place_framed(hwnd: HWND, id: i32, (x, y, width, height): (i32, i32, i32, i32), dpi: u32) {
-    let (pad_x, pad_y) = frame_padding(id);
-    place(
-        hwnd,
-        id,
-        (x + pad_x, y + pad_y, width - 2 * pad_x, height - 2 * pad_y),
-        dpi,
-    );
-}
+    set_text(hwnd, ID_TITLE, title);
+    set_text(hwnd, ID_TEXT, &step.text);
+    set_text(hwnd, ID_NOTE, note);
+    let alarmed = set_text(hwnd, ID_ALERT, alert) && !alert.is_empty();
 
-/// Text margins inside the framed edits, the selection height of the combo
-/// boxes and the row height of the image list, in device pixels. Re-applied
-/// whenever the fonts are, as all depend on the DPI.
-fn fit_inputs(hwnd: HWND, dpi: u32) {
-    let margin = scale(EDIT_MARGIN, dpi) as isize;
-    for id in
-        std::iter::once(ID_PASSWORD).chain(ID_LIMIT_FIRST..ID_LIMIT_FIRST + LIMITS.len() as i32)
-    {
-        if let Some(edit) = control(hwnd, id) {
-            unsafe {
-                SendMessageW(
-                    edit,
-                    EM_SETMARGINS,
-                    WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize),
-                    LPARAM(margin | margin << 16),
-                );
-            }
-        }
-    }
-    if let Some(list) = control(hwnd, ID_IMAGES) {
-        unsafe {
-            SendMessageW(
-                list,
-                LB_SETITEMHEIGHT,
-                WPARAM(0),
-                LPARAM(scale(IMAGE_ROW, dpi) as isize),
-            );
-        }
-    }
-    for id in [ID_MODE, ID_ACCOUNT, ID_WORKER, ID_EXPIRY] {
-        if let Some(combo) = control(hwnd, id) {
-            unsafe {
-                // wParam -1 addresses the selection field.
-                SendMessageW(
-                    combo,
-                    CB_SETITEMHEIGHT,
-                    WPARAM(usize::MAX),
-                    LPARAM(scale(FIELD - 4, dpi) as isize),
-                );
-            }
-        }
-    }
-}
-
-fn current_text(child: HWND) -> String {
-    let length = unsafe { GetWindowTextLengthW(child) }.max(0) as usize;
-    let mut buffer = vec![0u16; length + 1];
-    let copied = unsafe { GetWindowTextW(child, &mut buffer) }.max(0) as usize;
-    String::from_utf16_lossy(&buffer[..copied])
-}
-
-/// Design pixels `text` needs when word-wrapped to `width` design pixels in
-/// the font of control `id`, at least one line.
-fn measure_text(hwnd: HWND, dpi: u32, id: i32, text: &str, width: i32) -> i32 {
-    let Some(child) = control(hwnd, id) else {
-        return LABEL;
-    };
-    let mut text: Vec<u16> = text.encode_utf16().collect();
-    if text.is_empty() {
-        return LABEL;
-    }
-    let font =
-        HGDIOBJ(unsafe { SendMessageW(child, WM_GETFONT, WPARAM(0), LPARAM(0)) }.0 as *mut _);
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: scale(width, dpi),
-        bottom: 0,
-    };
-    unsafe {
-        let dc = GetDC(hwnd);
-        let previous = SelectObject(dc, font);
-        DrawTextW(
-            dc,
-            &mut text,
-            &mut rect,
-            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-        );
-        SelectObject(dc, previous);
-        ReleaseDC(hwnd, dc);
-    }
-    design(rect.bottom, dpi).max(LABEL)
-}
-
-/// [`measure_text`] for the text the control shows now.
-fn measure_current(hwnd: HWND, dpi: u32, id: i32, width: i32) -> i32 {
-    match control(hwnd, id) {
-        Some(child) => measure_text(hwnd, dpi, id, &current_text(child), width),
-        None => LABEL,
-    }
-}
-
-/// Statistics summary of the Connection tab: uploads and views today and this
-/// month, then the active images and their size in MB.
-fn stats_text(values: [&dyn std::fmt::Display; 6]) -> String {
-    crate::i18n::tf(
-        "Today: uploads {} · views {}\r\nThis month: uploads {} · views {}\r\nActive images: {} · {} MB\r\nWatch your Cloudflare account's overall usage in its dashboard.",
-        &values,
-    )
-}
-
-/// Footer status: centred in the band at `band_top` (device pixels), up to
-/// the three lines the band holds.
-fn fit_status(hwnd: HWND, dpi: u32, band_top: i32) {
-    let Some(child) = control(hwnd, ID_STATUS) else {
-        return;
-    };
-    let height = measure_current(hwnd, dpi, ID_STATUS, STATUS_WIDTH).min(FOOTER - 4);
-    unsafe {
-        let _ = MoveWindow(
-            child,
-            scale(MARGIN, dpi),
-            band_top + scale(FOOTER - height, dpi) / 2,
-            scale(STATUS_WIDTH, dpi),
-            scale(height, dpi),
-            true,
-        );
-    }
-}
-
-/// Which tab of the paired dialog a control belongs to (`None`: always shown).
-fn tab_of(id: i32) -> Option<usize> {
-    match id {
-        ID_INTRO | ID_STATS | ID_PASSWORD_LABEL | ID_PASSWORD | ID_SAVE_PASSWORD | ID_REFRESH
-        | ID_UPDATE_WORKER | ID_REPAIR | ID_ACCOUNT_GUIDE | ID_FORGET | ID_DELETE_WORKER => Some(0),
-        ID_MODE_LABEL | ID_MODE | ID_SAVE_LIMITS | ID_COST_NOTE => Some(1),
-        _ if is_limit_edit(id)
-            || (ID_LIMIT_LABEL_FIRST..ID_LIMIT_LABEL_FIRST + LIMITS.len() as i32).contains(&id) =>
-        {
-            Some(1)
-        }
-        ID_IMAGES_LABEL | ID_IMAGES | ID_IMAGES_EMPTY | ID_DELETE | ID_OPEN_IMAGE
-        | ID_COPY_IMAGE | ID_LOAD_MORE => Some(IMAGES_TAB),
-        _ => None,
-    }
-}
-
-fn show_tab(hwnd: HWND, state: &State) {
-    if state.guided() {
-        return;
-    }
-    for id in 1000..1300 {
-        if let (Some(tab), Some(child)) = (tab_of(id), control(hwnd, id)) {
-            let visible = tab == state.tab
-                && match id {
-                    ID_UPDATE_WORKER => state.outdated && !state.broken,
-                    ID_REPAIR => state.broken,
-                    ID_ACCOUNT_GUIDE => state.outdated || state.broken,
-                    ID_DELETE_WORKER => state.deletable,
-                    // Only once the list has loaded and turned out empty.
-                    ID_IMAGES_EMPTY => state.loaded && state.images.nothing_stored(),
-                    ID_LOAD_MORE => state.images.more().is_some(),
-                    _ => true,
-                };
-            unsafe {
-                let _ = ShowWindow(child, if visible { SW_SHOW } else { SW_HIDE });
-            }
-        }
-    }
-    for index in 0..TAB_COUNT as i32 {
-        if let Some(tab) = control(hwnd, ID_TAB_FIRST + index) {
-            unsafe {
-                SendMessageW(
-                    tab,
-                    BM_SETCHECK,
-                    WPARAM(usize::from(index as usize == state.tab)),
-                    LPARAM(0),
-                );
-            }
-        }
-    }
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, true);
-    }
-}
-
-/// Positions every control; returns the client height in design pixels.
-/// Text rows take the height their text needs in the current font and DPI.
-fn layout(hwnd: HWND, state: &State) -> i32 {
-    let dpi = state.dpi;
-    let right = WIDTH - MARGIN;
-    let full = WIDTH - 2 * MARGIN;
-    let measure = |id: i32, width: i32| measure_current(hwnd, dpi, id, width);
-    let bottom = if state.guided() {
-        let intro = measure(ID_INTRO, full);
-        place(hwnd, ID_INTRO, (MARGIN, 18, full, intro), dpi);
-        let step = 18 + intro + 16;
-        place(hwnd, ID_STEP_CONSENT, (MARGIN, step, full, LABEL), dpi);
-        place(hwnd, ID_STEP_ACCOUNT, (MARGIN, step, full, LABEL), dpi);
-        place(hwnd, ID_STEP_WORKER, (MARGIN, step, full, LABEL), dpi);
-        let note_top = step + LABEL + 4;
-        let note = measure(ID_CONSENT_NOTE, full);
-        place(hwnd, ID_CONSENT_NOTE, (MARGIN, note_top, full, note), dpi);
-        let guide_top = note_top + note + 8;
-        let guide = measure(ID_ACCOUNT_GUIDE, full);
-        place(
-            hwnd,
-            ID_ACCOUNT_GUIDE,
-            (MARGIN, guide_top, full, guide),
-            dpi,
-        );
-        let combo_top = step + LABEL + 8;
-        place(hwnd, ID_ACCOUNT, (MARGIN, combo_top, full, 220), dpi);
-        place(hwnd, ID_WORKER, (MARGIN, combo_top, full, 220), dpi);
-        let worker_note_top = combo_top + FIELD + 8;
-        let worker_note = measure(ID_WORKER_NOTE, full);
-        place(
-            hwnd,
-            ID_WORKER_NOTE,
-            (MARGIN, worker_note_top, full, worker_note),
-            dpi,
-        );
-        // All steps put their buttons on the same row.
-        let action = (guide_top + guide + 10).max(worker_note_top + worker_note + 10);
-        place(hwnd, ID_CONNECT, (MARGIN, action, 230, ROW + 2), dpi);
-        place(hwnd, ID_INSTALL, (MARGIN, action, 230, ROW + 2), dpi);
-        place(hwnd, ID_RECONNECT, (MARGIN, action, 230, ROW + 2), dpi);
-        place(
-            hwnd,
-            ID_NEW_WORKER,
-            (right - 200, action, 200, ROW + 2),
-            dpi,
-        );
-        let status = action + ROW + 2 + 14;
-        place(hwnd, ID_STATUS, (MARGIN, status, full, 3 * LABEL), dpi);
-        status + 3 * LABEL
-    } else {
-        let mut x = MARGIN - 10;
-        for (index, name) in tab_names().iter().enumerate() {
-            let width = crate::drawing::measure_ui_text(name).0 + 2 * crate::drawing::TAB_PADDING;
-            place(hwnd, ID_TAB_FIRST + index as i32, (x, 6, width, 40), dpi);
-            x += width;
-        }
-        let top = CONTENT_TOP;
-        // Connection
-        place(hwnd, ID_INTRO, (MARGIN, top, full, LABEL), dpi);
-        let stats_top = top + LABEL + 8;
-        // Until the numbers arrive, reserve the height of a loaded summary so
-        // the dialog does not jump; afterwards the real text decides.
-        let mut stats = measure(ID_STATS, full);
-        if !state.loaded {
-            let digits: &dyn std::fmt::Display = &"88888";
-            let megabytes: &dyn std::fmt::Display = &"8888.8";
-            let loaded = stats_text([digits, digits, digits, digits, digits, megabytes]);
-            stats = stats.max(measure_text(hwnd, dpi, ID_STATS, &loaded, full));
-        }
-        place(hwnd, ID_STATS, (MARGIN, stats_top, full, stats), dpi);
-        let password_label = stats_top + stats + 14;
-        let password_label_height = measure(ID_PASSWORD_LABEL, full);
-        place(
-            hwnd,
-            ID_PASSWORD_LABEL,
-            (MARGIN, password_label, full, password_label_height),
-            dpi,
-        );
-        let password_top = password_label + password_label_height + 4;
-        place_framed(
-            hwnd,
-            ID_PASSWORD,
-            (MARGIN, password_top, full - 162, FIELD),
-            dpi,
-        );
-        place(
-            hwnd,
-            ID_SAVE_PASSWORD,
-            (right - 150, password_top, 150, ROW + 2),
-            dpi,
-        );
-        let actions = password_top + FIELD + 16;
-        place(hwnd, ID_REFRESH, (MARGIN, actions, 100, ROW + 2), dpi);
-        // Never shown together: without a valid key the version of the Worker is unknown.
-        for id in [ID_UPDATE_WORKER, ID_REPAIR] {
-            place(hwnd, id, (MARGIN + 108, actions, 150, ROW + 2), dpi);
-        }
-        place(hwnd, ID_FORGET, (right - 170, actions, 170, ROW + 2), dpi);
-        let delete_top = actions + ROW + 2 + 8;
-        place(
-            hwnd,
-            ID_DELETE_WORKER,
-            (right - 170, delete_top, 170, ROW + 2),
-            dpi,
-        );
-        let last_row = if state.deletable { delete_top } else { actions };
-        let buttons = last_row + ROW + 2;
-        // Takes room only while Update Worker or Repair connection shows.
-        let guide = measure(ID_ACCOUNT_GUIDE, full);
-        let guide_top = buttons + 10;
-        place(
-            hwnd,
-            ID_ACCOUNT_GUIDE,
-            (MARGIN, guide_top, full, guide),
-            dpi,
-        );
-        let connection = if state.outdated || state.broken {
-            guide_top + guide
+    let surface = &state.surface;
+    let (width, view) = (scale(WIDTH, surface.dpi), scale(VIEW, surface.dpi));
+    let shown = scroll::visible_size(hwnd, width, view, place).1;
+    let rows = layout::arrange(&layout::Measured {
+        view: state.view,
+        // Rounding must not take a pixel from the usual height.
+        visible: if shown == view {
+            VIEW
         } else {
-            buttons
-        };
-        // Limits: two columns, each label above its field; the choice of what
-        // happens at the limit takes the cell after the last field.
-        let column = (full - GUTTER) / 2;
-        for index in 0..LIMITS.len() as i32 {
-            let (x, y) = limit_cell(index, column);
-            place(
-                hwnd,
-                ID_LIMIT_LABEL_FIRST + index,
-                (x, y, column, LABEL),
-                dpi,
-            );
-            place_framed(
-                hwnd,
-                ID_LIMIT_FIRST + index,
-                (x, y + LABEL + LABEL_GAP, column, FIELD),
-                dpi,
-            );
-        }
-        let (x, y) = limit_cell(LIMITS.len() as i32, column);
-        place(hwnd, ID_MODE_LABEL, (x, y, column, LABEL), dpi);
-        place(hwnd, ID_MODE, (x, y + LABEL + LABEL_GAP, column, 200), dpi);
-        let note_width = full - SAVE_LIMITS_WIDTH - 16;
-        let note = measure(ID_COST_NOTE, note_width);
-        place(
-            hwnd,
-            ID_COST_NOTE,
-            (MARGIN, limits_note_top(), note_width, note),
-            dpi,
-        );
-        place(
-            hwnd,
-            ID_SAVE_LIMITS,
-            (
-                right - SAVE_LIMITS_WIDTH,
-                limits_note_top(),
-                SAVE_LIMITS_WIDTH,
-                ROW + 2,
-            ),
-            dpi,
-        );
-        let limits = limits_bottom(note);
-        // Images
-        let header = measure(ID_IMAGES_LABEL, full);
-        place(hwnd, ID_IMAGES_LABEL, (MARGIN, top, full, header), dpi);
-        let list_top = top + header + 6;
-        place_framed(
-            hwnd,
-            ID_IMAGES,
-            (MARGIN, list_top, full, IMAGE_LIST_HEIGHT),
-            dpi,
-        );
-        // The empty-state text sits in the middle of the list.
-        let empty_width = full - 2 * EMPTY_INSET;
-        let empty = measure(ID_IMAGES_EMPTY, empty_width);
-        place(
-            hwnd,
-            ID_IMAGES_EMPTY,
-            (
-                MARGIN + EMPTY_INSET,
-                list_top + (IMAGE_LIST_HEIGHT - empty) / 2,
-                empty_width,
-                empty,
-            ),
-            dpi,
-        );
-        let image_actions = image_actions_top(header);
-        place(
-            hwnd,
-            ID_OPEN_IMAGE,
-            (MARGIN, image_actions, 80, ROW + 2),
-            dpi,
-        );
-        place(
-            hwnd,
-            ID_COPY_IMAGE,
-            (MARGIN + 88, image_actions, 150, ROW + 2),
-            dpi,
-        );
-        place(
-            hwnd,
-            ID_LOAD_MORE,
-            (MARGIN + 246, image_actions, 96, ROW + 2),
-            dpi,
-        );
-        place(
-            hwnd,
-            ID_DELETE,
-            (right - 90, image_actions, 90, ROW + 2),
-            dpi,
-        );
-        let images = image_actions + ROW + 2;
-        connection.max(limits).max(images)
-    };
-    let footer = bottom + 8;
-    let button_y = footer + (FOOTER - ROW - 2) / 2;
-    if !state.guided() {
-        fit_status(hwnd, dpi, scale(footer, dpi) - scroll::offset(hwnd));
+            shown * 96 / surface.dpi as i32
+        },
+        button: state.button(),
+        guide: state.view == View::Consent || (state.signs_in() && state.purpose == Purpose::Setup),
+        numbers: head.numbers,
+        password: head.password,
+        deletable: state.deletable,
+        empty: state.images.nothing_stored(),
+        text_height: &|id, width| surface.text_height(hwnd, id, &shown_text(hwnd, id), width),
+        text_width: &|id| surface.text_width(hwnd, &shown_text(hwnd, id)),
+    });
+    let entry = state.entry().and_then(|id| control(hwnd, id));
+    focus::set_home(hwnd, entry);
+    let surface = &mut state.surface;
+    surface.lay_out(hwnd, rows, Some(VIEW), previous, place);
+    if alarmed {
+        announce(hwnd, ID_ALERT);
     }
-    place(hwnd, ID_CLOSE, (right - 100, button_y, 100, ROW + 2), dpi);
+}
+
+/// Lays the window out where it is, after its content has changed.
+fn relayout(hwnd: HWND, state: &mut State) {
+    let dpi = state.surface.dpi;
+    lay_out(hwnd, state, dpi, scroll::Place::Keep);
+}
+
+/// Draws and lays out everything at the scale of the screen.
+fn rescale(hwnd: HWND, state: &mut State, place: scroll::Place) {
+    let previous = state.surface.dpi;
+    state.surface.rescale(hwnd);
+    lay_out(hwnd, state, previous, place);
+}
+
+/// Goes to the top of `view`. One that did not show before gets the focus.
+fn show_view(hwnd: HWND, state: &mut State, view: View) {
+    let is_new = std::mem::replace(&mut state.view, view) != view;
+    scroll::to_top(hwnd);
+    relayout(hwnd, state);
     unsafe {
-        let _ = InvalidateRect(hwnd, None, true);
+        if view == View::Busy {
+            SetTimer(hwnd, PROGRESS_TIMER, 75, None);
+        } else {
+            let _ = KillTimer(hwnd, PROGRESS_TIMER);
+        }
     }
-    footer + FOOTER
+    if is_new {
+        focus_on(hwnd, state.entry());
+    }
+    // The images are read out as the list that gets the focus.
+    if view != View::Images {
+        announce(hwnd, ID_TITLE);
+    }
 }
 
-/// Measures the text rows again and resizes the dialog to the new content
-/// height; for text that changed after the first layout.
-fn relayout(hwnd: HWND, state: &State) {
-    fit_window(hwnd, state, scroll::Place::Keep);
+/// Goes to where everything starts: the page, or the consent while there is no connection.
+fn show_home(hwnd: HWND, state: &mut State) {
+    // An authorization that is not used any more is revoked with this.
+    state.authorization = None;
+    state.choice = None;
+    if state.settings.cloud_url.is_some() {
+        show_view(hwnd, state, View::Page);
+    } else {
+        state.step = Step::consent();
+        show_view(hwnd, state, View::Consent);
+    }
 }
 
-/// Lays the dialog out and gives it the size its content needs.
-fn fit_window(hwnd: HWND, state: &State, place: scroll::Place) {
-    let height = layout(hwnd, state);
-    let content = (scale(WIDTH, state.dpi), scale(height, state.dpi));
-    scroll::resize(hwnd, content, place);
+/// Shows how a long task has ended, until the user has read it: also in a window that was closed
+/// meanwhile, which goes after that.
+fn show_done(hwnd: HWND, state: &mut State, title: &'static str, text: String) {
+    state.step = Step {
+        title,
+        text,
+        note: String::new(),
+    };
+    show_view(hwnd, state, View::Done);
 }
 
-/// The scale for the content of the dialog on the screen it is on: the DPI, enlarged by the
-/// Windows text size.
-fn current_scale(hwnd: HWND) -> u32 {
-    crate::ui::dialog_dpi(hwnd, unsafe { GetDpiForWindow(hwnd) }, WIDTH)
+/// Gives one of the small texts another text or color. What is around it moves only for a text of
+/// another height.
+fn set_note(hwnd: HWND, state: &mut State, id: i32, text: &str, critical: bool) {
+    let recolored = state.surface.mark(id, critical);
+    if !set_text(hwnd, id, text) && !recolored {
+        return;
+    }
+    let bounds = state.surface.rows.bounds(id);
+    let (width, height) = bounds.map_or((rows::TEXT, 0), |(_, _, width, height)| (width, height));
+    if state.surface.text_height(hwnd, id, text, width) != height {
+        relayout(hwnd, state);
+    } else if let Some(child) = control(hwnd, id) {
+        let _ = unsafe { InvalidateRect(child, None, true) };
+    }
 }
 
-/// Follows a changed Windows text size; a minimized dialog does when it is restored.
-fn follow_scale(hwnd: HWND, state: &mut State) {
-    let scale = current_scale(hwnd);
-    if !unsafe { IsIconic(hwnd) }.as_bool() && scale != state.dpi {
-        state.dpi = scale;
-        state.refresh_fonts(hwnd);
+/// Shows `text` in one of the small texts, as an error if it is `critical`.
+fn say(hwnd: HWND, state: &mut State, id: i32, text: &str, critical: bool) {
+    set_note(hwnd, state, id, text, critical);
+    if text.is_empty() {
+        return;
+    }
+    announce(hwnd, id);
+    if critical && let Some(child) = control(hwnd, id) {
+        scroll::reveal(hwnd, child);
+    }
+}
+
+/// Shows an error beside what it is about: for [`ID_ALERT`] at the top of the page or of the
+/// setup, or else in the text `place` of its view. A window that was closed meanwhile stays open.
+fn show_error(hwnd: HWND, state: &mut State, place: i32, message: &str) {
+    state.closing = false;
+    if place == ID_ALERT {
+        state.problem = message.to_owned();
+        show_home(hwnd, state);
+        return;
+    }
+    let view = if place == ID_STATUS {
+        View::Images
+    } else {
+        View::Page
+    };
+    if state.view != view {
+        show_view(hwnd, state, view);
+    }
+    say(hwnd, state, place, message, true);
+}
+
+/// Records an error and shows it as [`show_error`] does.
+fn fail(hwnd: HWND, state: &mut State, place: i32, title: &str, message: &str) {
+    crate::diagnostics::record(title, message);
+    show_error(hwnd, state, place, message);
+}
+
+/// [`fail`] at the top for a message that can name the user's Cloudflare accounts: only the title
+/// is logged.
+fn fail_private(hwnd: HWND, state: &mut State, title: &str, message: &str) {
+    crate::diagnostics::record(title, "The message names accounts and is not logged.");
+    show_error(hwnd, state, ID_ALERT, message);
+}
+
+/// Shows why the Worker gave no result. Without a valid key there is only the repair.
+fn admin_failed(hwnd: HWND, state: &mut State, place: i32, failure: &AdminFailure) {
+    if !failure.unpaired {
+        fail(hwnd, state, place, "Cloudflare", &failure.message);
+        return;
+    }
+    crate::diagnostics::record("Cloudflare", &failure.message);
+    state.broken = true;
+    // The limits come back after the repair, and nothing is being saved then.
+    set_note(hwnd, state, ID_LIMITS_STATUS, "", false);
+    // A key that the Worker refuses is what the page says anyway.
+    let origin = state.origin().unwrap_or_default();
+    let unreadable = cloudflare_setup::load_credentials(&origin).err();
+    show_error(hwnd, state, ID_ALERT, &unreadable.unwrap_or_default());
+}
+
+/// Takes back what the page says about a Worker that did not answer: it just has.
+fn answered(hwnd: HWND, state: &mut State) {
+    if state.unreachable || !state.problem.is_empty() {
+        state.unreachable = false;
+        state.problem.clear();
         relayout(hwnd, state);
     }
 }
 
-/// Shows the controls of one step of the guided setup and hides those of the others.
-fn step_controls(hwnd: HWND, shown: Step) {
-    for step in [Step::Consent, Step::Account, Step::Worker] {
-        let show = if step == shown { SW_SHOW } else { SW_HIDE };
-        for &id in step.controls() {
-            if let Some(child) = control(hwnd, id) {
-                unsafe {
-                    let _ = ShowWindow(child, show);
-                }
-            }
-        }
-    }
-}
-/// Moves the guided page to `step`, with the step's main button as default and its first
-/// control focused.
-fn show_step(hwnd: HWND, state: &mut State, step: Step) {
-    step_controls(hwnd, step);
-    let (button, first) = step.entry();
-    set_default(hwnd, state, button);
-    if let Some(child) = control(hwnd, first) {
-        unsafe {
-            let _ = SetFocus(child);
-        }
-    }
-}
-fn set_status(hwnd: HWND, text: &str) {
-    set_text(hwnd, ID_STATUS, text);
-    // The footer status sits centred in its band; the guided page keeps a
-    // fixed three-line area.
-    if control(hwnd, ID_TAB_FIRST).is_some() {
-        let dpi = current_scale(hwnd);
-        fit_status(hwnd, dpi, footer_top(hwnd, dpi));
-    }
-}
-fn set_task(hwnd: HWND, state: &mut State, task: Option<Task>) {
-    state.task = task;
-    sync_actions(hwnd, state);
-}
-/// The buttons wait for the running task; Open, Copy link and Delete also need a selected
-/// image.
-fn sync_actions(hwnd: HWND, state: &State) {
-    let idle = state.task.is_none();
-    let selected = idle && selected_image(hwnd, state).is_some();
-    for (id, enabled) in [
-        (ID_CONNECT, idle),
-        (ID_INSTALL, idle),
-        (ID_REFRESH, idle),
-        (ID_SAVE_LIMITS, idle),
-        (ID_SAVE_PASSWORD, idle),
-        (ID_FORGET, idle),
-        (ID_UPDATE_WORKER, idle),
-        (ID_RECONNECT, idle),
-        (ID_NEW_WORKER, idle),
-        (ID_REPAIR, idle),
-        (ID_DELETE_WORKER, idle),
-        (ID_LOAD_MORE, idle),
-        (ID_OPEN_IMAGE, selected),
-        (ID_COPY_IMAGE, selected),
-        (ID_DELETE, selected),
-    ] {
-        if let Some(button) = control(hwnd, id) {
-            focus::set_enabled(hwnd, button, enabled);
-        }
-    }
-}
-/// Makes `id` the push button Enter presses: its style and accent fill
-/// follow, as with `DM_SETDEFID` in a standard dialog.
-fn set_default(hwnd: HWND, state: &mut State, id: i32) {
-    move_default(hwnd, &mut state.default_id, id);
-}
-fn move_default(hwnd: HWND, current: &mut i32, id: i32) {
-    if *current == id {
-        return;
-    }
-    let previous = std::mem::replace(current, id);
-    for (button, style) in [(previous, BS_PUSHBUTTON), (id, BS_DEFPUSHBUTTON)] {
-        if let Some(child) = control(hwnd, button) {
-            unsafe {
-                SendMessageW(child, BM_SETSTYLE, WPARAM(style as usize), LPARAM(1));
-            }
-        }
-    }
-}
-/// Runs `work` on a background thread. It gets the flag that is set when the window is closed
-/// meanwhile.
+/// Runs `work` on a background thread and returns whether that has started; if not, `place` says
+/// why, as in [`show_error`]. `work` gets the flag that is set when the user cancels or closes the
+/// window meanwhile.
 fn start(
     hwnd: HWND,
     state: &mut State,
     task: Task,
+    place: i32,
     work: impl FnOnce(&AtomicBool) -> Completion + Send + 'static,
-) {
+) -> bool {
     if state.task.is_some() {
-        return;
+        return false;
     }
-    set_task(hwnd, state, Some(task));
     let cancel = Arc::new(AtomicBool::new(false));
     state.cancel = cancel.clone();
     let output = state.response.clone();
     let window = hwnd.0 as usize;
-    if let Err(error) = std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("isolmass-cloud-settings".into())
         .spawn(move || {
             let completion = work(&cancel);
@@ -1101,67 +1080,136 @@ fn start(
                     &format!("Cloud response notification failed: {error}"),
                 );
             }
-        })
-    {
-        set_task(hwnd, state, None);
-        set_status(
-            hwnd,
-            &crate::i18n::tf("Could not start the Cloudflare request: {}", &[&error]),
-        );
+        });
+    if let Err(error) = started {
+        let message = crate::i18n::tf("Could not start the Cloudflare request: {}", &[&error]);
+        fail(hwnd, state, place, "Cloudflare", &message);
+        return false;
     }
+    state.task = Some(task);
+    state.surface.repaint_buttons(hwnd);
+    true
 }
-fn begin_authorization(hwnd: HWND, state: &mut State, purpose: Purpose) {
+
+/// Runs a long task, with `text` in a view of its own meanwhile.
+fn begin(
+    hwnd: HWND,
+    state: &mut State,
+    task: Task,
+    text: String,
+    work: impl FnOnce(&AtomicBool) -> Completion + Send + 'static,
+) {
+    if !start(hwnd, state, task, ID_ALERT, work) {
+        return;
+    }
+    let title = if task == Task::SignIn {
+        crate::i18n::t("Continue in the browser")
+    } else {
+        crate::i18n::t("One moment")
+    };
+    state.step = Step {
+        title,
+        text,
+        note: String::new(),
+    };
+    show_view(hwnd, state, View::Busy);
+}
+
+fn sign_in(hwnd: HWND, state: &mut State, purpose: Purpose) {
     state.purpose = purpose;
     state.unlisted = false;
-    set_status(hwnd, purpose.status());
-    start(hwnd, state, Task::SignIn, |cancel| {
+    state.problem.clear();
+    let text = purpose.text().to_owned();
+    begin(hwnd, state, Task::SignIn, text, |cancel| {
         Completion::Authorization(cloudflare_oauth::authorize(cancel))
     });
 }
+
+/// Calls off the sign-in. The view before comes back as soon as the thread has let go of it.
+fn cancel_sign_in(hwnd: HWND, state: &mut State) {
+    state.cancel.store(true, Ordering::Release);
+    if let Some(status) = Task::SignIn.closing_status() {
+        state.step.text = status.to_owned();
+    }
+    relayout(hwnd, state);
+}
+
+/// Goes on with the guided setup after the consent: in the only authorized account, or in the
+/// one the user picks.
+fn choose_account(hwnd: HWND, state: &mut State, auth: Authorization) {
+    if let [account] = auth.accounts.as_slice() {
+        let account = account.clone();
+        look_for_workers(hwnd, state, auth, account);
+        return;
+    }
+    let accounts = auth.accounts.iter().map(model::account_label);
+    fill_list(hwnd, ID_CHOICE, accounts);
+    state.authorization = Some(auth);
+    state.step = Step {
+        title: crate::i18n::t("Choose the account"),
+        text: crate::i18n::t("A new Worker is created only in the account you choose.").to_owned(),
+        note: String::new(),
+    };
+    show_view(hwnd, state, View::Account);
+}
+
+fn use_chosen_account(hwnd: HWND, state: &mut State) {
+    let chosen = selected_item(hwnd, ID_CHOICE)
+        .and_then(|index| state.authorization.as_ref()?.accounts.get(index).cloned());
+    if let Some(account) = chosen
+        && let Some(auth) = state.authorization.take()
+    {
+        look_for_workers(hwnd, state, auth, account);
+    }
+}
+
 /// Looks whether `account` already has Workers of the app.
 fn look_for_workers(hwnd: HWND, state: &mut State, auth: Authorization, account: Account) {
-    set_status(
-        hwnd,
-        &crate::i18n::tf("Looking for existing Workers in {}…", &[&account.name]),
-    );
-    start(hwnd, state, Task::Load, move |cancel| {
+    let text = crate::i18n::tf("Looking for existing Workers in {}…", &[&account.name]);
+    begin(hwnd, state, Task::Load, text, move |cancel| {
         let found =
             cloudflare_oauth::existing_workers(auth.access_token.as_str(), &account, cancel);
         Completion::Workers(auth, account, found)
     });
 }
+
 /// Lets the user choose between the existing Workers of the account and a new one.
 fn choose_worker(hwnd: HWND, state: &mut State, choice: WorkerChoice) {
-    let step = if choice.authorization.accounts.len() > 1 {
-        3
-    } else {
-        2
+    let workers = choice.workers.iter().map(model::worker_label);
+    fill_list(hwnd, ID_CHOICE, workers.chain([model::new_worker_label()]));
+    state.step = Step {
+        title: crate::i18n::t("Choose the Worker"),
+        text: crate::i18n::tf(
+            "{} already has a Worker of isolmaSS. Reconnect to it to manage its images, or create a new one.",
+            &[&choice.account.name],
+        ),
+        note: String::new(),
     };
-    set_text(
-        hwnd,
-        ID_STEP_WORKER,
-        &crate::i18n::tf("{} · Choose the Worker", &[&step]),
-    );
-    fill_combo(
-        hwnd,
-        ID_WORKER,
-        choice.workers.iter().map(model::worker_label),
-    );
-    let note = model::reconnect_note(cloudflare_setup::stored_password().is_ok());
-    set_text(hwnd, ID_WORKER_NOTE, &note);
-    relayout(hwnd, state);
-    let status = crate::i18n::tf(
-        "{} already has a Worker of isolmaSS. Reconnect to it to manage its images, or create a new one.",
-        &[&choice.account.name],
-    );
     state.choice = Some(choice);
-    show_step(hwnd, state, Step::Worker);
-    set_status(hwnd, &status);
+    follow_choice(hwnd, state);
+    show_view(hwnd, state, View::Worker);
 }
+
+/// Fits the button and the note to the selected Worker; the last item is a new one.
+fn follow_choice(hwnd: HWND, state: &mut State) {
+    let Some(choice) = &state.choice else {
+        return;
+    };
+    let selected = selected_item(hwnd, ID_CHOICE);
+    let (button, note) = if selected.is_some_and(|index| index < choice.workers.len()) {
+        let button = crate::i18n::t("Reconnect to this Worker");
+        (button, choice.note.clone())
+    } else {
+        (crate::i18n::t("Create a new Worker"), String::new())
+    };
+    set_text(hwnd, ID_RECONNECT, button);
+    state.step.note = note;
+}
+
 /// Whether the bundled version may replace the code of `worker`. Cancel is the default.
-fn may_replace(hwnd: HWND, worker: &ExistingWorker) -> bool {
+fn may_replace(hwnd: HWND, state: &State, worker: &ExistingWorker) -> bool {
     model::replace_question(worker).is_none_or(|question| {
-        crate::ui::confirm_action(
+        (state.confirm)(
             hwnd,
             crate::i18n::t("Replace the Worker's code?"),
             &question,
@@ -1170,23 +1218,28 @@ fn may_replace(hwnd: HWND, worker: &ExistingWorker) -> bool {
         )
     })
 }
-fn reconnect_to_choice(hwnd: HWND, state: &mut State) {
-    let chosen = combo_choice(hwnd, ID_WORKER)
-        .and_then(|index| state.choice.as_ref()?.workers.get(index).cloned());
-    let Some(worker) = chosen.filter(|worker| may_replace(hwnd, worker)) else {
+
+fn use_chosen_worker(hwnd: HWND, state: &mut State) {
+    let (Some(index), Some(choice)) = (selected_item(hwnd, ID_CHOICE), &state.choice) else {
         return;
     };
-    if let Some(choice) = state.choice.take() {
-        begin_reconnect(
-            hwnd,
-            state,
-            choice.authorization,
-            choice.account,
-            worker.name,
-            None,
-        );
+    let worker = choice.workers.get(index).cloned();
+    if worker
+        .as_ref()
+        .is_some_and(|worker| !may_replace(hwnd, state, worker))
+    {
+        return;
+    }
+    let Some(choice) = state.choice.take() else {
+        return;
+    };
+    let (auth, account) = (choice.authorization, choice.account);
+    match worker {
+        Some(worker) => begin_reconnect(hwnd, state, auth, account, worker.name, None),
+        None => begin_install(hwnd, state, auth, account),
     }
 }
+
 /// Gives an existing Worker the bundled code and new keys. `paired` is the connection that
 /// this computer already has to it: then it is a repair, otherwise the end of the setup.
 fn begin_reconnect(
@@ -1197,11 +1250,8 @@ fn begin_reconnect(
     worker: String,
     paired: Option<Paired>,
 ) {
-    set_status(
-        hwnd,
-        &crate::i18n::tf("Reconnecting to {}; keep this window open…", &[&worker]),
-    );
-    start(hwnd, state, Task::Change, move |cancel| {
+    let text = crate::i18n::tf("Reconnecting to {}; keep this window open…", &[&worker]);
+    begin(hwnd, state, Task::Change, text, move |cancel| {
         let outcome = cloudflare_oauth::reconnect(
             auth.access_token.as_str(),
             &account,
@@ -1216,8 +1266,9 @@ fn begin_reconnect(
         }
     });
 }
+
 fn begin_install(hwnd: HWND, state: &mut State, auth: Authorization, account: Account) {
-    let status = if state.unlisted {
+    let text = if state.unlisted {
         crate::i18n::tf(
             "The Workers in {} could not be listed, so a new one is created; keep this window open…",
             &[&account.name],
@@ -1228,8 +1279,7 @@ fn begin_install(hwnd: HWND, state: &mut State, auth: Authorization, account: Ac
             &[&account.name],
         )
     };
-    set_status(hwnd, &status);
-    start(hwnd, state, Task::Change, move |cancel| {
+    begin(hwnd, state, Task::Change, text, move |cancel| {
         Completion::Install(cloudflare_oauth::install(
             auth.access_token.as_str(),
             &account,
@@ -1237,9 +1287,11 @@ fn begin_install(hwnd: HWND, state: &mut State, auth: Authorization, account: Ac
         ))
     });
 }
+
 fn load_stats(origin: &str, cancel: &AtomicBool) -> std::result::Result<Value, AdminFailure> {
     cloudflare_setup::admin_json(origin, "/api/stats", "GET", None, cancel)
 }
+
 fn load_images(
     origin: &str,
     offset: u64,
@@ -1248,75 +1300,130 @@ fn load_images(
     let path = format!("/api/images?limit={IMAGE_PAGE}&offset={offset}");
     cloudflare_setup::admin_json(origin, &path, "GET", None, cancel)
 }
+
+/// Loads the numbers, the limits and the first images.
 fn refresh(hwnd: HWND, state: &mut State) {
-    let Some(origin) = state.settings.cloud_url.clone() else {
+    let Some(origin) = state.origin() else {
         return;
     };
-    set_status(hwnd, crate::i18n::t("Loading statistics and images…"));
-    start(hwnd, state, Task::Load, move |cancel| {
+    let started = start(hwnd, state, Task::Load, ID_ALERT, move |cancel| {
         Completion::Refresh(
             load_stats(&origin, cancel)
                 .and_then(|stats| load_images(&origin, 0, cancel).map(|images| (stats, images))),
         )
     });
+    if started {
+        state.unreachable = false;
+        state.problem.clear();
+        show_numbers(hwnd, state);
+        set_text(hwnd, ID_MONTH, crate::i18n::t("Loading…"));
+        relayout(hwnd, state);
+    }
 }
-fn load_more(hwnd: HWND, state: &mut State) {
-    let (Some(origin), Some(offset)) = (state.settings.cloud_url.clone(), state.images.more())
-    else {
-        return;
-    };
-    set_status(hwnd, crate::i18n::t("Loading more images…"));
-    start(hwnd, state, Task::Load, move |cancel| {
-        Completion::Page(load_images(&origin, offset, cancel))
-    });
-}
-fn save_limits(hwnd: HWND, state: &mut State) {
-    let Some(origin) = state.settings.cloud_url.clone() else {
-        return;
-    };
+
+/// Shows the numbers of the Worker, those of the limits beside their fields.
+fn show_numbers(hwnd: HWND, state: &mut State) {
     if !state.loaded {
-        crate::ui::error(
-            hwnd,
-            "Cloudflare",
-            crate::i18n::t("Load the current limits with Refresh first."),
-        );
+        for id in [ID_STORED, ID_MONTH] {
+            set_text(hwnd, id, crate::i18n::t("Loading…"));
+        }
         return;
     }
-    let texts = std::array::from_fn(|index| {
-        get_text(hwnd, ID_LIMIT_FIRST + index as i32).unwrap_or_default()
-    });
-    let mut values = match model::read_limits(&texts, &state.limits) {
+    set_text(hwnd, ID_STORED, &model::stored_text(&state.stats));
+    set_text(hwnd, ID_MONTH, &model::month_text(&state.stats));
+    let near = model::near(model::limit_warning(&state.stats));
+    let usage = model::usage(&state.stats);
+    for (id, (text, near)) in (ID_USAGE_FIRST..).zip(usage.iter().zip(near)) {
+        set_text(hwnd, id, text);
+        state.surface.mark(id, near);
+    }
+}
+
+/// Shows everything a refresh brings.
+fn show_loaded(hwnd: HWND, state: &mut State, stats: Value, images: &Value) {
+    // Workers installed before versioning report nothing: treat them as 1.
+    state.outdated =
+        stats["worker_version"].as_u64().unwrap_or(1) < cloudflare_oauth::WORKER_VERSION;
+    state.broken = false;
+    show_limits(hwnd, state, stats["settings"].clone());
+    state.loaded = true;
+    state.images = ImageList::new(model::count(&stats["images"], "active"));
+    state.stats = stats;
+    show_numbers(hwnd, state);
+    send(hwnd, ID_IMAGES, LB_RESETCONTENT, 0);
+    add_images(hwnd, state, images);
+    send(hwnd, ID_IMAGES, LB_SETCURSEL, 0);
+    relayout(hwnd, state);
+}
+
+/// The IDs of the fields of the limits, in the order of [`LIMITS`].
+fn limit_fields() -> std::ops::Range<i32> {
+    ID_LIMIT_FIRST..ID_LIMIT_FIRST + LIMITS.len() as i32
+}
+
+fn limit_texts(hwnd: HWND) -> [String; LIMITS.len()] {
+    std::array::from_fn(|index| get_text(hwnd, ID_LIMIT_FIRST + index as i32).unwrap_or_default())
+}
+
+/// Whether there are limits to save.
+fn limits_edited(hwnd: HWND, state: &State) -> bool {
+    state.loaded && model::limits_changed(&limit_texts(hwnd), &state.limits)
+}
+
+/// Shows the `settings` that the Worker applies now. A field that the user has changed and not
+/// saved yet keeps what is in it.
+fn show_limits(hwnd: HWND, state: &mut State, settings: Value) {
+    for ((id, limit), text) in limit_fields().zip(&LIMITS).zip(limit_texts(hwnd)) {
+        if !state.loaded || limit.shows(&state.limits, &text) {
+            set_text(hwnd, id, &limit.text(&settings));
+            send(hwnd, id, EM_SETMODIFY, 0);
+        }
+        if let Some(field) = control(hwnd, id) {
+            focus::set_enabled(hwnd, field, true);
+        }
+    }
+    state.limits = settings;
+    show_limit_action(hwnd, state);
+}
+
+/// Whether the switch says that uploads stop near a limit.
+fn is_checked(hwnd: HWND) -> bool {
+    send(hwnd, ID_STOP_AT_LIMIT, BM_GETCHECK, 0) == BST_CHECKED.0 as isize
+}
+
+fn set_checked(hwnd: HWND, checked: bool) {
+    let check = if checked { BST_CHECKED } else { BST_UNCHECKED };
+    send(hwnd, ID_STOP_AT_LIMIT, BM_SETCHECK, check.0 as usize);
+}
+
+/// Sets the switch to what the Worker does near a limit.
+fn show_limit_action(hwnd: HWND, state: &State) {
+    let stops = matches!(
+        state.limits["limit_action"].as_str(),
+        Some("block_upload" | "block_all")
+    );
+    set_checked(hwnd, stops);
+}
+
+fn save_limits(hwnd: HWND, state: &mut State) {
+    let Some(origin) = state.origin() else {
+        return;
+    };
+    let values = match model::read_limits(&limit_texts(hwnd), &state.limits) {
         Ok(values) => values,
         Err((index, message)) => {
-            crate::ui::error(hwnd, crate::i18n::t("Invalid limit"), &message);
-            if let Some(field) = control(hwnd, ID_LIMIT_FIRST + index as i32) {
-                unsafe {
-                    let _ = SetFocus(field);
-                    SendMessageW(field, EM_SETSEL, WPARAM(0), LPARAM(-1));
-                }
-            }
+            let title = crate::i18n::t("Invalid limit");
+            fail(hwnd, state, ID_LIMITS_STATUS, title, &message);
+            select_field(hwnd, ID_LIMIT_FIRST + index as i32);
             return;
         }
     };
-    let action = match combo_choice(hwnd, ID_MODE) {
-        Some(0) => "warn",
-        Some(1) => "block_upload",
-        _ => {
-            crate::ui::error(
-                hwnd,
-                "Cloudflare",
-                crate::i18n::t("Choose what happens at the limit."),
-            );
-            return;
-        }
-    };
-    values.insert("limit_action".into(), json!(action));
-    let retention_days = count(&state.limits, "retention_days");
+    let retention_days = model::count(&state.limits, "retention_days");
     // Cancel is the default here, so a second Enter does not confirm the first one.
     if let Some(warning) = state
         .images
         .deletion_warning(&values, retention_days, unix_time())
-        && !crate::ui::confirm_action(
+        && !(state.confirm)(
             hwnd,
             crate::i18n::t("Delete older images?"),
             &warning,
@@ -1326,195 +1433,260 @@ fn save_limits(hwnd: HWND, state: &mut State) {
     {
         return;
     }
-    set_status(hwnd, crate::i18n::t("Saving limits…"));
-    start(hwnd, state, Task::Change, move |cancel| {
-        let settings = Value::Object(values);
+    let started = start(hwnd, state, Task::Change, ID_LIMITS_STATUS, move |cancel| {
+        let settings = Value::Object(values.clone());
         Completion::Limits(
             cloudflare_setup::admin_json(&origin, "/api/settings", "PUT", Some(&settings), cancel)
-                .map(|_| ()),
+                .map(|_| values),
         )
     });
+    if started {
+        let status = crate::i18n::t("Saving limits…");
+        say(hwnd, state, ID_LIMITS_STATUS, status, false);
+    }
 }
+
+/// Goes on after the Worker has taken the limits `values`.
+fn limits_saved(hwnd: HWND, state: &mut State, values: Map<String, Value>) {
+    for (field, value) in values {
+        state.limits[field] = value;
+    }
+    let saved = crate::i18n::t("Saved.");
+    say(hwnd, state, ID_LIMITS_STATUS, saved, false);
+    refresh(hwnd, state);
+}
+
+/// Has the Worker do near a limit what the switch says. Nothing else is saved with it.
+fn save_limit_action(hwnd: HWND, state: &mut State) {
+    let Some(origin) = state.origin() else {
+        return;
+    };
+    let action = if is_checked(hwnd) {
+        "block_upload"
+    } else {
+        "warn"
+    };
+    let started = start(hwnd, state, Task::Change, ID_LIMITS_STATUS, move |cancel| {
+        let settings = json!({"limit_action": action});
+        Completion::LimitAction(
+            cloudflare_setup::admin_json(&origin, "/api/settings", "PUT", Some(&settings), cancel)
+                .map(|_| action),
+        )
+    });
+    if started {
+        say(hwnd, state, ID_LIMITS_STATUS, "", false);
+    } else {
+        show_limit_action(hwnd, state);
+    }
+}
+
 fn unix_time() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
-fn count(value: &Value, key: &str) -> u64 {
-    value[key].as_u64().unwrap_or(0)
+
+/// Whether the user has changed the text of a field since the window set or stored it.
+fn is_edited(hwnd: HWND, id: i32) -> bool {
+    send(hwnd, id, EM_GETMODIFY, 0) != 0
 }
-/// The numbers of the Connection tab, and the limits they are near.
-fn show_numbers(hwnd: HWND, state: &mut State, stats: &Value) {
-    let daily = &stats["daily"];
-    let monthly = &stats["monthly"];
-    let stored = &stats["images"];
-    let megabytes = count(stored, "stored_bytes") as f64 / 1_000_000.0;
-    set_text(
-        hwnd,
-        ID_STATS,
-        &stats_text([
-            &count(daily, "uploads"),
-            &count(daily, "views"),
-            &count(monthly, "uploads"),
-            &count(monthly, "views"),
-            &count(stored, "active"),
-            &format!("{megabytes:.1}"),
-        ]),
-    );
-    state.warning = model::limit_warning(stats);
-}
-/// The stored limits in the fields of the Limits tab.
-fn show_limits(hwnd: HWND, state: &mut State, settings: &Value) {
-    for (index, limit) in LIMITS.iter().enumerate() {
-        if let Some(number) = settings[limit.field].as_u64() {
-            set_text(hwnd, ID_LIMIT_FIRST + index as i32, &limit.shown(number));
-        }
-    }
-    let mode = match settings["limit_action"].as_str() {
-        Some("warn") => 0,
-        Some("block_upload") => 1,
-        Some("block_all") => 1,
-        _ => -1,
-    };
-    if let Some(combo) = control(hwnd, ID_MODE) {
-        unsafe {
-            SendMessageW(combo, CB_SETCURSEL, WPARAM(mode as usize), LPARAM(0));
-        }
-    }
-    state.limits = settings.clone();
-}
-/// Shows everything a refresh brings.
-fn show_loaded(hwnd: HWND, state: &mut State, stats: &Value, images: &Value) {
-    // Workers installed before versioning report nothing: treat them as 1.
-    state.outdated =
-        stats["worker_version"].as_u64().unwrap_or(1) < cloudflare_oauth::WORKER_VERSION;
-    state.broken = false;
-    state.loaded = true;
-    show_numbers(hwnd, state, stats);
-    show_limits(hwnd, state, &stats["settings"]);
-    state.images = ImageList::new(count(&stats["images"], "active"));
-    if let Some(list) = control(hwnd, ID_IMAGES) {
-        unsafe {
-            SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-        }
-    }
-    add_images(hwnd, state, images);
-    if let Some(list) = control(hwnd, ID_IMAGES) {
-        unsafe {
-            SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
-        }
-    }
-    show_images_changed(hwnd, state);
-    // The summary may wrap differently once the numbers are known.
-    relayout(hwnd, state);
-    show_loaded_status(hwnd, state);
-}
-/// Adds a page of images to the end of the list.
-fn add_images(hwnd: HWND, state: &mut State, page: &Value) {
-    let origin = state.settings.cloud_url.as_deref().unwrap_or_default();
-    let added = state.images.append(page, origin);
-    let Some(list) = control(hwnd, ID_IMAGES) else {
+
+fn save_password(hwnd: HWND, state: &mut State) {
+    let Some(origin) = state.origin() else {
         return;
     };
-    for record in added {
-        let label = wide(&model::image_label(record));
-        unsafe {
-            SendMessageW(
-                list,
-                LB_ADDSTRING,
-                WPARAM(0),
-                LPARAM(label.as_ptr() as isize),
-            );
+    let title = crate::i18n::t("Image password");
+    let password = get_text(hwnd, ID_PASSWORD).and_then(|password| {
+        if password.is_empty() || cloudflare_setup::valid_image_password(&password) {
+            Ok(password)
+        } else {
+            Err(crate::i18n::t(
+                "The password needs at least 12 characters and at most 128 UTF-8 bytes; leave it empty for none.",
+            )
+            .to_owned())
         }
-    }
-}
-/// Updates what depends on the loaded images: the heading of the list, the empty-list text
-/// and the buttons.
-fn show_images_changed(hwnd: HWND, state: &State) {
-    let heading = if state.images.more().is_some() {
-        crate::i18n::tf(
-            "{} of {} images · Double-click to open",
-            &[&state.images.len(), &state.images.total()],
-        )
-    } else {
-        crate::i18n::t("Recent images · Double-click to open").to_owned()
+    });
+    let password = match password {
+        Ok(password) => Some(password).filter(|password| !password.is_empty()),
+        Err(error) => {
+            fail(hwnd, state, ID_PASSWORD_NOTE, title, &error);
+            select_field(hwnd, ID_PASSWORD);
+            return;
+        }
     };
-    set_text(hwnd, ID_IMAGES_LABEL, &heading);
-    show_tab(hwnd, state);
-    sync_actions(hwnd, state);
-}
-fn show_loaded_status(hwnd: HWND, state: &State) {
-    let nothing_stored = state.images.nothing_stored();
-    let status = model::loaded_status(state.outdated, nothing_stored, state.warning);
-    set_status(hwnd, &status);
-}
-/// Takes a deleted image out of the list and selects its neighbour. The fields of the Limits
-/// tab stay as they are: they may hold edits.
-fn remove_image(hwnd: HWND, state: &mut State, id: &str, stats: Option<&Value>) {
-    if let (Some(index), Some(list)) = (state.images.remove(id), control(hwnd, ID_IMAGES)) {
-        let next = index.min(state.images.len().saturating_sub(1));
-        unsafe {
-            SendMessageW(list, LB_DELETESTRING, WPARAM(index), LPARAM(0));
-            SendMessageW(list, LB_SETCURSEL, WPARAM(next), LPARAM(0));
+    let saved = if password.is_some() {
+        crate::i18n::t("The password for new uploads is stored protected on this computer.")
+    } else {
+        crate::i18n::t("New uploads have no password now.")
+    };
+    let stored = cloudflare_setup::load_credentials(&origin).and_then(|mut credentials| {
+        credentials.share_password = password;
+        cloudflare_setup::save_credentials(&credentials)
+    });
+    match stored {
+        Ok(()) => {
+            send(hwnd, ID_PASSWORD, EM_SETMODIFY, 0);
+            state.surface.repaint_buttons(hwnd);
+            say(hwnd, state, ID_PASSWORD_NOTE, saved, false);
         }
+        Err(error) => fail(hwnd, state, ID_PASSWORD_NOTE, title, &error),
     }
-    if let Some(stats) = stats {
-        show_numbers(hwnd, state, stats);
-        state.images.set_total(count(&stats["images"], "active"));
+}
+
+/// Follows a change of the text in the field `id`: its Save button may work now, and what was said
+/// about the text before is over.
+fn edited(hwnd: HWND, state: &mut State, id: i32) {
+    state.surface.repaint_buttons(hwnd);
+    let (note, over) = if id == ID_PASSWORD {
+        (ID_PASSWORD_NOTE, true)
+    } else {
+        // While the limits are being saved, the line says that.
+        (ID_LIMITS_STATUS, state.task != Some(Task::Change))
+    };
+    if over && is_edited(hwnd, id) {
+        set_note(hwnd, state, note, fixed_text(note), false);
     }
-    show_images_changed(hwnd, state);
-    set_status(hwnd, crate::i18n::t("Image deleted."));
+}
+
+/// Goes to the images, with the newest one selected.
+fn show_images(hwnd: HWND, state: &mut State) {
+    send(hwnd, ID_IMAGES, LB_SETCURSEL, 0);
+    show_view(hwnd, state, View::Images);
+    if state.task == Some(Task::LoadMore) {
+        // Started before the user went back to the page.
+        set_note(hwnd, state, ID_STATUS, crate::i18n::t("Loading…"), false);
+    } else {
+        show_image_count(hwnd, state);
+        load_more(hwnd, state);
+    }
+}
+
+/// Goes back from the images to where the user came from.
+fn leave_images(hwnd: HWND, state: &mut State) {
+    show_view(hwnd, state, View::Page);
+    focus_on(hwnd, Some(ID_SHOW_IMAGES));
+}
+
+/// Shows how many images there are in the line under the list.
+fn show_image_count(hwnd: HWND, state: &mut State) {
+    let status = state.images.status();
+    set_note(hwnd, state, ID_STATUS, &status, false);
+}
+
+/// Adds a page of images to the end of the list and returns whether that has new ones.
+fn add_images(hwnd: HWND, state: &mut State, page: &Value) -> bool {
+    let origin = state.settings.cloud_url.as_deref().unwrap_or_default();
+    let added = state.images.append(page, origin);
+    let has_new = !added.is_empty();
+    let labels = added.into_iter().map(model::image_label);
+    add_texts(hwnd, ID_IMAGES, LB_ADDSTRING, labels);
+    has_new
+}
+
+/// Loads the next images when the end of the list is near, one page at a time.
+fn load_more(hwnd: HWND, state: &mut State) {
+    let is_near = control(hwnd, ID_IMAGES).is_some_and(list::nears_end);
+    if state.view != View::Images || state.task.is_some() || !is_near {
+        return;
+    }
+    let (Some(origin), Some(offset)) = (state.origin(), state.images.more()) else {
+        return;
+    };
+    let started = start(hwnd, state, Task::LoadMore, ID_STATUS, move |cancel| {
+        Completion::Page(load_images(&origin, offset, cancel))
+    });
+    if started {
+        let status = crate::i18n::t("Loading…");
+        say(hwnd, state, ID_STATUS, status, false);
+    }
+}
+
+/// Adds the images that [`load_more`] brought. The list keeps its place and its selection.
+fn more_loaded(hwnd: HWND, state: &mut State, page: &Value) {
+    let has_new = add_images(hwnd, state, page);
+    answered(hwnd, state);
+    if state.view != View::Images {
+        // The user has gone back to the page.
+        return;
+    }
+    if selected_item(hwnd, ID_IMAGES).is_none() {
+        send(hwnd, ID_IMAGES, LB_SETCURSEL, 0);
+    }
+    end_loading(hwnd, state);
+    if has_new {
+        load_more(hwnd, state);
+    }
+}
+
+/// Shows the number of images where "Loading…" stands. What came of a copy or a deletion
+/// meanwhile stays.
+fn end_loading(hwnd: HWND, state: &mut State) {
+    if shown_text(hwnd, ID_STATUS) == crate::i18n::t("Loading…") {
+        let status = state.images.status();
+        say(hwnd, state, ID_STATUS, &status, false);
+    }
+}
+
+/// Says under the list why [`load_more`] brought nothing. The next scroll tries it again, unless
+/// the user is far from the end by now: then the next try comes there.
+fn more_failed(hwnd: HWND, state: &mut State, failure: &AdminFailure) {
+    if failure.unpaired {
+        admin_failed(hwnd, state, ID_STATUS, failure);
+        return;
+    }
+    crate::diagnostics::record("Cloudflare", &failure.message);
+    if state.view != View::Images {
+        return;
+    }
+    if control(hwnd, ID_IMAGES).is_some_and(list::nears_end) {
+        let hint = crate::i18n::t("Scroll the list to try again.");
+        let message = format!("{}\n{hint}", failure.message);
+        say(hwnd, state, ID_STATUS, &message, true);
+    } else {
+        end_loading(hwnd, state);
+    }
 }
 
 fn selected_image(hwnd: HWND, state: &State) -> Option<&Image> {
-    let list = control(hwnd, ID_IMAGES)?;
-    let index = unsafe { SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-    usize::try_from(index)
-        .ok()
-        .and_then(|index| state.images.get(index))
+    state.images.get(selected_item(hwnd, ID_IMAGES)?)
 }
 
-fn open_image(hwnd: HWND, state: &State) {
-    match selected_image(hwnd, state) {
-        Some(image) => {
-            if let Err(error) = crate::upload::open_link(&image.url) {
-                crate::ui::error(hwnd, crate::i18n::t("Open image"), &error);
-            }
+fn open_image(hwnd: HWND, state: &mut State) {
+    let Some(image) = selected_image(hwnd, state) else {
+        return;
+    };
+    if let Err(error) = crate::upload::open_link(&image.url) {
+        let title = crate::i18n::t("Open image");
+        fail(hwnd, state, ID_STATUS, title, &error);
+    }
+}
+
+fn copy_image(hwnd: HWND, state: &mut State) {
+    let Some(image) = selected_image(hwnd, state) else {
+        return;
+    };
+    match crate::clipboard::copy_text_to_clipboard(Some(hwnd), &image.url) {
+        Ok(()) => {
+            let status = crate::i18n::t("Link copied to the clipboard.");
+            say(hwnd, state, ID_STATUS, status, false);
         }
-        None => crate::ui::error(
-            hwnd,
-            crate::i18n::t("Open image"),
-            crate::i18n::t("Select an image in the list first."),
-        ),
+        Err(error) => {
+            let title = crate::i18n::t("Copy link");
+            fail(hwnd, state, ID_STATUS, title, &error.to_string());
+        }
     }
 }
 
-fn copy_image(hwnd: HWND, state: &State) {
-    match selected_image(hwnd, state) {
-        Some(image) => match crate::clipboard::copy_text_to_clipboard(Some(hwnd), &image.url) {
-            Ok(()) => set_status(hwnd, crate::i18n::t("Link copied to the clipboard.")),
-            Err(error) => crate::ui::error(hwnd, crate::i18n::t("Copy link"), &error.to_string()),
-        },
-        None => crate::ui::error(
-            hwnd,
-            crate::i18n::t("Copy link"),
-            crate::i18n::t("Select an image in the list first."),
-        ),
-    }
-}
 fn delete_image(hwnd: HWND, state: &mut State) {
-    let Some(origin) = state.settings.cloud_url.clone() else {
+    let (Some(origin), Some(image)) = (state.origin(), selected_image(hwnd, state)) else {
         return;
     };
-    let Some(id) = selected_image(hwnd, state).map(|image| image.id.clone()) else {
-        crate::ui::error(
-            hwnd,
-            crate::i18n::t("Delete image"),
-            crate::i18n::t("Select an image in the list first."),
-        );
-        return;
-    };
-    if !crate::ui::confirm_action(
+    let id = image.id.clone();
+    if let Some(child) = control(hwnd, ID_IMAGES) {
+        // The user can have scrolled away from the image that the question is about.
+        list::show_selection(child);
+    }
+    if !(state.confirm)(
         hwnd,
         crate::i18n::t("Delete image"),
         crate::i18n::t("The link will stop working permanently. Continue?"),
@@ -1523,317 +1695,113 @@ fn delete_image(hwnd: HWND, state: &mut State) {
     ) {
         return;
     }
-    set_status(hwnd, crate::i18n::t("Deleting image…"));
-    start(hwnd, state, Task::Change, move |cancel| {
+    let started = start(hwnd, state, Task::Change, ID_STATUS, move |cancel| {
         let path = format!("/api/images/{id}");
         Completion::Delete(
             cloudflare_setup::admin_json(&origin, &path, "DELETE", None, cancel)
                 .map(|_| (id, load_stats(&origin, cancel).ok())),
         )
     });
-}
-fn save_password(hwnd: HWND, state: &mut State) {
-    let Some(origin) = state.settings.cloud_url.as_deref() else {
-        return;
-    };
-    let password = match get_text(hwnd, ID_PASSWORD) {
-        Ok(value) if value.is_empty() => None,
-        Ok(value) if cloudflare_setup::valid_image_password(&value) => Some(value),
-        Ok(_) => {
-            crate::ui::error(
-                hwnd,
-                crate::i18n::t("Image password"),
-                crate::i18n::t(
-                    "The password needs at least 12 characters and at most 128 UTF-8 bytes; leave it empty for none.",
-                ),
-            );
-            return;
-        }
-        Err(error) => {
-            crate::ui::error(hwnd, crate::i18n::t("Image password"), &error);
-            return;
-        }
-    };
-    match cloudflare_setup::load_credentials(origin).and_then(|mut credentials| {
-        credentials.share_password = password;
-        cloudflare_setup::save_credentials(&credentials)
-    }) {
-        Ok(()) => set_status(
-            hwnd,
-            crate::i18n::t("The password for new uploads is stored protected on this computer."),
-        ),
-        Err(error) => crate::ui::error(hwnd, crate::i18n::t("Image password"), &error),
+    if started {
+        let status = crate::i18n::t("Deleting image…");
+        say(hwnd, state, ID_STATUS, status, false);
     }
 }
+
+/// Takes a deleted image out of the list and selects its neighbour, unless the user has selected
+/// another one meanwhile. The fields of the limits stay as they are: they may hold edits.
+fn remove_image(hwnd: HWND, state: &mut State, id: &str, stats: Option<Value>) {
+    if let Some(index) = state.images.remove(id) {
+        let was_selected = selected_item(hwnd, ID_IMAGES) == Some(index);
+        send(hwnd, ID_IMAGES, LB_DELETESTRING, index);
+        if was_selected {
+            let next = index.min(state.images.len().saturating_sub(1));
+            send(hwnd, ID_IMAGES, LB_SETCURSEL, next);
+        }
+    }
+    if let Some(stats) = stats {
+        let total = model::count(&stats["images"], "active");
+        state.images.set_total(total);
+        state.stats = stats;
+        show_numbers(hwnd, state);
+    }
+    // The list may be empty now.
+    relayout(hwnd, state);
+    load_more(hwnd, state);
+    let status = crate::i18n::t("Image deleted.");
+    say(hwnd, state, ID_STATUS, status, false);
+}
+
 fn disconnect(hwnd: HWND, state: &mut State) {
-    let Some(origin) = state.settings.cloud_url.as_deref() else {
+    if state.deleted {
+        // The user has agreed to this with the deletion of the Worker.
+        finish_deletion(hwnd, state);
+        return;
+    }
+    let Some(origin) = state.origin() else {
         return;
     };
-    if crate::ui::confirm_action(
+    let has_password = matches!(cloudflare_setup::stored_password(), Ok(Some(_)));
+    let title = crate::i18n::t("Disconnect");
+    if !(state.confirm)(
         hwnd,
-        crate::i18n::t("Disconnect"),
-        &model::disconnect_question(
-            origin,
-            matches!(cloudflare_setup::stored_password(), Ok(Some(_))),
-        ),
-        crate::i18n::t("Disconnect"),
+        title,
+        &model::disconnect_question(&origin, has_password),
+        title,
         true,
-    ) && forget_connection(hwnd, state)
-    {
-        unsafe {
-            let _ = DestroyWindow(hwnd);
+    ) {
+        return;
+    }
+    match forget_connection(state) {
+        Ok(()) => {
+            let _ = unsafe { DestroyWindow(hwnd) };
         }
+        Err(error) => fail(hwnd, state, ID_ALERT, title, &error),
     }
 }
-/// Removes the connection of this computer, and tells why when that fails.
-fn forget_connection(hwnd: HWND, state: &mut State) -> bool {
+
+/// Removes the connection of this computer.
+fn forget_connection(state: &mut State) -> std::result::Result<(), String> {
+    let told = |what: &str, error: &dyn std::fmt::Display| format!("{what}: {error}");
     // Only the address is persisted: the settings held here may carry edits
     // the owner has not saved yet.
-    if let Err(error) = Settings::save_cloud_url(None) {
-        crate::ui::error(
-            hwnd,
-            crate::i18n::t("Could not save settings"),
-            &error.to_string(),
-        );
-        return false;
-    }
-    if let Err(error) = cloudflare_setup::forget_credentials() {
-        crate::ui::error(
-            hwnd,
-            crate::i18n::t("Could not delete the credentials"),
-            &error,
-        );
-        return false;
-    }
+    Settings::save_cloud_url(None)
+        .map_err(|error| told(crate::i18n::t("Could not save settings"), &error))?;
+    cloudflare_setup::forget_credentials()
+        .map_err(|error| told(crate::i18n::t("Could not delete the credentials"), &error))?;
     state.settings.cloud_url = None;
     state.saved = true;
-    true
+    Ok(())
 }
+
 fn repair_connection(hwnd: HWND, state: &mut State) {
+    let title = crate::i18n::t("Repair connection");
     let Some(paired) = state.paired() else {
-        crate::ui::error(
-            hwnd,
-            crate::i18n::t("Repair connection"),
-            crate::i18n::t("Could not determine this connection's Worker name."),
-        );
+        let error = crate::i18n::t("Could not determine this connection's Worker name.");
+        fail(hwnd, state, ID_ALERT, title, error);
         return;
     };
-    if crate::ui::confirm_action(
-        hwnd,
-        crate::i18n::t("Repair connection"),
-        &model::repair_question(&paired.worker, cloudflare_setup::stored_password().is_ok()),
-        crate::i18n::t("Repair connection"),
-        false,
-    ) {
-        begin_authorization(hwnd, state, Purpose::Repair);
+    let password_known = cloudflare_setup::stored_password().is_ok();
+    let question = model::repair_question(&paired.worker, password_known);
+    if (state.confirm)(hwnd, title, &question, title, false) {
+        sign_in(hwnd, state, Purpose::Repair);
     }
 }
-/// The paired Worker, if it has a name the app gives. The app deletes no other.
-fn deletable_worker(state: &State) -> Option<Paired> {
-    state
-        .paired()
-        .filter(|paired| cloudflare_setup::is_app_worker(&paired.worker))
-}
+
 fn delete_worker(hwnd: HWND, state: &mut State) {
-    let Some(paired) = deletable_worker(state) else {
+    let Some(paired) = state.deletable_worker() else {
         return;
     };
     let images = state.loaded.then(|| state.images.total());
-    if crate::ui::confirm_action(
+    if (state.confirm)(
         hwnd,
         crate::i18n::t("Delete Worker"),
         &model::delete_question(&paired.worker, images),
         crate::i18n::t("Delete permanently"),
         true,
     ) {
-        begin_authorization(hwnd, state, Purpose::DeleteWorker);
+        sign_in(hwnd, state, Purpose::DeleteWorker);
     }
-}
-fn command(hwnd: HWND, state: &mut State, id: i32) {
-    if state.task.is_some() && id != ID_CLOSE {
-        return;
-    }
-    match id {
-        ID_CONNECT => begin_authorization(hwnd, state, Purpose::Setup),
-        ID_INSTALL => {
-            let selected = combo_choice(hwnd, ID_ACCOUNT)
-                .and_then(|i| state.authorization.as_ref()?.accounts.get(i).cloned());
-            if let Some(account) = selected
-                && let Some(auth) = state.authorization.take()
-            {
-                look_for_workers(hwnd, state, auth, account);
-            } else {
-                crate::ui::error(hwnd, "Cloudflare", crate::i18n::t("Choose an account."));
-            }
-        }
-        ID_RECONNECT => reconnect_to_choice(hwnd, state),
-        ID_NEW_WORKER => {
-            if let Some(choice) = state.choice.take() {
-                begin_install(hwnd, state, choice.authorization, choice.account);
-            }
-        }
-        ID_REFRESH => refresh(hwnd, state),
-        ID_LOAD_MORE => load_more(hwnd, state),
-        ID_SAVE_LIMITS => save_limits(hwnd, state),
-        ID_SAVE_PASSWORD => save_password(hwnd, state),
-        ID_DELETE => delete_image(hwnd, state),
-        ID_OPEN_IMAGE => open_image(hwnd, state),
-        ID_COPY_IMAGE => copy_image(hwnd, state),
-        ID_UPDATE_WORKER => begin_authorization(hwnd, state, Purpose::Update),
-        ID_REPAIR => repair_connection(hwnd, state),
-        ID_FORGET => disconnect(hwnd, state),
-        ID_DELETE_WORKER => delete_worker(hwnd, state),
-        ID_CLOSE => close(hwnd, state),
-        _ => {}
-    }
-}
-/// Closes the window, once a running task that must not be left alone has ended.
-fn close(hwnd: HWND, state: &mut State) {
-    state.cancel.store(true, Ordering::Release);
-    if let Some(status) = state.task.and_then(Task::closing_status) {
-        state.closing = true;
-        set_status(hwnd, status);
-        return;
-    }
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
-}
-
-fn show_failure(hwnd: HWND, status: &str, title: &str, error: &str) {
-    set_status(hwnd, status);
-    crate::ui::error(hwnd, title, error);
-}
-
-/// Takes over the result of the background task. When the window is closing, results are kept
-/// and failed changes are reported, but nothing new starts.
-fn complete(hwnd: HWND, state: &mut State, completion: Completion) {
-    let failed = crate::i18n::t("The Cloudflare operation failed; see the message for details.");
-    match completion {
-        // Whatever came of a cancelled sign-in; dropping an authorization revokes it.
-        Completion::Authorization(_) if state.closing => {}
-        Completion::Authorization(result) => {
-            // The browser holds the foreground after the consent page.
-            crate::ui::bring_to_front(hwnd);
-            match result {
-                Ok(auth) => match state.purpose {
-                    Purpose::Setup => choose_account(hwnd, state, auth),
-                    Purpose::Update => begin_update(hwnd, state, auth),
-                    Purpose::Repair => find_worker(hwnd, state, auth),
-                    Purpose::DeleteWorker => begin_deletion(hwnd, state, auth),
-                },
-                Err(error) => show_failure(hwnd, failed, "Cloudflare", &error),
-            }
-        }
-        Completion::Workers(authorization, account, Ok(workers)) if !workers.is_empty() => {
-            choose_worker(
-                hwnd,
-                state,
-                WorkerChoice {
-                    authorization,
-                    account,
-                    workers,
-                },
-            );
-        }
-        Completion::Workers(auth, account, found) => {
-            state.unlisted = found.is_err();
-            if let Err(error) = found {
-                crate::diagnostics::record("cloudflare worker list", &error);
-            }
-            begin_install(hwnd, state, auth, account);
-        }
-        Completion::Install(Ok(Some(installed))) => finish_install(hwnd, state, installed),
-        Completion::Install(Ok(None)) => {}
-        Completion::Install(Err(error)) => {
-            show_step(hwnd, state, Step::Consent);
-            show_failure(
-                hwnd,
-                crate::i18n::t("Setup did not finish. Choose Continue with Cloudflare again."),
-                "Cloudflare",
-                &error,
-            );
-        }
-        Completion::Found(auth, paired, Ok(Some((account, worker)))) => {
-            if may_replace(hwnd, &worker) {
-                begin_reconnect(hwnd, state, auth, account, worker.name, Some(paired));
-            } else {
-                set_status(hwnd, no_key_status());
-            }
-        }
-        Completion::Found(_, _, Ok(None)) | Completion::Repair(Ok(None)) => {}
-        Completion::Found(_, _, Err(error)) | Completion::Repair(Err(error)) => {
-            repair_failed(hwnd, &error);
-        }
-        Completion::Repair(Ok(Some(installed))) => finish_repair(hwnd, state, installed),
-        Completion::WorkerDeleted(Ok(true)) => finish_deletion(hwnd, state),
-        Completion::WorkerDeleted(Ok(false)) => {}
-        Completion::WorkerDeleted(Err(error)) => {
-            set_status(
-                hwnd,
-                crate::i18n::t("The connection stays; see the message for details."),
-            );
-            // It can name the user's Cloudflare accounts.
-            crate::ui::private_error(hwnd, crate::i18n::t("Delete Worker"), &error);
-        }
-        Completion::WorkerUpdate(result) => {
-            let stored = result.and_then(|updated| match updated {
-                Some(credentials) => cloudflare_setup::save_credentials(&credentials),
-                None => Ok(()),
-            });
-            match stored {
-                Ok(()) if state.closing => {}
-                Ok(()) => {
-                    state.outdated = false;
-                    relayout(hwnd, state);
-                    show_tab(hwnd, state);
-                    refresh(hwnd, state);
-                }
-                Err(error) => {
-                    set_status(
-                        hwnd,
-                        crate::i18n::t("Could not update the Worker; see the message for details."),
-                    );
-                    // It can name the user's Cloudflare accounts.
-                    crate::ui::private_error(hwnd, crate::i18n::t("Worker update"), &error);
-                }
-            }
-        }
-        Completion::Refresh(Ok((stats, images))) => show_loaded(hwnd, state, &stats, &images),
-        Completion::Page(Ok(page)) => {
-            add_images(hwnd, state, &page);
-            show_images_changed(hwnd, state);
-            show_loaded_status(hwnd, state);
-        }
-        Completion::Limits(Ok(())) if state.closing => {}
-        Completion::Limits(Ok(())) => refresh(hwnd, state),
-        Completion::Delete(Ok((id, stats))) => remove_image(hwnd, state, &id, stats.as_ref()),
-        Completion::Refresh(Err(failure))
-        | Completion::Page(Err(failure))
-        | Completion::Limits(Err(failure))
-        | Completion::Delete(Err(failure)) => {
-            let status = if failure.unpaired {
-                offer_repair(hwnd, state);
-                no_key_status()
-            } else {
-                failed
-            };
-            show_failure(hwnd, status, "Cloudflare", &failure.message);
-        }
-    }
-}
-
-fn no_key_status() -> &'static str {
-    crate::i18n::t("This computer has no valid key for your Worker. Press Repair connection.")
-}
-
-/// Shows the Connection tab with the button that pairs this computer again.
-fn offer_repair(hwnd: HWND, state: &mut State) {
-    state.broken = true;
-    state.tab = 0;
-    relayout(hwnd, state);
-    show_tab(hwnd, state);
-    set_default(hwnd, state, ID_REPAIR);
 }
 
 /// Goes on with the repair after the consent: looks for the paired Worker and the version of
@@ -1842,11 +1810,8 @@ fn find_worker(hwnd: HWND, state: &mut State, auth: Authorization) {
     let Some(paired) = state.paired() else {
         return;
     };
-    set_status(
-        hwnd,
-        crate::i18n::t("Looking for the Worker of this computer…"),
-    );
-    start(hwnd, state, Task::Load, move |cancel| {
+    let text = crate::i18n::t("Looking for the Worker of this computer…").to_owned();
+    begin(hwnd, state, Task::Load, text, move |cancel| {
         let found = cloudflare_oauth::find_paired(
             auth.access_token.as_str(),
             &auth.accounts,
@@ -1857,59 +1822,49 @@ fn find_worker(hwnd: HWND, state: &mut State, auth: Authorization) {
     });
 }
 
-fn repair_failed(hwnd: HWND, error: &str) {
-    set_status(
-        hwnd,
-        crate::i18n::t("The connection is not repaired; see the message for details."),
-    );
-    // It can name the user's Cloudflare accounts.
-    crate::ui::private_error(hwnd, crate::i18n::t("Repair connection"), error);
-}
-
 /// Stores the new keys of the paired Worker, which it takes from now on.
 fn finish_repair(hwnd: HWND, state: &mut State, installed: Installed) {
-    match cloudflare_setup::save_pairing(&installed.credentials) {
-        Ok(true) => {}
-        Ok(false) => crate::ui::info(
-            hwnd,
-            crate::i18n::t("Repair connection"),
-            &model::repaired_without_password(),
-        ),
+    let password_known = match cloudflare_setup::save_pairing(&installed.credentials) {
+        Ok(password_known) => password_known,
         Err(error) => {
-            repair_failed(hwnd, &error);
+            let title = crate::i18n::t("Repair connection");
+            fail_private(hwnd, state, title, &error);
             return;
         }
-    }
-    if state.closing {
-        return;
-    }
+    };
     state.broken = false;
     state.outdated = false;
-    set_default(hwnd, state, ID_CLOSE);
-    relayout(hwnd, state);
-    show_tab(hwnd, state);
-    if installed.ready {
+    state.unreachable = !installed.ready;
+    if state.unreachable {
+        state.problem = crate::i18n::t(
+            "The connection is repaired, but the Worker does not answer yet. Try again in a few minutes.",
+        )
+        .to_owned();
+    }
+    if !password_known {
+        // Also in a window that was closed meanwhile.
+        let title = crate::i18n::t("Connection repaired");
+        let text = model::password_reminder().to_owned();
+        show_done(hwnd, state, title, text);
+    } else if !state.closing {
+        show_repaired(hwnd, state);
+    }
+}
+
+fn show_repaired(hwnd: HWND, state: &mut State) {
+    show_home(hwnd, state);
+    if !state.unreachable {
         refresh(hwnd, state);
-    } else {
-        set_status(
-            hwnd,
-            crate::i18n::t(
-                "The connection is repaired, but the Worker does not answer yet. Press Refresh in a few minutes.",
-            ),
-        );
     }
 }
 
 /// Goes on with the deletion of the paired Worker after the consent.
 fn begin_deletion(hwnd: HWND, state: &mut State, auth: Authorization) {
-    let Some(paired) = deletable_worker(state) else {
+    let Some(paired) = state.deletable_worker() else {
         return;
     };
-    set_status(
-        hwnd,
-        crate::i18n::t("Deleting the Worker; keep this window open…"),
-    );
-    start(hwnd, state, Task::Change, move |cancel| {
+    let text = crate::i18n::t("Deleting the Worker; keep this window open…").to_owned();
+    begin(hwnd, state, Task::Change, text, move |cancel| {
         Completion::WorkerDeleted(cloudflare_oauth::delete_worker(
             auth.access_token.as_str(),
             &auth.accounts,
@@ -1919,55 +1874,45 @@ fn begin_deletion(hwnd: HWND, state: &mut State, auth: Authorization) {
     });
 }
 
-/// Removes the connection to the deleted Worker and lets the window close.
+/// Removes the connection to the deleted Worker and says so.
 fn finish_deletion(hwnd: HWND, state: &mut State) {
     if let Some(origin) = state.settings.cloud_url.as_deref() {
         crate::upload::forget_links_of(origin);
     }
-    if !forget_connection(hwnd, state) {
-        set_status(
-            hwnd,
-            crate::i18n::t(
-                "The Worker is deleted, but the connection of this computer is not removed yet. Press Disconnect.",
-            ),
+    if let Err(error) = forget_connection(state) {
+        let title = crate::i18n::t("Delete Worker");
+        let problem = crate::i18n::t(
+            "The Worker is deleted, but the connection of this computer is not removed yet. Press Disconnect.",
         );
+        state.deleted = true;
+        state.deletable = false;
+        let message = format!("{problem}\n{error}");
+        fail(hwnd, state, ID_ALERT, title, &message);
         return;
     }
-    state.closing = true;
-    crate::ui::info(
-        hwnd,
-        crate::i18n::t("Worker deleted"),
-        crate::i18n::t(
-            "The Worker and all its images are deleted, and this computer is disconnected.",
-        ),
+    let text = crate::i18n::t(
+        "The Worker and all its images are deleted, and this computer is disconnected.",
     );
+    let title = crate::i18n::t("Worker deleted");
+    show_done(hwnd, state, title, text.to_owned());
 }
 
 /// Goes on with the update of the existing Worker after the consent.
 fn begin_update(hwnd: HWND, state: &mut State, auth: Authorization) {
-    let credentials = state
-        .settings
-        .cloud_url
-        .as_deref()
-        .ok_or_else(|| crate::i18n::t("No connection found.").to_string())
+    let origin = state.settings.cloud_url.as_deref();
+    let credentials = origin
+        .ok_or_else(|| crate::i18n::t("No connection found.").to_owned())
         .and_then(cloudflare_setup::load_credentials);
     let credentials = match credentials {
         Ok(credentials) => credentials,
         Err(error) => {
-            show_failure(
-                hwnd,
-                crate::i18n::t("Could not update the Worker; see the message for details."),
-                crate::i18n::t("Worker update"),
-                &error,
-            );
+            let title = crate::i18n::t("Worker update");
+            fail(hwnd, state, ID_ALERT, title, &error);
             return;
         }
     };
-    set_status(
-        hwnd,
-        crate::i18n::t("Updating the Worker; keep this window open…"),
-    );
-    start(hwnd, state, Task::Change, move |cancel| {
+    let text = crate::i18n::t("Updating the Worker; keep this window open…").to_owned();
+    begin(hwnd, state, Task::Change, text, move |cancel| {
         Completion::WorkerUpdate(cloudflare_oauth::update_worker(
             auth.access_token.as_str(),
             &auth.accounts,
@@ -1977,36 +1922,8 @@ fn begin_update(hwnd: HWND, state: &mut State, auth: Authorization) {
     });
 }
 
-/// Goes on with the guided setup after the consent: in the only authorized account, or in the
-/// one the user picks.
-fn choose_account(hwnd: HWND, state: &mut State, auth: Authorization) {
-    let only = match auth.accounts.as_slice() {
-        [account] => Some(account.clone()),
-        _ => None,
-    };
-    if let Some(account) = only {
-        look_for_workers(hwnd, state, auth, account);
-    } else {
-        fill_combo(
-            hwnd,
-            ID_ACCOUNT,
-            auth.accounts
-                .iter()
-                .map(|account| format!("{} · {}", account.name, &account.id[24..])),
-        );
-        state.authorization = Some(auth);
-        show_step(hwnd, state, Step::Account);
-        set_status(
-            hwnd,
-            crate::i18n::t(
-                "Choose an account; a new Worker is created only in the account you choose.",
-            ),
-        );
-    }
-}
-
-/// Stores the connection to the Worker, whose only keys are on this computer, and lets the
-/// window close.
+/// Stores the connection to the Worker, whose only keys are on this computer, and says how to go
+/// on.
 fn finish_install(hwnd: HWND, state: &mut State, installed: Installed) {
     let credentials = installed.credentials;
     // Only the address is persisted: the settings held here may carry edits the owner has not
@@ -2019,14 +1936,12 @@ fn finish_install(hwnd: HWND, state: &mut State, installed: Installed) {
     let password_known = match stored {
         Ok(password_known) => password_known,
         Err(error) => {
-            show_failure(
-                hwnd,
-                crate::i18n::t(
-                    "The Worker was installed but the local connection could not be saved.",
-                ),
-                crate::i18n::t("Could not save the setup"),
-                &error,
+            let title = crate::i18n::t("Could not save the setup");
+            let problem = crate::i18n::t(
+                "The Worker was installed but the local connection could not be saved.",
             );
+            let message = format!("{problem}\n{error}");
+            fail(hwnd, state, ID_ALERT, title, &message);
             return;
         }
     };
@@ -2034,7 +1949,6 @@ fn finish_install(hwnd: HWND, state: &mut State, installed: Installed) {
     state.saved = state.opener.goes_on(state.closing);
     let uploads = state.saved && state.opener == Opener::Upload;
     state.settings.cloud_url = Some(credentials.origin);
-    state.closing = true;
     let message = model::ready_message(SetupEnd {
         ready: installed.ready,
         uploads,
@@ -2042,340 +1956,240 @@ fn finish_install(hwnd: HWND, state: &mut State, installed: Installed) {
         unlisted: state.unlisted,
         password_known,
     });
-    crate::ui::info(hwnd, crate::i18n::t("Cloudflare is ready"), &message);
+    let title = crate::i18n::t("Cloudflare is ready");
+    show_done(hwnd, state, title, message);
 }
 
-fn footer_top(hwnd: HWND, dpi: u32) -> i32 {
-    scroll::content_bottom(hwnd) - scale(FOOTER, dpi)
-}
-
-fn in_footer(id: i32, state: &State) -> bool {
-    id == ID_CLOSE || (id == ID_STATUS && !state.guided())
-}
-
-/// The text-box frame around a visible input, in client coordinates. The
-/// input sits inset in it (see [`place_framed`]), so the frame is its window
-/// rectangle grown by the padding.
-fn input_frame(hwnd: HWND, dpi: u32, id: i32) -> Option<RECT> {
-    let child = control(hwnd, id)?;
-    if !unsafe { IsWindowVisible(child) }.as_bool() {
-        return None;
-    }
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(child, &mut rect) }.ok()?;
-    let mut corners = [
-        POINT {
-            x: rect.left,
-            y: rect.top,
-        },
-        POINT {
-            x: rect.right,
-            y: rect.bottom,
-        },
-    ];
-    // A null source window maps from screen coordinates.
-    unsafe { MapWindowPoints(HWND::default(), hwnd, &mut corners) };
-    let (pad_x, pad_y) = frame_padding(id);
-    Some(RECT {
-        left: corners[0].x - scale(pad_x, dpi),
-        top: corners[0].y - scale(pad_y, dpi),
-        right: corners[1].x + scale(pad_x, dpi),
-        bottom: corners[1].y + scale(pad_y, dpi),
-    })
-}
-
-fn framed_ids() -> impl Iterator<Item = i32> {
-    [ID_PASSWORD, ID_IMAGES]
-        .into_iter()
-        .chain(ID_LIMIT_FIRST..ID_LIMIT_FIRST + LIMITS.len() as i32)
-}
-
-/// Windows 11 text boxes: a rounded `stroke` frame on the input fill, and
-/// while an edit has the focus a 2 px accent line along its bottom edge.
-fn paint_input_frames(hwnd: HWND, dpi: u32, ids: impl Iterator<Item = i32>, hdc: HDC) {
-    let tokens = crate::theme::tokens();
-    let focus = unsafe { GetFocus() };
-    let diameter = crate::drawing::corner_diameter(crate::theme::RADIUS_CONTROL, dpi);
-    for id in ids {
-        let Some(frame) = input_frame(hwnd, dpi, id) else {
-            continue;
-        };
-        // A partial repaint (one focus change) redraws only the frames it touches.
-        if !unsafe { RectVisible(hdc, &frame) }.as_bool() {
-            continue;
+/// Takes over the result of the background task. When the window is closing, results are kept
+/// and failed changes are shown, but nothing new starts. A task that was cancelled before it
+/// changed anything leaves nothing to do.
+fn complete(hwnd: HWND, state: &mut State, completion: Completion) {
+    match completion {
+        // Whatever came of it; dropping an authorization revokes it.
+        Completion::Authorization(_) if state.cancel.load(Ordering::Acquire) => {}
+        Completion::Authorization(result) => {
+            // The browser holds the foreground after the consent page.
+            crate::ui::bring_to_front(hwnd);
+            match result {
+                Ok(auth) => match state.purpose {
+                    Purpose::Setup => choose_account(hwnd, state, auth),
+                    Purpose::Update => begin_update(hwnd, state, auth),
+                    Purpose::Repair => find_worker(hwnd, state, auth),
+                    Purpose::DeleteWorker => begin_deletion(hwnd, state, auth),
+                },
+                Err(error) => fail(hwnd, state, ID_ALERT, "Cloudflare", &error),
+            }
         }
-        crate::drawing::rounded(
-            hdc,
-            crate::capture::Rect::new(frame.left, frame.top, frame.right, frame.bottom),
-            diameter,
-            tokens.control_fill,
-            tokens.stroke,
-        );
-        if id != ID_IMAGES && control(hwnd, id) == Some(focus) {
-            // Between the corner arcs, over the bottom stroke.
-            let line = RECT {
-                left: frame.left + diameter / 2,
-                top: frame.bottom - scale(2, dpi).max(1),
-                right: frame.right - diameter / 2,
-                bottom: frame.bottom,
+        Completion::Workers(authorization, account, Ok(workers)) if !workers.is_empty() => {
+            let password_known = cloudflare_setup::stored_password().is_ok();
+            let choice = WorkerChoice {
+                authorization,
+                account,
+                workers,
+                note: model::reconnect_note(password_known),
             };
-            // The shared brush cache keeps this paint free of GDI allocations.
-            crate::drawing::with_brush(hdc, tokens.accent_ink, || unsafe {
-                let _ = PatBlt(
-                    hdc,
-                    line.left,
-                    line.top,
-                    line.right - line.left,
-                    line.bottom - line.top,
-                    PATCOPY,
-                );
+            choose_worker(hwnd, state, choice);
+        }
+        Completion::Workers(auth, account, found) => {
+            state.unlisted = found.is_err();
+            if let Err(error) = found {
+                crate::diagnostics::record("cloudflare worker list", &error);
+            }
+            begin_install(hwnd, state, auth, account);
+        }
+        Completion::Install(Ok(Some(installed))) => finish_install(hwnd, state, installed),
+        Completion::Install(Err(error)) => fail(hwnd, state, ID_ALERT, "Cloudflare", &error),
+        Completion::Found(auth, paired, Ok(Some((account, worker)))) => {
+            if may_replace(hwnd, state, &worker) {
+                begin_reconnect(hwnd, state, auth, account, worker.name, Some(paired));
+            }
+        }
+        Completion::Found(_, _, Err(error)) | Completion::Repair(Err(error)) => {
+            fail_private(hwnd, state, crate::i18n::t("Repair connection"), &error);
+        }
+        Completion::Repair(Ok(Some(installed))) => finish_repair(hwnd, state, installed),
+        Completion::WorkerDeleted(Ok(true)) => finish_deletion(hwnd, state),
+        Completion::WorkerDeleted(Err(error)) => {
+            fail_private(hwnd, state, crate::i18n::t("Delete Worker"), &error);
+        }
+        Completion::Install(Ok(None))
+        | Completion::Found(_, _, Ok(None))
+        | Completion::Repair(Ok(None))
+        | Completion::WorkerDeleted(Ok(false)) => {}
+        Completion::WorkerUpdate(result) => {
+            let stored = result.and_then(|updated| match updated {
+                Some(credentials) => cloudflare_setup::save_credentials(&credentials),
+                None => Ok(()),
             });
+            match stored {
+                Ok(()) if state.closing => {}
+                Ok(()) => {
+                    state.outdated = false;
+                    show_home(hwnd, state);
+                    refresh(hwnd, state);
+                }
+                Err(error) => {
+                    fail_private(hwnd, state, crate::i18n::t("Worker update"), &error);
+                }
+            }
+        }
+        Completion::Refresh(Ok((stats, images))) => show_loaded(hwnd, state, stats, &images),
+        Completion::Refresh(Err(failure)) => {
+            state.unreachable = true;
+            show_numbers(hwnd, state);
+            admin_failed(hwnd, state, ID_ALERT, &failure);
+        }
+        Completion::Page(Ok(page)) => more_loaded(hwnd, state, &page),
+        Completion::Page(Err(failure)) => more_failed(hwnd, state, &failure),
+        Completion::Delete(Ok((id, stats))) => {
+            answered(hwnd, state);
+            remove_image(hwnd, state, &id, stats);
+        }
+        Completion::Delete(Err(failure)) => admin_failed(hwnd, state, ID_STATUS, &failure),
+        Completion::Limits(Ok(_)) if state.closing => {}
+        Completion::Limits(Ok(values)) => limits_saved(hwnd, state, values),
+        Completion::Limits(Err(failure)) => {
+            admin_failed(hwnd, state, ID_LIMITS_STATUS, &failure);
+        }
+        Completion::LimitAction(Ok(action)) => {
+            state.limits["limit_action"] = json!(action);
+            show_limit_action(hwnd, state);
+            answered(hwnd, state);
+        }
+        Completion::LimitAction(Err(failure)) => {
+            show_limit_action(hwnd, state);
+            admin_failed(hwnd, state, ID_LIMITS_STATUS, &failure);
         }
     }
 }
 
-/// Repaints the frame of input `id` after it gained or lost the focus.
-fn invalidate_input_frame(hwnd: HWND, dpi: u32, id: i32) {
-    if let Some(frame) = input_frame(hwnd, dpi, id) {
-        unsafe {
-            let _ = InvalidateRect(hwnd, Some(&frame), false);
+/// Takes over what the background thread has left.
+fn on_result(hwnd: HWND, state: &mut State) {
+    state.task = None;
+    state.surface.repaint_buttons(hwnd);
+    let response = state.response.lock().ok().and_then(|mut slot| slot.take());
+    match response {
+        Some(completion) => complete(hwnd, state, completion),
+        None => {
+            crate::diagnostics::record("cloud settings", "Completion message without response.");
         }
     }
-}
-
-fn paint_surface(hwnd: HWND, state: &State, hdc: HDC) {
-    paint_bands(hwnd, state.dpi, &state.brushes, hdc);
-    if !state.guided() {
-        let bar = scale(TAB_BAR, state.dpi) - scroll::offset(hwnd);
-        paint_separator(hwnd, hdc, bar);
-    }
-    paint_input_frames(hwnd, state.dpi, framed_ids(), hdc);
-}
-
-/// The content of a Cloudflare dialog and the command band below it.
-fn paint_bands(hwnd: HWND, dpi: u32, brushes: &Brushes, hdc: HDC) {
-    let mut client = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut client);
-        let _ = FillRect(hdc, &client, brushes.content);
-    }
-    let top = footer_top(hwnd, dpi).min(client.bottom);
-    unsafe {
-        let footer = RECT { top, ..client };
-        let _ = FillRect(hdc, &footer, brushes.footer);
-    }
-    paint_separator(hwnd, hdc, top);
-}
-
-fn paint_separator(hwnd: HWND, hdc: HDC, y: i32) {
-    let mut client = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut client);
-    }
-    crate::drawing::with_pen(hdc, PS_SOLID, 1, crate::theme::tokens().stroke, || unsafe {
-        let _ = windows::Win32::Graphics::Gdi::Polyline(
-            hdc,
-            &[POINT { x: 0, y }, POINT { x: client.right, y }],
-        );
-    });
-}
-
-/// Parts of an image row, in device pixels, for the row rectangle `row`:
-/// the selection background, the accent pill at its left edge and the text
-/// area.
-struct RowParts {
-    background: RECT,
-    pill: RECT,
-    text: RECT,
-}
-
-fn image_row_parts(row: RECT, dpi: u32) -> RowParts {
-    // The vertical inset leaves room for the focus ring around the background.
-    let background = RECT {
-        left: row.left + scale(4, dpi),
-        top: row.top + scale(3, dpi),
-        right: row.right - scale(4, dpi),
-        bottom: row.bottom - scale(3, dpi),
-    };
-    let pill_height = scale(16, dpi);
-    let pill_top = (background.top + background.bottom - pill_height) / 2;
-    RowParts {
-        background,
-        pill: RECT {
-            left: background.left,
-            top: pill_top,
-            right: background.left + scale(3, dpi),
-            bottom: pill_top + pill_height,
-        },
-        text: RECT {
-            left: row.left + scale(16, dpi),
-            top: row.top,
-            right: row.right - scale(12, dpi),
-            bottom: row.bottom,
-        },
+    if state.closing && state.view != View::Done {
+        let _ = unsafe { DestroyWindow(hwnd) };
+    } else if state.view == View::Busy && state.task.is_none() {
+        // Cancelled, or the user said no to what comes next.
+        show_home(hwnd, state);
     }
 }
 
-/// The areas of the two lines of text in the text area `area` of an image row.
-fn image_row_lines(area: RECT, dpi: u32) -> [RECT; 2] {
-    let middle = (area.top + area.bottom) / 2;
-    let inset = scale(4, dpi);
-    [
-        RECT {
-            top: area.top + inset,
-            bottom: middle,
-            ..area
-        },
-        RECT {
-            top: middle,
-            bottom: area.bottom - inset,
-            ..area
-        },
-    ]
+/// Whether a button does nothing for now. It is not disabled, so that it keeps the focus: the
+/// window would scroll to the control that gets it.
+fn is_resting(hwnd: HWND, state: &State, id: i32) -> bool {
+    match id {
+        ID_CANCEL => state.cancel.load(Ordering::Acquire),
+        ID_BACK | ID_DONE => false,
+        // More images can be loading while the user goes through the list or comes back to it.
+        ID_COPY_IMAGE | ID_OPEN_IMAGE => state.task == Some(Task::Change),
+        ID_SHOW_IMAGES if state.task == Some(Task::LoadMore) => false,
+        _ if state.task.is_some() => true,
+        ID_SHOW_IMAGES | ID_STOP_AT_LIMIT => !state.loaded,
+        ID_SAVE_LIMITS => !limits_edited(hwnd, state),
+        ID_SAVE_PASSWORD => !is_edited(hwnd, ID_PASSWORD),
+        _ => false,
+    }
 }
 
-/// Windows 11 list item for `WM_DRAWITEM` of the image list: text on the
-/// list's fill, a selected row on a rounded `selection` background with
-/// an accent pill, and the focus visual only while the list has the keyboard
-/// focus.
-fn draw_image_row(draw: &DRAWITEMSTRUCT, state: &State) {
-    let tokens = crate::theme::tokens();
-    let dpi = state.dpi;
-    let hdc = draw.hDC;
-    unsafe {
-        let _ = FillRect(hdc, &draw.rcItem, state.brushes.input);
-    }
-    // An empty list asks for its focus rectangle with no item.
-    if draw.itemID == u32::MAX {
+/// Does what the button `id` is there for.
+fn command(hwnd: HWND, state: &mut State, id: i32) {
+    if is_resting(hwnd, state, id) {
+        if id == ID_STOP_AT_LIMIT {
+            // Windows has already flipped it.
+            set_checked(hwnd, !is_checked(hwnd));
+        }
         return;
     }
-    let parts = image_row_parts(draw.rcItem, dpi);
-    let selected = draw.itemState.0 & ODS_SELECTED.0 != 0;
-    if selected {
-        crate::drawing::rounded(
-            hdc,
-            crate::capture::Rect::new(
-                parts.background.left,
-                parts.background.top,
-                parts.background.right,
-                parts.background.bottom,
-            ),
-            crate::drawing::corner_diameter(crate::theme::RADIUS_CONTROL, dpi),
-            tokens.selection,
-            tokens.selection,
-        );
-        crate::drawing::rounded(
-            hdc,
-            crate::capture::Rect::new(
-                parts.pill.left,
-                parts.pill.top,
-                parts.pill.right,
-                parts.pill.bottom,
-            ),
-            scale(3, dpi),
-            tokens.accent_ink,
-            tokens.accent_ink,
-        );
-    }
-    let item = WPARAM(draw.itemID as usize);
-    let length = unsafe { SendMessageW(draw.hwndItem, LB_GETTEXTLEN, item, LPARAM(0)) }.0;
-    if let Ok(length) = usize::try_from(length) {
-        let mut text = vec![0u16; length + 1];
-        let copied = unsafe {
-            SendMessageW(
-                draw.hwndItem,
-                LB_GETTEXT,
-                item,
-                LPARAM(text.as_mut_ptr() as isize),
-            )
+    match id {
+        ID_CONNECT => sign_in(hwnd, state, Purpose::Setup),
+        ID_INSTALL => use_chosen_account(hwnd, state),
+        ID_RECONNECT => use_chosen_worker(hwnd, state),
+        ID_CANCEL => cancel_sign_in(hwnd, state),
+        ID_DONE if state.purpose == Purpose::Repair && !state.closing => {
+            show_repaired(hwnd, state);
         }
-        .0;
-        text.truncate(usize::try_from(copied).unwrap_or(0));
-        let break_at = text.iter().position(|&unit| unit == u16::from(b'\n'));
-        let line = |text: &mut [u16], mut area: RECT, color| {
-            let color = if selected {
-                tokens.selection_text
-            } else {
-                color
-            };
-            let left = crate::drawing::Align::Left;
-            crate::drawing::ui_text(hdc, text, &mut area, dpi, color, left);
-        };
-        match break_at {
-            Some(at) => {
-                let (first, rest) = text.split_at_mut(at);
-                let [upper, lower] = image_row_lines(parts.text, dpi);
-                line(first, upper, tokens.text);
-                line(&mut rest[1..], lower, tokens.text_secondary);
-            }
-            None => line(&mut text, parts.text, tokens.text),
-        }
-    }
-    let cues = draw.itemState.0 & ODS_FOCUS.0 != 0 && draw.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
-    if cues && unsafe { GetFocus() } == draw.hwndItem {
-        crate::drawing::focus_ring(
-            hdc,
-            parts.background,
-            scale(crate::theme::RADIUS_CONTROL, dpi),
-            dpi,
-        );
+        ID_DONE => close(hwnd, state),
+        ID_UPDATE_WORKER => sign_in(hwnd, state, Purpose::Update),
+        ID_REPAIR => repair_connection(hwnd, state),
+        ID_RETRY | ID_REFRESH => refresh(hwnd, state),
+        ID_SHOW_IMAGES => show_images(hwnd, state),
+        ID_BACK => leave_images(hwnd, state),
+        ID_COPY_IMAGE => copy_image(hwnd, state),
+        ID_OPEN_IMAGE => open_image(hwnd, state),
+        ID_DELETE => delete_image(hwnd, state),
+        ID_SAVE_LIMITS => save_limits(hwnd, state),
+        ID_STOP_AT_LIMIT => save_limit_action(hwnd, state),
+        ID_SAVE_PASSWORD => save_password(hwnd, state),
+        ID_FORGET => disconnect(hwnd, state),
+        ID_DELETE_WORKER => delete_worker(hwnd, state),
+        _ => {}
     }
 }
 
-fn draw_cloud_button(draw: &NMCUSTOMDRAW, state: &State) {
-    let id = draw.hdr.idFrom as i32;
-    let background = if in_footer(id, state) {
-        state.brushes.footer
-    } else {
-        state.brushes.content
+/// What Esc does: back from the images, no sign-in, or else no window.
+fn escape(hwnd: HWND, state: &mut State) {
+    match state.view {
+        View::Images => leave_images(hwnd, state),
+        View::Busy if state.signs_in() => cancel_sign_in(hwnd, state),
+        _ => close(hwnd, state),
+    }
+}
+
+/// Closes the window, once a running task that must not be left alone has ended.
+fn close(hwnd: HWND, state: &mut State) {
+    state.cancel.store(true, Ordering::Release);
+    let Some(status) = state.task.and_then(Task::closing_status) else {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return;
     };
-    draw_button(draw, state.dpi, id == state.default_id, background);
-}
-
-/// Draws a push button or a tab of a Cloudflare dialog. `primary`: Enter presses it.
-fn draw_button(draw: &NMCUSTOMDRAW, dpi: u32, primary: bool, background: HBRUSH) {
-    use crate::drawing::{Look, fluent_button, fluent_tab};
-    let id = draw.hdr.idFrom as i32;
-    let look = Look {
-        primary,
-        ..Look::from_custom_draw(draw)
+    state.closing = true;
+    state.step = Step {
+        title: crate::i18n::t("One moment"),
+        text: status.to_owned(),
+        note: String::new(),
     };
-    let mut rect = RECT::default();
-    let mut label = [0u16; 128];
-    let length = unsafe {
-        let _ = GetClientRect(draw.hdr.hwndFrom, &mut rect);
-        GetWindowTextW(draw.hdr.hwndFrom, &mut label)
-    }
-    .max(0) as usize;
-    if (ID_TAB_FIRST..ID_TAB_FIRST + TAB_COUNT as i32).contains(&id) {
-        fluent_tab(draw.hdc, rect, &mut label[..length], dpi, look, background);
-    } else {
-        fluent_button(draw.hdc, rect, &mut label[..length], dpi, look, background);
-    }
+    show_view(hwnd, state, View::Busy);
 }
 
-/// Focus changes and selections of the inputs. Enter presses the button of
-/// the section that has the focus; leaving the section restores Close.
+/// Follows what a field or a list reports about itself.
 fn input_event(hwnd: HWND, state: &mut State, id: i32, code: u32) {
-    let (gained, lost) = match id {
-        ID_MODE => (CBN_SETFOCUS, CBN_KILLFOCUS),
-        ID_IMAGES => (LBN_SETFOCUS, LBN_KILLFOCUS),
-        _ => (EN_SETFOCUS, EN_KILLFOCUS),
-    };
-    if code == gained || code == lost {
-        let target = if code == gained {
-            default_for(id)
-        } else {
-            ID_CLOSE
-        };
-        set_default(hwnd, state, target);
-        if id != ID_MODE {
-            invalidate_input_frame(hwnd, state.dpi, id);
+    match (id, code) {
+        (ID_CHOICE, LBN_SELCHANGE) if state.view == View::Worker => {
+            follow_choice(hwnd, state);
+            relayout(hwnd, state);
         }
-    } else if id == ID_IMAGES && code == LBN_SELCHANGE {
-        sync_actions(hwnd, state);
-    } else if id == ID_IMAGES && code == LBN_DBLCLK {
-        open_image(hwnd, state);
+        (ID_IMAGES, LBN_SELCHANGE | list::SCROLLED) => {
+            if code == LBN_SELCHANGE && state.task.is_none() {
+                // What the line says is about the image that was selected before.
+                show_image_count(hwnd, state);
+            }
+            load_more(hwnd, state);
+        }
+        (ID_IMAGES, LBN_DBLCLK) => command(hwnd, state, ID_OPEN_IMAGE),
+        (ID_CHOICE | ID_IMAGES, _) => {}
+        (_, EN_CHANGE) => {
+            let _ = unsafe { PostMessageW(hwnd, WM_EDITED, WPARAM(id as usize), LPARAM(0)) };
+        }
+        (_, EN_SETFOCUS | EN_KILLFOCUS) => state.surface.repaint_field(hwnd, id),
+        _ => {}
+    }
+}
+
+/// The button that a key in the list of images presses: Ctrl+C copies the link, Delete deletes.
+fn image_key(key: VIRTUAL_KEY) -> Option<i32> {
+    let control_is_down = unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0;
+    match key {
+        VK_C if control_is_down => Some(ID_COPY_IMAGE),
+        VK_DELETE => Some(ID_DELETE),
+        _ => None,
     }
 }
 
@@ -2388,107 +2202,66 @@ unsafe extern "system" fn wnd_proc(
     if let Some(answer) = crate::ui::dialog_message(hwnd, msg, wparam, lparam) {
         return answer;
     }
+    let default = || unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
+    let Some(state) = (unsafe { pointer.as_mut() }) else {
+        return default();
+    };
+    if let Some(answer) = state.surface.answer(hwnd, msg, wparam, lparam) {
+        return answer;
+    }
     match msg {
-        WM_ERASEBKGND if !pointer.is_null() => LRESULT(1),
-        WM_PAINT if !pointer.is_null() => {
-            let mut paint = PAINTSTRUCT::default();
-            let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
-            paint_surface(hwnd, unsafe { &*pointer }, hdc);
-            unsafe {
-                let _ = EndPaint(hwnd, &paint);
-            }
-            LRESULT(0)
+        WM_NOTIFY => {
+            let Some(draw) = button_to_draw(lparam) else {
+                return LRESULT(0);
+            };
+            let rests = is_resting(hwnd, state, draw.hdr.idFrom as i32);
+            state.surface.draw_button(hwnd, draw, rests, state.frame);
+            LRESULT(CDRF_SKIPDEFAULT as isize)
         }
-        WM_NOTIFY if !pointer.is_null() && lparam.0 != 0 => {
-            let header = unsafe { &*(lparam.0 as *const NMHDR) };
-            if header.code == NM_CUSTOMDRAW {
-                let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-                if draw.dwDrawStage == CDDS_PREPAINT {
-                    draw_cloud_button(draw, unsafe { &*pointer });
-                    return LRESULT(CDRF_SKIPDEFAULT as isize);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_MEASUREITEM if !pointer.is_null() && wparam.0 as i32 == ID_IMAGES => {
-            let state = unsafe { &*pointer };
-            let item = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
-            item.itemHeight = scale(IMAGE_ROW, state.dpi) as u32;
+        WM_DRAWITEM => {
+            let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            list::draw(item, state.surface.dpi, item.CtlID == ID_CHOICE as u32);
             LRESULT(1)
         }
-        WM_DRAWITEM if !pointer.is_null() && wparam.0 as i32 == ID_IMAGES => {
-            let draw = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
-            draw_image_row(draw, unsafe { &*pointer });
+        WM_VKEYTOITEM => {
+            let Some(id) = image_key(VIRTUAL_KEY((wparam.0 & 0xffff) as u16)) else {
+                // The list does what it does with the key.
+                return LRESULT(-1);
+            };
+            // Its question must not open while the list still handles the key.
+            let _ = unsafe { PostMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0)) };
+            LRESULT(-2)
+        }
+        WM_SETCURSOR
+            if lparam.0 as u32 & 0xffff == HTCLIENT
+                && is_active_link(hwnd, state, HWND(wparam.0 as *mut _)) =>
+        {
+            show_hand();
             LRESULT(1)
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX if !pointer.is_null() => {
-            let state = unsafe { &*pointer };
-            let tokens = crate::theme::tokens();
-            let hdc = HDC(wparam.0 as *mut _);
-            unsafe {
-                let _ = SetTextColor(hdc, tokens.text);
-                let _ = SetBkColor(hdc, tokens.control_fill);
+        WM_TIMER if wparam.0 == PROGRESS_TIMER => {
+            state.frame = (state.frame + 1) % form::PROGRESS_STEPS;
+            if let Some(progress) = control(hwnd, ID_PROGRESS) {
+                let _ = unsafe { InvalidateRect(progress, None, false) };
             }
-            LRESULT(state.brushes.input.0 as isize)
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN if !pointer.is_null() => {
-            let state = unsafe { &*pointer };
-            let child = HWND(lparam.0 as *mut _);
-            let id = unsafe { GetDlgCtrlID(child) };
-            let hdc = HDC(wparam.0 as *mut _);
-            let tokens = crate::theme::tokens();
-            let secondary = matches!(
-                id,
-                ID_CONSENT_NOTE | ID_WORKER_NOTE | ID_COST_NOTE | ID_STATUS | ID_IMAGES_EMPTY
-            ) || (id == ID_INTRO && !state.guided());
-            unsafe {
-                let _ = SetBkMode(hdc, TRANSPARENT);
-                let _ = SetTextColor(
-                    hdc,
-                    if !IsWindowEnabled(child).as_bool() {
-                        tokens.text_disabled
-                    } else if secondary {
-                        tokens.text_secondary
-                    } else {
-                        tokens.text
-                    },
-                );
-            }
-            LRESULT(if id == ID_IMAGES_EMPTY {
-                // Lies on the list, so it takes the list's fill.
-                state.brushes.input.0 as isize
-            } else if in_footer(id, state) {
-                state.brushes.footer.0 as isize
-            } else {
-                state.brushes.content.0 as isize
-            })
-        }
-        // The theme, a contrast theme with its colors, or the text size.
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE if !pointer.is_null() => {
-            crate::theme::invalidate_theme_cache();
-            let state = unsafe { &mut *pointer };
-            state.brushes = Brushes::new();
-            unsafe {
-                crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
-                let _ = RedrawWindow(
-                    hwnd,
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-                );
-            }
-            follow_scale(hwnd, state);
             LRESULT(0)
         }
-        WM_SIZE if !pointer.is_null() && wparam.0 == SIZE_RESTORED as usize => {
-            follow_scale(hwnd, unsafe { &mut *pointer });
+        // The theme, a contrast theme with its colors, the accent color or the text size.
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            state.surface.follow_theme(hwnd);
+            if state.surface.is_stale(hwnd) {
+                rescale(hwnd, state, scroll::Place::Keep);
+            }
             LRESULT(0)
         }
-        WM_DPICHANGED if !pointer.is_null() => {
-            let state = unsafe { &mut *pointer };
-            state.dpi = current_scale(hwnd);
-            state.refresh_fonts(hwnd);
+        WM_SIZE if wparam.0 == SIZE_RESTORED as usize => {
+            if state.surface.is_stale(hwnd) {
+                rescale(hwnd, state, scroll::Place::Keep);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
             let place = if unsafe { IsWindowVisible(hwnd) }.as_bool() {
                 let suggested = unsafe { &*(lparam.0 as *const RECT) };
                 scroll::Place::At(suggested.left, suggested.top)
@@ -2496,79 +2269,57 @@ unsafe extern "system" fn wnd_proc(
                 // Still being set up: centre at the new size on the target monitor.
                 centered(state.owner, target_monitor(state.owner))
             };
-            fit_window(hwnd, state, place);
+            rescale(hwnd, state, place);
             LRESULT(0)
         }
-        crate::ui::WM_SWITCH_TAB if !pointer.is_null() => {
-            let state = unsafe { &mut *pointer };
-            if !state.guided() {
-                state.tab = crate::ui::next_tab(state.tab, TAB_COUNT, wparam);
-                show_tab(hwnd, state);
-                if let Some(tab) = control(hwnd, ID_TAB_FIRST + state.tab as i32) {
-                    unsafe {
-                        let _ = SetFocus(tab);
-                    }
-                }
-            }
+        DM_GETDEFID => {
+            let focused = unsafe { GetDlgCtrlID(GetFocus()) };
+            let id = state.default_for(focused).unwrap_or_default();
+            LRESULT(((DC_HASDEFID << 16) | id as u32) as isize)
+        }
+        WM_EDITED => {
+            edited(hwnd, state, wparam.0 as i32);
             LRESULT(0)
         }
-        DM_GETDEFID if !pointer.is_null() => {
-            let state = unsafe { &*pointer };
-            LRESULT(((DC_HASDEFID << 16) | state.default_id as u32) as isize)
-        }
-        DM_SETDEFID if !pointer.is_null() => {
-            set_default(hwnd, unsafe { &mut *pointer }, wparam.0 as i32);
-            LRESULT(1)
-        }
-        WM_CLOUD_RESULT if !pointer.is_null() => {
-            let state = unsafe { &mut *pointer };
-            set_task(hwnd, state, None);
-            let response = state.response.lock().ok().and_then(|mut slot| slot.take());
-            match response {
-                Some(completion) => complete(hwnd, state, completion),
-                None => crate::diagnostics::record(
-                    "cloud settings",
-                    "Completion message without response.",
-                ),
-            }
-            if state.closing {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-            }
+        WM_CLOUD_RESULT => {
+            on_result(hwnd, state);
             LRESULT(0)
         }
-        WM_COMMAND if !pointer.is_null() && is_input((wparam.0 & 0xffff) as i32) => {
-            input_event(
-                hwnd,
-                unsafe { &mut *pointer },
-                (wparam.0 & 0xffff) as i32,
-                (wparam.0 >> 16) as u32,
-            );
-            LRESULT(0)
-        }
-        WM_COMMAND if !pointer.is_null() && wparam.0 >> 16 == 0 => {
-            let state = unsafe { &mut *pointer };
+        WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as i32;
-            if (ID_TAB_FIRST..ID_TAB_FIRST + TAB_COUNT as i32).contains(&id) {
-                state.tab = (id - ID_TAB_FIRST) as usize;
-                show_tab(hwnd, state);
-            } else {
+            let code = (wparam.0 >> 16) as u32;
+            if matches!(kind(id), Kind::Field | Kind::List) {
+                input_event(hwnd, state, id, code);
+            } else if id == IDCANCEL.0 {
+                escape(hwnd, state);
+            } else if code == BN_CLICKED {
                 command(hwnd, state, id);
             }
             LRESULT(0)
         }
-        WM_CLOSE if !pointer.is_null() => {
-            close(hwnd, unsafe { &mut *pointer });
+        WM_CLOSE => {
+            close(hwnd, state);
             LRESULT(0)
         }
-        WM_NCDESTROY => unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        },
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        WM_NCDESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+            default()
+        }
+        _ => default(),
     }
 }
+
+/// Shows the pointer that a link has.
+fn show_hand() {
+    unsafe { SetCursor(LoadCursorW(HINSTANCE::default(), IDC_HAND).unwrap_or_default()) };
+}
+
+/// Whether the pointer is a hand over the control `child`.
+fn is_active_link(hwnd: HWND, state: &State, child: HWND) -> bool {
+    let id = unsafe { GetDlgCtrlID(child) };
+    kind(id) == Kind::Link && !is_resting(hwnd, state, id)
+}
+
 fn register(name: PCWSTR, procedure: WNDPROC) -> Result<()> {
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -2588,189 +2339,15 @@ fn register(name: PCWSTR, procedure: WNDPROC) -> Result<()> {
     }
     Ok(())
 }
-fn build_controls(hwnd: HWND, state: &State) -> Result<()> {
-    if state.guided() {
-        label(
-            hwnd,
-            ID_INTRO,
-            crate::i18n::t(
-                "Your screenshots are uploaded only to the Worker in your own Cloudflare account. Nothing is sent until you connect.",
-            ),
-        )?;
-        label(
-            hwnd,
-            ID_STEP_CONSENT,
-            crate::i18n::t("1 · Grant permission in Cloudflare"),
-        )?;
-        label(
-            hwnd,
-            ID_CONSENT_NOTE,
-            crate::i18n::t(
-                "The consent page opens in the browser. After granting permission, come back to this window; setup finishes here.",
-            ),
-        )?;
-        label(
-            hwnd,
-            ID_ACCOUNT_GUIDE,
-            &account_guidance(state.settings.cloud_url.as_deref()),
-        )?;
-        default_button(hwnd, ID_CONNECT, crate::i18n::t("Continue with Cloudflare"))?;
-        label(
-            hwnd,
-            ID_STEP_ACCOUNT,
-            crate::i18n::t("2 · Choose the account"),
-        )?;
-        create(
-            hwnd,
-            w!("COMBOBOX"),
-            ID_ACCOUNT,
-            "",
-            WINDOW_STYLE(WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0),
-        )?;
-        button(
-            hwnd,
-            ID_INSTALL,
-            crate::i18n::t("Continue with this account"),
-        )?;
-        label(hwnd, ID_STEP_WORKER, "")?;
-        create(
-            hwnd,
-            w!("COMBOBOX"),
-            ID_WORKER,
-            "",
-            WINDOW_STYLE(WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0),
-        )?;
-        // `choose_worker` sets its text.
-        label(hwnd, ID_WORKER_NOTE, "")?;
-        button(
-            hwnd,
-            ID_RECONNECT,
-            crate::i18n::t("Reconnect to this Worker"),
-        )?;
-        button(hwnd, ID_NEW_WORKER, crate::i18n::t("Create a new Worker"))?;
-        label(
-            hwnd,
-            ID_STATUS,
-            crate::i18n::t("Not connected · The screenshot stays on this computer."),
-        )?;
-        button(hwnd, ID_CLOSE, crate::i18n::t("Cancel"))?;
-        step_controls(hwnd, Step::Consent);
-        return Ok(());
-    }
-    for (index, name) in tab_names().iter().enumerate() {
-        create(
-            hwnd,
-            w!("BUTTON"),
-            ID_TAB_FIRST + index as i32,
-            name,
-            WINDOW_STYLE(
-                WS_TABSTOP.0
-                    | BS_AUTORADIOBUTTON as u32
-                    | BS_PUSHLIKE as u32
-                    | if index == 0 { WS_GROUP.0 } else { 0 },
-            ),
-        )?;
-    }
-    single_line_label(
-        hwnd,
-        ID_INTRO,
-        state
-            .settings
-            .cloud_url
-            .as_deref()
-            .unwrap_or("")
-            .trim_start_matches("https://"),
-    )?;
-    label(hwnd, ID_STATS, crate::i18n::t("Loading statistics…"))?;
-    label(
-        hwnd,
-        ID_PASSWORD_LABEL,
-        crate::i18n::t("Image password for new uploads (empty: none)"),
-    )?;
-    edit(hwnd, ID_PASSWORD, ES_PASSWORD)?;
-    button(hwnd, ID_SAVE_PASSWORD, crate::i18n::t("Save password"))?;
-    button(hwnd, ID_REFRESH, crate::i18n::t("Refresh"))?;
-    button(hwnd, ID_UPDATE_WORKER, crate::i18n::t("Update Worker"))?;
-    button(hwnd, ID_REPAIR, crate::i18n::t("Repair connection"))?;
-    label(
-        hwnd,
-        ID_ACCOUNT_GUIDE,
-        &account_guidance(state.settings.cloud_url.as_deref()),
-    )?;
-    button(hwnd, ID_FORGET, crate::i18n::t("Disconnect"))?;
-    button(hwnd, ID_DELETE_WORKER, crate::i18n::t("Delete Worker"))?;
-    for (index, name) in limit_labels().iter().enumerate() {
-        single_line_label(hwnd, ID_LIMIT_LABEL_FIRST + index as i32, name)?;
-        edit(hwnd, ID_LIMIT_FIRST + index as i32, ES_NUMBER)?;
-    }
-    single_line_label(hwnd, ID_MODE_LABEL, crate::i18n::t("At the limit"))?;
-    let combo = create(
-        hwnd,
-        w!("COMBOBOX"),
-        ID_MODE,
-        "",
-        WINDOW_STYLE(WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0),
-    )?;
-    for text in [
-        crate::i18n::t("Warn only"),
-        crate::i18n::t("Stop new uploads"),
-    ] {
-        let value = wide(text);
-        unsafe {
-            SendMessageW(
-                combo,
-                CB_ADDSTRING,
-                WPARAM(0),
-                LPARAM(value.as_ptr() as isize),
-            );
-        }
-    }
-    label(
-        hwnd,
-        ID_COST_NOTE,
-        crate::i18n::t(
-            "Viewing is never blocked; limits count this Worker only and do not guarantee the bill.",
-        ),
-    )?;
-    button(hwnd, ID_SAVE_LIMITS, crate::i18n::t("Save limits"))?;
-    label(
-        hwnd,
-        ID_IMAGES_LABEL,
-        crate::i18n::t("Recent images · Double-click to open"),
-    )?;
-    create(
-        hwnd,
-        w!("LISTBOX"),
-        ID_IMAGES,
-        "",
-        WINDOW_STYLE(
-            WS_TABSTOP.0
-                | WS_VSCROLL.0
-                | LBS_NOTIFY as u32
-                | LBS_OWNERDRAWFIXED as u32
-                | LBS_HASSTRINGS as u32,
-        ),
-    )?;
-    // Created after the list so it lies on top of it.
-    create(
-        hwnd,
-        w!("STATIC"),
-        ID_IMAGES_EMPTY,
-        crate::i18n::t("No uploads yet. Use Upload in the editor to share a screenshot."),
-        WINDOW_STYLE(SS_CENTER | SS_NOPREFIX),
-    )?;
-    button(hwnd, ID_OPEN_IMAGE, crate::i18n::t("Open"))?;
-    button(hwnd, ID_COPY_IMAGE, crate::i18n::t("Copy link"))?;
-    button(hwnd, ID_LOAD_MORE, crate::i18n::t("Load more"))?;
-    button(hwnd, ID_DELETE, crate::i18n::t("Delete"))?;
-    label(hwnd, ID_STATUS, crate::i18n::t("Connected"))?;
-    default_button(hwnd, ID_CLOSE, crate::i18n::t("Close"))?;
-    if let Ok(Some(password)) = cloudflare_setup::stored_password() {
-        set_text(hwnd, ID_PASSWORD, &password);
-    }
-    Ok(())
-}
+
 struct OwnerGuard(HWND);
+impl OwnerGuard {
+    /// Disables the owner until the dialog is gone.
+    fn new(owner: HWND) -> Self {
+        let _ = unsafe { EnableWindow(owner, false) };
+        Self(owner)
+    }
+}
 impl Drop for OwnerGuard {
     fn drop(&mut self) {
         unsafe {
@@ -2779,6 +2356,7 @@ impl Drop for OwnerGuard {
         }
     }
 }
+
 pub fn show(current: &Settings, owner: HWND) -> Result<Option<Settings>> {
     show_impl(current, Some(owner), Opener::Settings)
 }
@@ -2794,8 +2372,7 @@ pub fn show_before_options(current: &Settings) -> Result<Option<Settings>> {
     show_impl(current, None, Opener::UploadOptions)
 }
 
-const STYLE: WINDOW_STYLE =
-    WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
 
 /// The monitor the dialog opens on: the owner's, or the one under the cursor.
 fn target_monitor(owner: Option<HWND>) -> HMONITOR {
@@ -2809,13 +2386,6 @@ fn target_monitor(owner: Option<HWND>) -> HMONITOR {
             }
         }
     }
-}
-
-fn monitor_dpi(monitor: HMONITOR) -> Option<u32> {
-    let (mut x, mut y) = (0, 0);
-    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }
-        .ok()
-        .map(|()| x)
 }
 
 fn work_area(monitor: HMONITOR) -> Option<RECT> {
@@ -2843,55 +2413,26 @@ fn centered(owner: Option<HWND>, monitor: HMONITOR) -> scroll::Place {
     scroll::Place::Centered { anchor, work }
 }
 
-fn show_impl(current: &Settings, owner: Option<HWND>, opener: Opener) -> Result<Option<Settings>> {
-    register(CLASS, Some(wnd_proc))?;
-    crate::theme::set_preference(current.theme_preference);
-    crate::i18n::set_preference(current.language);
-    let mut state = Box::new(State {
-        settings: current.clone(),
-        saved: false,
-        opener,
-        task: None,
-        cancel: Arc::new(AtomicBool::new(false)),
-        closing: false,
-        purpose: Purpose::Setup,
-        outdated: false,
-        broken: false,
-        deletable: false,
-        authorization: None,
-        choice: None,
-        unlisted: false,
-        loaded: false,
-        limits: Value::Null,
-        warning: LimitWarning::default(),
-        tab: 0,
-        images: ImageList::default(),
-        response: Arc::new(Mutex::new(None)),
-        dpi: 96,
-        owner,
-        default_id: if current.cloud_url.is_none() {
-            ID_CONNECT
-        } else {
-            ID_CLOSE
-        },
-        font: HFONT::default(),
-        heading_font: HFONT::default(),
-        brushes: Brushes::new(),
-    });
-    state.deletable = deletable_worker(&state).is_some();
-    // Created on the monitor it will be shown on, so the window starts with
-    // that monitor's DPI and is laid out once at the right scale.
-    let monitor = target_monitor(owner);
-    let origin = work_area(monitor).map(|work| (work.left, work.top));
+/// Creates a hidden window of this class for its `state`, which it uses to its end. It opens on
+/// `monitor`, so it starts with the scale of that and is laid out once.
+fn create_hidden<T>(
+    class: PCWSTR,
+    title: &str,
+    style: WINDOW_EX_STYLE,
+    owner: Option<HWND>,
+    monitor: HMONITOR,
+    state: &mut T,
+) -> Result<crate::ui::OwnedWindow> {
+    let corner = work_area(monitor).map(|work| (work.left, work.top));
+    let (left, top) = corner.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
     let hwnd = unsafe {
         CreateWindowExW(
-            // A taskbar button even when owned by the Settings window.
-            WS_EX_APPWINDOW,
-            CLASS,
-            w!("isolmaSS Cloudflare"),
+            style,
+            class,
+            &HSTRING::from(title),
             STYLE,
-            origin.map_or(CW_USEDEFAULT, |(left, _)| left),
-            origin.map_or(CW_USEDEFAULT, |(_, top)| top),
+            left,
+            top,
             WIDTH,
             400,
             owner.unwrap_or_default(),
@@ -2900,212 +2441,1110 @@ fn show_impl(current: &Settings, owner: Option<HWND>, opener: Opener) -> Result<
             None,
         )
     }?;
-    let _window = crate::ui::OwnedWindow(hwnd);
+    let window = crate::ui::OwnedWindow(hwnd);
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_mut(state) as isize) };
+    Ok(window)
+}
+
+/// Creates the window for `state`, complete but hidden.
+fn create_window(state: &mut State) -> Result<crate::ui::OwnedWindow> {
+    register(CLASS, Some(wnd_proc))?;
+    let owner = state.owner;
+    let monitor = target_monitor(owner);
+    // A taskbar button even when owned by the Settings window.
+    let style = WS_EX_APPWINDOW;
+    let window = create_hidden(CLASS, "isolmaSS Cloudflare", style, owner, monitor, state)?;
+    let hwnd = window.0;
+    state.surface.create_controls(hwnd, fixed_text)?;
+    let address = state.settings.cloud_url.as_deref().unwrap_or_default();
+    set_text(hwnd, ID_ADDRESS, address.trim_start_matches("https://"));
+    if let Ok(Some(password)) = cloudflare_setup::stored_password() {
+        set_text(hwnd, ID_PASSWORD, &password);
+    }
+    send(hwnd, ID_PASSWORD, EM_SETMODIFY, 0);
+    for field in limit_fields().filter_map(|id| control(hwnd, id)) {
+        // Until there is something to change.
+        let _ = unsafe { EnableWindow(field, false) };
+    }
+    show_numbers(hwnd, state);
+    let dpi = state.surface.dpi;
+    lay_out(hwnd, state, dpi, centered(owner, monitor));
+    Ok(window)
+}
+
+fn show_impl(current: &Settings, owner: Option<HWND>, opener: Opener) -> Result<Option<Settings>> {
+    let mut state = Box::new(State::new(current, owner, opener));
+    let window = create_window(&mut state)?;
+    let hwnd = window.0;
     let _suspend = crate::hotkey::OverlayInputSuspension::new();
-    let _owner = owner.map(|owner| {
-        unsafe {
-            let _ = EnableWindow(owner, false);
-        }
-        OwnerGuard(owner)
-    });
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state.as_mut() as *mut State as isize);
-    }
-    let dpi = monitor_dpi(monitor).unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) });
-    state.dpi = crate::ui::dialog_dpi(hwnd, dpi, WIDTH);
-    build_controls(hwnd, &state)?;
-    state.refresh_fonts(hwnd);
-    unsafe {
-        crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
-    }
-    show_tab(hwnd, &state);
-    sync_actions(hwnd, &state);
-    fit_window(hwnd, &state, centered(owner, monitor));
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
+    let _owner = owner.map(OwnerGuard::new);
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
     crate::ui::bring_to_front(hwnd);
-    // The consent button of the guided page, or the selected tab.
-    let first = if state.guided() {
-        ID_CONNECT
-    } else {
-        ID_TAB_FIRST + state.tab as i32
-    };
-    if let Some(child) = control(hwnd, first) {
-        unsafe {
-            let _ = SetFocus(child);
-        }
-    }
-    if !state.guided() {
-        // Load current statistics, limits and images right away.
-        refresh(hwnd, &mut state);
-    }
+    focus_on(hwnd, state.entry());
+    // Load current statistics, limits and images right away.
+    refresh(hwnd, &mut state);
     crate::ui::window_loop(hwnd, crate::ui::WindowKind::CloudSettings)?;
-    if state.saved {
-        Ok(Some(state.settings.clone()))
-    } else {
-        Ok(None)
-    }
+    Ok(state.saved.then(|| state.settings.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::LanguagePreference;
+    use crate::settings::test_env::{Sandbox, lock};
+    use crate::theme::tests::ForcedTheme;
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_DOWN, VK_END, VK_ESCAPE, VK_NEXT, VK_RETURN,
+    };
 
-    /// A 1920×1080 display at 200 %: 984 px of work area (96 px taskbar)
-    /// minus about 74 px of window frame, in design pixels.
-    const CLIENT_BUDGET: i32 = (984 - 74) / 2;
+    const ORIGIN: &str = "https://isolmass-share-abc.example.workers.dev";
+    const PASSWORD: &str = "correct horse battery";
 
-    #[test]
-    fn consent_guidance_names_the_worker_only_when_there_is_one() {
-        use crate::i18n::{LanguagePreference, set_preference};
-        let _lock = crate::settings::test_env::lock(&crate::i18n::TEST_LANGUAGE_LOCK);
-        let worker = Some("https://isolmass-ab12.demo.workers.dev/");
-
-        set_preference(LanguagePreference::English);
-        assert_eq!(
-            account_guidance(None),
-            "On the Cloudflare page, allow the account that should host your Worker. \
-             If you have several accounts, allow only that one."
-        );
-        assert_eq!(
-            account_guidance(worker),
-            "On the Cloudflare page, allow the account that owns isolmass-ab12.demo.workers.dev."
-        );
-
-        set_preference(LanguagePreference::Turkish);
-        assert_eq!(
-            account_guidance(None),
-            "Cloudflare sayfasında, Worker'ınızı barındıracak hesaba izin verin. \
-             Birden fazla hesabınız varsa yalnızca o hesaba izin verin."
-        );
-        assert_eq!(
-            account_guidance(worker),
-            "Cloudflare sayfasında, isolmass-ab12.demo.workers.dev adresine sahip olan hesaba izin verin."
-        );
-        set_preference(LanguagePreference::System);
+    thread_local! {
+        /// The titles of the questions that were asked.
+        static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
-    #[test]
-    fn the_guidance_belongs_to_the_connection_tab() {
-        assert_eq!(tab_of(ID_ACCOUNT_GUIDE), tab_of(ID_UPDATE_WORKER));
-        assert_eq!(tab_of(ID_ACCOUNT_GUIDE), Some(0));
+    fn say_no(_: HWND, title: &str, _: &str, _: &str, _: bool) -> bool {
+        ASKED.with_borrow_mut(|asked| asked.push(title.to_owned()));
+        false
     }
 
-    #[test]
-    fn limits_tab_fits_a_1080p_work_area_at_200_percent() {
-        // The cost note wraps fully; a translation may need a fourth line.
-        for note in [LABEL, 2 * LABEL, 3 * LABEL, 4 * LABEL] {
-            let client = limits_bottom(note) + 8 + FOOTER;
-            assert!(client <= CLIENT_BUDGET, "{client} > {CLIENT_BUDGET}");
+    fn say_yes(hwnd: HWND, title: &str, text: &str, button: &str, destroys: bool) -> bool {
+        !say_no(hwnd, title, text, button, destroys)
+    }
+
+    /// The window as the user sees it, but hidden and over files of its own. No test may press what
+    /// signs in or goes on after that: only without keys does a request end before the network.
+    struct Open {
+        window: crate::ui::OwnedWindow,
+        state: Box<State>,
+        _theme: ForcedTheme,
+        sandbox: Sandbox,
+    }
+
+    impl Open {
+        fn new(origin: Option<&str>, language: LanguagePreference) -> Self {
+            Self::over(origin, language, || {})
+        }
+
+        /// Opens the window over the files that `prepare` writes.
+        fn over(
+            origin: Option<&str>,
+            language: LanguagePreference,
+            prepare: impl FnOnce(),
+        ) -> Self {
+            let sandbox = Sandbox::new("cloud_window");
+            prepare();
+            let settings = Settings {
+                cloud_url: origin.map(str::to_owned),
+                language,
+                ..Settings::default()
+            };
+            let theme = ForcedTheme::new(settings.theme_preference);
+            let mut state = Box::new(State::new(&settings, None, Opener::Settings));
+            state.confirm = say_no;
+            ASKED.take();
+            let window = create_window(&mut state).expect("the window");
+            focus_on(window.0, state.entry());
+            Self {
+                window,
+                state,
+                _theme: theme,
+                sandbox,
+            }
+        }
+
+        /// The page once it has loaded the numbers and this many images.
+        fn loaded(images: usize) -> Self {
+            let mut open = Self::new(Some(ORIGIN), LanguagePreference::English);
+            open.finish(refreshed(stats(images), images));
+            open
+        }
+
+        fn has_thread(&self) -> bool {
+            Arc::strong_count(&self.state.response) > 1
+        }
+
+        /// Hands the window this result in place of that of its task.
+        fn finish(&mut self, completion: Completion) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.has_thread() {
+                assert!(Instant::now() < deadline, "the task does not end");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            *self.state.response.lock().expect("a free lock") = Some(completion);
+            self.send(WM_CLOUD_RESULT, 0);
+        }
+
+        fn send(&self, msg: u32, wparam: usize) -> isize {
+            unsafe { SendMessageW(self.window.0, msg, WPARAM(wparam), LPARAM(0)) }.0
+        }
+
+        fn press(&self, id: i32) {
+            self.send(WM_COMMAND, id as usize);
+        }
+
+        /// Types `text` into a field in place of what is there.
+        fn type_text(&self, id: i32, text: &str) {
+            const BACKSPACE: u16 = 8;
+            select_field(self.window.0, id);
+            let keys: Vec<u16> = if text.is_empty() {
+                vec![BACKSPACE]
+            } else {
+                text.encode_utf16().collect()
+            };
+            for key in keys {
+                send(self.window.0, id, WM_CHAR, key.into());
+            }
+            self.handle_edits();
+        }
+
+        fn handle_edits(&self) {
+            self.handle_posted(WM_EDITED);
+        }
+
+        /// Hands the window the messages of this kind that were posted to it.
+        fn handle_posted(&self, kind: u32) {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, self.window.0, kind, kind, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        fn select(&self, list: i32, item: usize) {
+            send(self.window.0, list, LB_SETCURSEL, item);
+            let event = list as usize | (LBN_SELCHANGE as usize) << 16;
+            self.send(WM_COMMAND, event);
+        }
+
+        fn text(&self, id: i32) -> String {
+            control(self.window.0, id)
+                .map(current_text)
+                .expect("the control exists")
+        }
+
+        fn shows(&self, id: i32) -> bool {
+            let child = control(self.window.0, id).expect("the control exists");
+            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
+            style & WS_VISIBLE.0 != 0
+        }
+
+        fn shown(&self) -> Vec<i32> {
+            let ids = ALL_CONTROLS.iter().copied();
+            ids.filter(|&id| self.shows(id)).collect()
+        }
+
+        fn rests(&self, id: i32) -> bool {
+            is_resting(self.window.0, &self.state, id)
+        }
+
+        fn assert_nothing_is_cut(&self) {
+            assert_nothing_is_cut(self.window.0, &self.state.surface);
+        }
+
+        fn is_error(&self, id: i32) -> bool {
+            self.state.surface.critical.contains(&id)
+        }
+
+        fn place(&self) -> RECT {
+            let mut place = RECT::default();
+            unsafe { GetWindowRect(self.window.0, &mut place) }.expect("the window has a place");
+            place
+        }
+
+        fn is_open(&self) -> bool {
+            unsafe { IsWindow(self.window.0) }.as_bool()
+        }
+
+        fn wait_in_the_browser(&mut self, purpose: Purpose) {
+            self.state.purpose = purpose;
+            let text = purpose.text().to_owned();
+            let state = &mut self.state;
+            begin(self.window.0, state, Task::SignIn, text, |cancel| {
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Completion::Authorization(Err("The sign-in was cancelled.".to_owned()))
+            });
+        }
+
+        fn choose_worker(&mut self, version: u64) {
+            let choice = WorkerChoice {
+                authorization: authorization(1),
+                account: account(1),
+                workers: vec![ExistingWorker {
+                    name: "isolmass-share-abc".to_owned(),
+                    changed: "2026-11-05T10:00:00Z".to_owned(),
+                    version: Some(version),
+                }],
+                note: model::reconnect_note(false),
+            };
+            choose_worker(self.window.0, &mut self.state, choice);
         }
     }
 
-    #[test]
-    fn images_tab_fits_a_1080p_work_area_at_200_percent() {
-        let client = image_actions_top(LABEL) + ROW + 2 + 8 + FOOTER;
-        assert!(client <= CLIENT_BUDGET, "{client} > {CLIENT_BUDGET}");
-    }
-
-    #[test]
-    fn the_buttons_that_need_the_worker_belong_to_the_connection_tab() {
-        for id in [ID_UPDATE_WORKER, ID_REPAIR, ID_FORGET, ID_DELETE_WORKER] {
-            assert_eq!(tab_of(id), Some(0), "{id}");
-        }
-    }
-
-    #[test]
-    fn every_step_of_the_setup_shows_its_own_controls() {
-        let steps = [Step::Consent, Step::Account, Step::Worker];
-        for (index, step) in steps.iter().enumerate() {
-            let (default, first) = step.entry();
-            assert!(step.controls().contains(&default));
-            assert!(step.controls().contains(&first));
-            for other in &steps[index + 1..] {
-                assert!(
-                    step.controls()
-                        .iter()
-                        .all(|id| !other.controls().contains(id))
-                );
+    impl Drop for Open {
+        fn drop(&mut self) {
+            // The thread must not outlive the files of the test.
+            self.state.cancel.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.has_thread() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
 
-    #[test]
-    fn the_two_lines_of_an_image_row_have_room_and_do_not_overlap() {
-        for dpi in [96, 144, 192] {
-            let row = RECT {
-                left: 0,
-                top: 100,
-                right: 400,
-                bottom: 100 + scale(IMAGE_ROW, dpi),
-            };
-            let parts = image_row_parts(row, dpi);
-            let [upper, lower] = image_row_lines(parts.text, dpi);
-            assert!(upper.top >= parts.background.top);
-            assert!(upper.bottom <= lower.top);
-            assert!(lower.bottom <= parts.background.bottom);
-            for line in [upper, lower] {
-                // The 14 px body font needs about 19 px of height at 96 DPI.
-                assert!(line.bottom - line.top >= scale(19, dpi));
-            }
+    fn focused() -> i32 {
+        unsafe { GetDlgCtrlID(GetFocus()) }
+    }
+
+    fn account(number: usize) -> Account {
+        Account {
+            id: format!("{number:032}"),
+            name: format!("Account {number}"),
+        }
+    }
+
+    fn authorization(accounts: usize) -> Authorization {
+        Authorization {
+            access_token: cloudflare_oauth::AccessToken::invalid(),
+            accounts: (1..=accounts).map(account).collect(),
+        }
+    }
+
+    fn stats(images: usize) -> Value {
+        json!({
+            "worker_version": cloudflare_oauth::WORKER_VERSION,
+            "daily": {"uploads": 2, "views": 14},
+            "monthly": {"uploads": 9, "views": 48},
+            "images": {"active": images, "stored_bytes": 2_460_000},
+            "settings": {
+                "max_active": 50, "retention_days": 30, "daily_upload_limit": 20,
+                "daily_view_limit": 1000, "max_storage_bytes": 524_288_000,
+                "max_image_bytes": 10_485_760, "warning_percent": 90, "limit_action": "warn",
+            },
+        })
+    }
+
+    fn image_id(number: usize) -> String {
+        format!("{number:032}")
+    }
+
+    /// The page of the list with these images.
+    fn page(numbers: std::ops::Range<usize>) -> Value {
+        let record = |number| {
+            json!({
+                "id": image_id(number), "url": format!("{ORIGIN}/i/{}", image_id(number)),
+                "created_at": 1_800_000_000, "size_bytes": 219_136, "views": 3,
+                "password_protected": 1, "expires_at": 1_802_592_000,
+            })
+        };
+        let next = numbers.end;
+        let records: Vec<Value> = numbers.map(record).collect();
+        json!({"images": records, "next_offset": next})
+    }
+
+    /// What a refresh brings: the `stats` and the first `listed` images.
+    fn refreshed(stats: Value, listed: usize) -> Completion {
+        Completion::Refresh(Ok((stats, page(0..listed))))
+    }
+
+    fn failure(unpaired: bool) -> AdminFailure {
+        AdminFailure {
+            message: "The Worker did not answer.".to_owned(),
+            unpaired,
+        }
+    }
+
+    fn credentials() -> CloudCredentials {
+        CloudCredentials {
+            origin: ORIGIN.to_owned(),
+            upload_token: "u".repeat(43),
+            admin_token: "a".repeat(43),
+            share_password: Some(PASSWORD.to_owned()),
+            account_id: None,
+            worker_name: None,
         }
     }
 
     #[test]
-    fn image_row_has_an_inset_background_and_a_left_edge_pill() {
-        for dpi in [96, 192] {
-            let row = RECT {
-                left: 0,
-                top: 100,
-                right: 400,
-                bottom: 100 + scale(IMAGE_ROW, dpi),
-            };
-            let parts = image_row_parts(row, dpi);
-            assert_eq!(parts.background.left, scale(4, dpi));
-            assert_eq!(row.right - parts.background.right, scale(4, dpi));
-            assert_eq!(parts.pill.left, parts.background.left);
-            assert_eq!(parts.pill.right - parts.pill.left, scale(3, dpi));
-            assert_eq!(parts.pill.bottom - parts.pill.top, scale(16, dpi));
-            // Centred in the background, which leaves room for the focus ring.
-            assert_eq!(
-                parts.pill.top - parts.background.top,
-                parts.background.bottom - parts.pill.bottom
-            );
-            assert!(parts.background.top >= row.top + scale(3, dpi));
-            assert!(parts.background.bottom <= row.bottom - scale(3, dpi));
-            assert!(parts.text.left > parts.pill.right);
-        }
-    }
-
-    #[test]
-    fn limit_cells_form_two_columns_that_neither_overlap_nor_leave_the_dialog() {
-        let column = (WIDTH - 2 * MARGIN - GUTTER) / 2;
-        let cells: Vec<(i32, i32)> = (0..=LIMITS.len() as i32)
-            .map(|index| limit_cell(index, column))
+    fn the_window_has_the_listed_controls_in_their_order() {
+        let open = Open::loaded(0);
+        let first = unsafe { GetWindow(open.window.0, GW_CHILD) }.ok();
+        let children = std::iter::successors(first, |child| {
+            unsafe { GetWindow(*child, GW_HWNDNEXT) }.ok()
+        });
+        let ids: Vec<i32> = children
+            .map(|child| unsafe { GetDlgCtrlID(child) })
             .collect();
-        let mut columns: Vec<i32> = cells.iter().map(|cell| cell.0).collect();
-        columns.sort_unstable();
-        columns.dedup();
-        assert_eq!(columns.len(), 2);
-        assert!(columns[0] + column + GUTTER <= columns[1]);
-        assert!(columns[1] + column <= WIDTH - MARGIN);
-        for (index, (x, y)) in cells.iter().enumerate() {
-            for (other_x, other_y) in &cells[index + 1..] {
-                assert!(
-                    x != other_x || other_y >= &(y + CELL_HEIGHT),
-                    "cells in one column overlap"
-                );
-            }
-            assert!(y + CELL_HEIGHT <= limits_note_top());
+        assert_eq!(ids, ALL_CONTROLS);
+    }
+
+    #[test]
+    fn every_step_of_the_setup_has_its_own_view_in_a_window_of_one_size() {
+        let mut open = Open::new(None, LanguagePreference::English);
+        let hwnd = open.window.0;
+        let place = open.place();
+        let consent = [&[ID_TITLE, ID_TEXT][..], &GUIDES, &[ID_CONNECT]].concat();
+        assert_eq!(open.shown(), consent);
+        assert_eq!(focused(), ID_CONNECT);
+
+        open.wait_in_the_browser(Purpose::Setup);
+        let busy = [&[ID_TITLE, ID_TEXT][..], &GUIDES, &[ID_PROGRESS, ID_CANCEL]].concat();
+        assert_eq!(open.shown(), busy);
+        assert_eq!(focused(), ID_CANCEL);
+        assert_eq!(open.place(), place);
+
+        open.press(ID_CANCEL);
+        assert!(open.rests(ID_CANCEL), "it was pressed");
+        open.finish(Completion::Authorization(Ok(authorization(2))));
+        assert_eq!(open.shown(), consent, "whatever came of it");
+        assert_eq!(focused(), ID_CONNECT);
+
+        let message = "Nothing works. ".repeat(12);
+        fail(hwnd, &mut open.state, ID_ALERT, "Cloudflare", &message);
+        assert!(open.shows(ID_ALERT) && open.shows(ID_CONNECT));
+        assert_eq!(open.place(), place);
+
+        choose_account(hwnd, &mut open.state, authorization(2));
+        let expected = [ID_TITLE, ID_TEXT, ID_CHOICE, ID_INSTALL];
+        assert_eq!(open.shown(), expected);
+        assert_eq!(focused(), ID_CHOICE);
+        assert_eq!(open.place(), place);
+
+        open.choose_worker(cloudflare_oauth::WORKER_VERSION);
+        let expected = [ID_TITLE, ID_TEXT, ID_CHOICE, ID_NOTE, ID_RECONNECT];
+        assert_eq!(open.shown(), expected);
+        assert_eq!(open.place(), place);
+
+        let state = &mut open.state;
+        let text = "Installing…".to_owned();
+        begin(hwnd, state, Task::Change, text, |_| {
+            Completion::Install(Ok(None))
+        });
+        assert_eq!(open.shown(), [ID_TITLE, ID_TEXT, ID_PROGRESS]);
+        assert_eq!(open.place(), place);
+        open.finish(Completion::Install(Err("It did not work.".to_owned())));
+        assert_eq!(open.text(ID_ALERT), "It did not work.");
+
+        show_done(hwnd, &mut open.state, "Ready", "Done.".to_owned());
+        assert_eq!(open.shown(), [ID_TITLE, ID_TEXT, ID_DONE]);
+        assert_eq!(focused(), ID_DONE);
+        assert_eq!(open.place(), place);
+        open.press(ID_DONE);
+        assert!(!open.is_open());
+    }
+
+    #[test]
+    fn the_last_item_of_the_workers_is_a_new_one() {
+        let mut open = Open::new(None, LanguagePreference::English);
+        open.choose_worker(cloudflare_oauth::WORKER_VERSION);
+        for _ in 0..2 {
+            assert_eq!(open.text(ID_RECONNECT), "Reconnect to this Worker");
+            assert!(open.shows(ID_NOTE), "what a reconnection means");
+            open.select(ID_CHOICE, 1);
+            assert_eq!(open.text(ID_RECONNECT), "Create a new Worker");
+            assert!(!open.shows(ID_NOTE));
+            open.select(ID_CHOICE, 0);
         }
     }
 
     #[test]
-    fn framed_edit_keeps_room_for_a_line_of_text() {
-        // The 14 px body font needs about 19 px of height at 96 DPI.
-        assert!(FIELD - 2 * EDIT_PAD.1 >= 19);
-        assert!(EDIT_PAD.0 + EDIT_MARGIN > 2);
+    fn a_newer_worker_is_replaced_only_after_a_yes() {
+        let mut open = Open::new(None, LanguagePreference::English);
+        open.choose_worker(cloudflare_oauth::WORKER_VERSION + 1);
+        open.press(ID_RECONNECT);
+        assert_eq!(ASKED.take(), ["Replace the Worker's code?"]);
+        assert!(open.state.task.is_none());
+        assert!(open.shows(ID_CHOICE), "the choice stays");
+        assert!(open.state.choice.is_some());
+    }
+
+    #[test]
+    fn the_page_shows_what_the_state_of_the_connection_calls_for() {
+        let mut open = Open::new(Some(ORIGIN), LanguagePreference::English);
+        let place = open.place();
+        let groups = [ID_HEAD_LIMITS, ID_PASSWORD, ID_FORGET, ID_DELETE_WORKER];
+        let shown = |open: &Open| groups.map(|id| open.shows(id));
+        assert_eq!(shown(&open), [true; 4]);
+        assert_eq!(open.text(ID_STORED), "Loading…");
+        assert_eq!(open.text(ID_ADDRESS), ORIGIN.trim_start_matches("https://"));
+        assert_eq!(focused(), ID_SHOW_IMAGES);
+        let height = scroll::content_bottom(open.window.0);
+
+        open.finish(refreshed(stats(6), 6));
+        assert_eq!(open.text(ID_STORED), "6 images · 2.5 MB");
+        assert_eq!(open.text(ID_LIMIT_FIRST + 4), "524.3");
+        assert_eq!(open.state.button(), None);
+        assert_eq!(focused(), ID_SHOW_IMAGES);
+        let after = scroll::content_bottom(open.window.0);
+        assert_eq!(after, height, "nothing moves when the numbers arrive");
+
+        let mut near = stats(6);
+        near["worker_version"] = json!(1);
+        near["warning"] = json!({"uploads": true});
+        open.finish(refreshed(near, 6));
+        assert!(open.shows(ID_ALERT) && open.shows(ID_NOTE) && open.shows(ID_UPDATE_WORKER));
+        assert_eq!(open.text(ID_TITLE), "Connected");
+        assert!(open.is_error(ID_USAGE_FIRST + 2), "the uploads of today");
+        assert!(!open.is_error(ID_USAGE_FIRST + 3));
+        assert_eq!(focused(), ID_SHOW_IMAGES, "it is not taken from the user");
+        assert_eq!(open.place(), place);
+
+        open.finish(Completion::Refresh(Err(failure(false))));
+        assert_eq!(open.text(ID_ALERT), "The Worker did not answer.");
+        assert!(open.shows(ID_RETRY) && !open.shows(ID_UPDATE_WORKER));
+        assert_eq!(shown(&open), [true; 4], "the numbers from before stay");
+
+        open.finish(Completion::Refresh(Err(failure(true))));
+        assert!(open.shows(ID_REPAIR) && !open.shows(ID_RETRY));
+        assert_eq!(shown(&open), [false, false, true, true]);
+        assert_eq!(focused(), ID_REPAIR);
+        assert_eq!(open.place(), place);
+    }
+
+    #[test]
+    fn the_focus_goes_on_when_its_button_is_gone() {
+        let mut open = Open::new(Some(ORIGIN), LanguagePreference::English);
+        open.finish(Completion::Refresh(Err(failure(false))));
+        assert!(!open.shows(ID_HEAD_LIMITS), "there are no numbers yet");
+        assert_eq!(focused(), ID_RETRY);
+        open.press(ID_RETRY);
+        assert!(!open.shows(ID_RETRY));
+        assert_eq!(focused(), ID_SHOW_IMAGES);
+        open.finish(refreshed(stats(1), 1));
+        assert_eq!(open.text(ID_MONTH), "9 uploads · 48 views");
+        assert_eq!(focused(), ID_SHOW_IMAGES);
+    }
+
+    #[test]
+    fn cancelling_goes_back_to_the_page_and_reports_nothing() {
+        let mut open = Open::loaded(1);
+        open.wait_in_the_browser(Purpose::Update);
+        assert_eq!(open.shown(), [ID_TITLE, ID_TEXT, ID_PROGRESS, ID_CANCEL]);
+        // What Esc comes as.
+        open.press(IDCANCEL.0);
+        assert!(open.is_open());
+        open.finish(Completion::Authorization(Err("Cancelled.".to_owned())));
+        assert_eq!(open.state.view, View::Page);
+        assert!(!open.shows(ID_ALERT));
+    }
+
+    #[test]
+    fn the_save_buttons_rest_until_there_is_something_to_save() {
+        let prepare = || cloudflare_setup::save_credentials(&credentials()).expect("the keys");
+        let mut open = Open::over(Some(ORIGIN), LanguagePreference::English, prepare);
+        open.finish(refreshed(stats(6), 6));
+        open.handle_edits();
+        assert!(open.rests(ID_SAVE_LIMITS) && open.rests(ID_SAVE_PASSWORD));
+        assert_eq!(open.text(ID_PASSWORD), PASSWORD);
+
+        open.type_text(ID_LIMIT_FIRST, "5");
+        assert!(!open.rests(ID_SAVE_LIMITS));
+        open.type_text(ID_LIMIT_FIRST, "50");
+        assert!(open.rests(ID_SAVE_LIMITS), "it is as before");
+
+        let usual = open.text(ID_PASSWORD_NOTE);
+        open.type_text(ID_PASSWORD, "short");
+        assert!(!open.rests(ID_SAVE_PASSWORD));
+        open.press(ID_SAVE_PASSWORD);
+        assert!(open.is_error(ID_PASSWORD_NOTE));
+        assert!(open.text(ID_PASSWORD_NOTE).contains("at least 12"));
+        assert_eq!(focused(), ID_PASSWORD);
+        let stored = || cloudflare_setup::stored_password().expect("the key file");
+        assert_eq!(stored().as_deref(), Some(PASSWORD));
+
+        open.type_text(ID_PASSWORD, "");
+        assert_eq!(open.text(ID_PASSWORD_NOTE), usual);
+        assert!(!open.is_error(ID_PASSWORD_NOTE));
+        open.press(ID_SAVE_PASSWORD);
+        assert_eq!(stored(), None);
+        let note = open.text(ID_PASSWORD_NOTE);
+        assert_eq!(note, "New uploads have no password now.");
+        assert!(open.rests(ID_SAVE_PASSWORD));
+
+        open.type_text(ID_PASSWORD, PASSWORD);
+        open.press(ID_SAVE_PASSWORD);
+        assert_eq!(stored().as_deref(), Some(PASSWORD));
+        assert!(open.text(ID_PASSWORD_NOTE).contains("stored protected"));
+    }
+
+    #[test]
+    fn a_refresh_keeps_a_number_that_is_not_saved_yet() {
+        let mut open = Open::loaded(6);
+        open.type_text(ID_LIMIT_FIRST, "5");
+        let mut changed = stats(6);
+        changed["settings"]["max_active"] = json!(70);
+        changed["settings"]["daily_upload_limit"] = json!(25);
+        open.finish(refreshed(changed, 6));
+        assert_eq!(open.text(ID_LIMIT_FIRST), "5");
+        assert_eq!(open.text(ID_LIMIT_FIRST + 2), "25");
+        assert!(!open.rests(ID_SAVE_LIMITS));
+    }
+
+    #[test]
+    fn a_limit_out_of_range_is_named_beside_the_button_and_selected() {
+        let open = Open::loaded(6);
+        open.type_text(ID_LIMIT_FIRST + 1, "0");
+        open.press(ID_SAVE_LIMITS);
+        assert!(open.is_error(ID_LIMITS_STATUS));
+        assert!(open.text(ID_LIMITS_STATUS).contains("Retention (days)"));
+        assert_eq!(focused(), ID_LIMIT_FIRST + 1);
+        assert!(open.state.task.is_none(), "nothing is sent");
+        // The stored value as well as any other one.
+        for text in ["30", "7"] {
+            open.type_text(ID_LIMIT_FIRST + 1, text);
+            assert_eq!(open.text(ID_LIMITS_STATUS), "", "it is not wrong any more");
+            assert!(!open.is_error(ID_LIMITS_STATUS));
+            open.type_text(ID_LIMIT_FIRST + 1, "0");
+            open.press(ID_SAVE_LIMITS);
+            assert!(open.is_error(ID_LIMITS_STATUS));
+        }
+    }
+
+    #[test]
+    fn a_number_that_the_window_writes_itself_ends_no_message() {
+        let mut open = Open::loaded(6);
+        open.type_text(ID_LIMIT_FIRST, "070");
+        open.press(ID_SAVE_LIMITS);
+        let sent = model::read_limits(&limit_texts(open.window.0), &open.state.limits);
+        open.finish(Completion::Limits(Ok(sent.expect("valid limits"))));
+        let mut saved = stats(6);
+        saved["settings"]["max_active"] = json!(70);
+        open.finish(refreshed(saved, 6));
+        open.handle_edits();
+        assert_eq!(open.text(ID_LIMIT_FIRST), "70");
+        assert_eq!(open.text(ID_LIMITS_STATUS), "Saved.");
+    }
+
+    #[test]
+    fn limits_that_delete_images_are_saved_only_after_a_yes() {
+        let mut open = Open::loaded(6);
+        open.type_text(ID_LIMIT_FIRST, "5");
+        open.press(ID_SAVE_LIMITS);
+        assert_eq!(ASKED.take(), ["Delete older images?"]);
+        assert!(open.state.task.is_none());
+
+        open.state.confirm = say_yes;
+        open.press(ID_SAVE_LIMITS);
+        assert_eq!(open.text(ID_LIMITS_STATUS), "Saving limits…");
+        assert!(open.rests(ID_SAVE_LIMITS));
+        let sent = model::read_limits(&limit_texts(open.window.0), &open.state.limits);
+        open.finish(Completion::Limits(Ok(sent.expect("valid limits"))));
+        assert_eq!(open.text(ID_LIMITS_STATUS), "Saved.");
+        assert_eq!(open.state.limits["max_active"], 5);
+        assert_eq!(open.state.limits["limit_action"], "warn", "nothing else");
+        assert_eq!(open.text(ID_MONTH), "Loading…", "the numbers after that");
+    }
+
+    #[test]
+    fn a_lost_key_ends_what_was_said_about_saving() {
+        let mut open = Open::loaded(6);
+        open.type_text(ID_LIMIT_FIRST, "70");
+        open.press(ID_SAVE_LIMITS);
+        assert_eq!(open.text(ID_LIMITS_STATUS), "Saving limits…");
+        open.finish(Completion::Limits(Err(failure(true))));
+        assert!(open.shows(ID_REPAIR));
+        assert_eq!(open.text(ID_LIMITS_STATUS), "");
+    }
+
+    #[test]
+    fn the_switch_follows_the_worker() {
+        let mut open = Open::loaded(6);
+        let is_on = |open: &Open| is_checked(open.window.0);
+        // Windows flips the switch before it reports the click.
+        let click = |open: &Open| {
+            set_checked(open.window.0, !is_on(open));
+            open.press(ID_STOP_AT_LIMIT);
+        };
+        open.type_text(ID_LIMIT_FIRST, "5");
+        click(&open);
+        assert!(is_on(&open));
+        click(&open);
+        assert!(is_on(&open), "it rests while the Worker has not answered");
+        open.finish(Completion::LimitAction(Err(failure(false))));
+        assert!(!is_on(&open), "it goes back");
+        assert!(open.is_error(ID_LIMITS_STATUS));
+        assert_eq!(open.text(ID_LIMIT_FIRST), "5");
+
+        click(&open);
+        assert_eq!(open.text(ID_LIMITS_STATUS), "", "the error is over");
+        open.finish(Completion::LimitAction(Ok("block_upload")));
+        assert!(is_on(&open));
+        assert_eq!(open.text(ID_LIMIT_FIRST), "5");
+        assert!(open.state.task.is_none(), "there is nothing to load");
+
+        // A request that cannot start changes nothing.
+        open.state.task = Some(Task::Load);
+        set_checked(open.window.0, false);
+        save_limit_action(open.window.0, &mut open.state);
+        assert!(is_on(&open));
+    }
+
+    #[test]
+    fn nothing_is_deleted_or_disconnected_without_a_yes() {
+        let mut open = Open::loaded(2);
+        for (id, title) in [
+            (ID_DELETE, "Delete image"),
+            (ID_FORGET, "Disconnect"),
+            (ID_DELETE_WORKER, "Delete Worker"),
+            (ID_REPAIR, "Repair connection"),
+        ] {
+            open.press(id);
+            assert_eq!(ASKED.take(), [title]);
+            assert!(open.state.task.is_none(), "{title}");
+            assert!(open.is_open(), "{title}");
+        }
+        assert_eq!(open.state.settings.cloud_url.as_deref(), Some(ORIGIN));
+
+        open.state.confirm = say_yes;
+        open.press(ID_DELETE);
+        assert_eq!(ASKED.take(), ["Delete image"]);
+        assert!(open.state.task.is_some());
+        open.press(ID_DELETE);
+        assert!(ASKED.take().is_empty(), "one after the other");
+    }
+
+    #[test]
+    fn the_image_that_a_deletion_is_about_shows_beside_the_question() {
+        fn say_what_shows(hwnd: HWND, _: &str, _: &str, _: &str, _: bool) -> bool {
+            let shows = control(hwnd, ID_IMAGES).is_some_and(list::keeps_selection);
+            ASKED.with_borrow_mut(|asked| asked.push(format!("in sight: {shows}")));
+            false
+        }
+        let mut open = Open::loaded(60);
+        open.state.confirm = say_what_shows;
+        open.press(ID_SHOW_IMAGES);
+        let hwnd = open.window.0;
+        send(hwnd, ID_IMAGES, WM_VSCROLL, SB_BOTTOM.0 as usize);
+        assert!(!control(hwnd, ID_IMAGES).is_some_and(list::keeps_selection));
+        open.press(ID_DELETE);
+        assert_eq!(ASKED.take(), ["in sight: true"]);
+        assert_eq!(selected_item(hwnd, ID_IMAGES), Some(0));
+    }
+
+    #[test]
+    fn an_image_selected_during_a_deletion_stays_selected() {
+        for (deleted, selected) in [(0, 2), (2, 0)] {
+            let mut open = Open::loaded(3);
+            open.state.confirm = say_yes;
+            open.press(ID_SHOW_IMAGES);
+            open.select(ID_IMAGES, deleted);
+            open.press(ID_DELETE);
+            open.select(ID_IMAGES, selected);
+            let answer = Ok((image_id(deleted), Some(stats(2))));
+            open.finish(Completion::Delete(answer));
+            let image = selected_image(open.window.0, &open.state).expect("a selected image");
+            assert_eq!(image.id, image_id(selected));
+        }
+    }
+
+    #[test]
+    fn a_deleted_image_leaves_its_neighbour_selected_and_an_empty_list_says_so() {
+        let mut open = Open::loaded(2);
+        open.press(ID_SHOW_IMAGES);
+        assert_eq!(focused(), ID_IMAGES);
+        assert_eq!(open.text(ID_STATUS), "2 images");
+        open.select(ID_IMAGES, 1);
+        let deleted = |number, left| Completion::Delete(Ok((image_id(number), Some(stats(left)))));
+        open.finish(deleted(1, 1));
+        assert_eq!(open.text(ID_STATUS), "Image deleted.");
+        assert_eq!(selected_item(open.window.0, ID_IMAGES), Some(0));
+        open.finish(Completion::Delete(Err(failure(false))));
+        assert!(open.is_error(ID_STATUS));
+
+        open.finish(deleted(0, 0));
+        assert!(!open.is_error(ID_STATUS));
+        let expected = [ID_IMAGES_LABEL, ID_IMAGES_EMPTY, ID_STATUS, ID_BACK];
+        assert_eq!(open.shown(), expected);
+        assert_eq!(focused(), ID_BACK);
+        open.press(ID_BACK);
+        assert_eq!(open.text(ID_STORED), "No images yet");
+    }
+
+    #[test]
+    fn esc_goes_back_from_the_images_and_closes_the_page() {
+        let open = Open::loaded(2);
+        open.press(ID_SHOW_IMAGES);
+        open.press(IDCANCEL.0);
+        assert_eq!(open.state.view, View::Page);
+        assert_eq!(focused(), ID_SHOW_IMAGES);
+        open.press(IDCANCEL.0);
+        assert!(!open.is_open());
+    }
+
+    #[test]
+    fn enter_and_esc_act_once_while_they_are_held_down() {
+        let open = Open::loaded(2);
+        let hwnd = open.window.0;
+        // Returns whether the key gets no further than the message loop.
+        let press = |key: VIRTUAL_KEY, held: bool| {
+            let message = MSG {
+                hwnd: unsafe { GetFocus() },
+                message: WM_KEYDOWN,
+                wParam: WPARAM(key.0.into()),
+                lParam: LPARAM(if held { 1 << 30 } else { 0 }),
+                ..Default::default()
+            };
+            crate::ui::dialog_key(hwnd, crate::ui::WindowKind::CloudSettings, &message)
+                .expect("the key is handled")
+        };
+        focus_on(hwnd, Some(ID_SHOW_IMAGES));
+        assert!(press(VK_RETURN, false));
+        assert_eq!(focused(), ID_IMAGES);
+        assert!(press(VK_RETURN, true), "it opened the list, not an image");
+        assert!(!press(VK_RETURN, false), "a new press opens the image");
+        assert!(!press(VK_DOWN, true), "other keys repeat");
+
+        for held in [false, true, true] {
+            assert!(press(VK_ESCAPE, held));
+            open.handle_posted(WM_COMMAND);
+        }
+        assert!(open.is_open());
+        assert_eq!(open.state.view, View::Page);
+    }
+
+    #[test]
+    fn enter_presses_the_button_of_what_has_the_focus() {
+        let mut open = Open::loaded(2);
+        let button = |open: &Open| open.send(DM_GETDEFID, 0) & 0xffff;
+        for (id, expected) in [
+            (ID_LIMIT_FIRST + 3, ID_SAVE_LIMITS),
+            (ID_PASSWORD, ID_SAVE_PASSWORD),
+        ] {
+            focus_on(open.window.0, Some(id));
+            assert_eq!(button(&open), expected as isize);
+        }
+        open.press(ID_SHOW_IMAGES);
+        assert_eq!(button(&open), ID_OPEN_IMAGE as isize);
+        open.choose_worker(1);
+        assert_eq!(button(&open), ID_RECONNECT as isize);
+    }
+
+    #[test]
+    fn a_window_that_is_closed_waits_for_a_change_and_stays_when_that_fails() {
+        for fails in [true, false] {
+            let mut open = Open::loaded(2);
+            let hwnd = open.window.0;
+            start(hwnd, &mut open.state, Task::Change, ID_ALERT, |_| {
+                Completion::Limits(Ok(Map::new()))
+            });
+            open.send(WM_CLOSE, 0);
+            assert!(open.is_open());
+            assert_eq!(open.shown(), [ID_TITLE, ID_TEXT, ID_PROGRESS]);
+            open.finish(Completion::Limits(if fails {
+                Err(failure(false))
+            } else {
+                Ok(Map::new())
+            }));
+            assert_eq!(open.is_open(), fails);
+            if fails {
+                assert_eq!(open.state.view, View::Page);
+                assert!(open.is_error(ID_LIMITS_STATUS));
+                assert!(open.text(ID_LIMITS_STATUS).contains("did not answer"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_closed_during_a_repair_goes_after_its_reminder() {
+        for closes in [true, false] {
+            // Without a key file, nobody knows whether there was a password.
+            let mut open = Open::loaded(2);
+            let hwnd = open.window.0;
+            let state = &mut open.state;
+            state.purpose = Purpose::Repair;
+            let text = "Reconnecting…".to_owned();
+            begin(hwnd, state, Task::Change, text, |_| {
+                Completion::Repair(Ok(None))
+            });
+            if closes {
+                open.send(WM_CLOSE, 0);
+            }
+            // One that does not answer yet is asked nothing over the network.
+            let installed = Installed {
+                credentials: credentials(),
+                ready: false,
+                created: false,
+            };
+            open.finish(Completion::Repair(Ok(Some(installed))));
+            assert_eq!(open.shown(), [ID_TITLE, ID_TEXT, ID_DONE]);
+            assert!(open.text(ID_TEXT).contains("have no password"));
+            open.press(ID_DONE);
+            assert_eq!(open.is_open(), !closes);
+            if !closes {
+                assert!(open.shows(ID_RETRY), "the page follows");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_ends_what_was_said_about_a_worker_that_gave_none() {
+        let mut open = Open::loaded(2);
+        for answer in [
+            Completion::LimitAction(Ok("warn")),
+            Completion::Page(Ok(page(2..2))),
+            Completion::Delete(Ok((image_id(0), None))),
+        ] {
+            open.finish(Completion::Refresh(Err(failure(false))));
+            assert_eq!(open.text(ID_TITLE), "Could not reach the Worker");
+            open.finish(answer);
+            assert_eq!(open.text(ID_TITLE), "Connected");
+            assert!(!open.shows(ID_ALERT) && !open.shows(ID_RETRY));
+        }
+    }
+
+    #[test]
+    fn a_deleted_worker_leaves_only_its_connection_to_remove() {
+        // The deletion takes back the last link, which other tests set.
+        let _last_link = lock(&crate::upload::tests::LAST_LINK_LOCK);
+        let mut open = Open::loaded(2);
+        let blocked = open.sandbox.settings_file();
+        std::fs::create_dir_all(&blocked).expect("a folder in the place of the settings");
+        open.state.purpose = Purpose::DeleteWorker;
+        open.finish(Completion::WorkerDeleted(Ok(true)));
+        let left = [
+            ID_TITLE,
+            ID_ADDRESS,
+            ID_ALERT,
+            ID_HEAD_CONNECTION,
+            ID_LABEL_FORGET,
+            ID_FORGET,
+        ];
+        for _ in 0..2 {
+            assert_eq!(open.shown(), left);
+            assert_eq!(open.text(ID_TITLE), "Worker deleted");
+            assert!(open.text(ID_ALERT).contains("Press Disconnect"));
+            assert_eq!(focused(), ID_FORGET);
+            open.press(ID_FORGET);
+            assert!(ASKED.take().is_empty(), "the user has said yes already");
+        }
+
+        std::fs::remove_dir(&blocked).expect("the settings can be written again");
+        open.press(ID_FORGET);
+        assert_eq!(open.shown(), [ID_TITLE, ID_TEXT, ID_DONE]);
+        assert_eq!(open.state.settings.cloud_url, None);
+        open.press(ID_DONE);
+        assert!(!open.is_open());
+    }
+
+    #[test]
+    fn going_back_to_the_first_control_shows_the_title_again() {
+        let open = Open::loaded(6);
+        let hwnd = open.window.0;
+        focus_on(hwnd, Some(ID_PASSWORD));
+        let password = scroll::follow_focus(hwnd, HWND::default());
+        assert!(scroll::offset(hwnd) > 0);
+        focus_on(hwnd, Some(ID_SHOW_IMAGES));
+        scroll::follow_focus(hwnd, password);
+        assert_eq!(scroll::offset(hwnd), 0);
+    }
+
+    #[test]
+    fn a_list_opens_at_its_first_item_and_ends_with_a_whole_one() {
+        let mut open = Open::loaded(60);
+        open.press(ID_SHOW_IMAGES);
+        let check = |open: &Open, id: i32| {
+            let hwnd = open.window.0;
+            assert_eq!(selected_item(hwnd, id), Some(0));
+            assert_eq!(send(hwnd, id, LB_GETTOPINDEX, 0), 0);
+            let mut room = RECT::default();
+            let list = control(hwnd, id).expect("the list exists");
+            unsafe { GetClientRect(list, &mut room) }.expect("it has a place");
+            let item = send(hwnd, id, LB_GETITEMHEIGHT, 0) as i32;
+            assert!(room.bottom >= 2 * item, "{} pixels", room.bottom);
+            assert_eq!(room.bottom % item, 0);
+        };
+        check(&open, ID_IMAGES);
+        choose_account(open.window.0, &mut open.state, authorization(20));
+        check(&open, ID_CHOICE);
+    }
+
+    #[test]
+    fn a_list_ends_at_the_scroll_bar_of_the_page_or_at_the_edge_of_the_window() {
+        let mut open = Open::loaded(60);
+        open.press(ID_SHOW_IMAGES);
+        let hwnd = open.window.0;
+        let dpi = open.state.surface.dpi;
+        let right = || {
+            let mut place = RECT::default();
+            let list = control(hwnd, ID_IMAGES).expect("the list exists");
+            unsafe { GetWindowRect(list, &mut place) }.expect("it has a place");
+            scale(list::LEFT, dpi) + place.right - place.left
+        };
+        let client = || {
+            let mut client = RECT::default();
+            unsafe { GetClientRect(hwnd, &mut client) }.expect("the window has a place");
+            client
+        };
+        assert_eq!(right(), client().right);
+
+        // Two items and what stands around them are 264 high; this work area has room for 200.
+        let mut work = open.place();
+        let frame = work.bottom - work.top - client().bottom;
+        work.bottom = work.top + frame + scale(200, dpi);
+        let place = scroll::Place::Centered { anchor: work, work };
+        lay_out(hwnd, &mut open.state, dpi, place);
+        assert!(scroll::content_bottom(hwnd) > client().bottom);
+        assert_eq!(client().right, scale(WIDTH, dpi), "the bar takes its room");
+        assert_eq!(right(), client().right);
+    }
+
+    #[test]
+    fn the_next_images_come_when_the_list_nears_its_end() {
+        let mut open = Open::new(Some(ORIGIN), LanguagePreference::English);
+        open.finish(refreshed(stats(120), 50));
+        open.press(ID_SHOW_IMAGES);
+        assert_eq!(open.text(ID_STATUS), "50 of 120 images");
+        open.select(ID_IMAGES, 2);
+        assert!(open.state.task.is_none(), "the end is far");
+
+        let hwnd = open.window.0;
+        let scroll_to_end = || send(hwnd, ID_IMAGES, WM_VSCROLL, SB_BOTTOM.0 as usize);
+        let place = || {
+            let top = send(hwnd, ID_IMAGES, LB_GETTOPINDEX, 0);
+            (top, selected_item(hwnd, ID_IMAGES))
+        };
+        scroll_to_end();
+        assert_eq!(open.state.task, Some(Task::LoadMore));
+        assert_eq!(open.text(ID_STATUS), "Loading…");
+        assert!(!open.rests(ID_OPEN_IMAGE) && !open.rests(ID_COPY_IMAGE));
+        assert!(open.rests(ID_DELETE));
+        let before = place();
+        open.finish(Completion::Page(Ok(page(50..100))));
+        assert_eq!(open.text(ID_STATUS), "100 of 120 images");
+        assert_eq!(send(hwnd, ID_IMAGES, LB_GETCOUNT, 0), 100);
+        assert_eq!(place(), before, "nothing jumps");
+        assert!(open.state.task.is_none(), "the end is far again");
+
+        scroll_to_end();
+        open.finish(Completion::Page(Err(failure(false))));
+        let expected = "The Worker did not answer.\nScroll the list to try again.";
+        assert_eq!(open.text(ID_STATUS), expected);
+        assert!(open.is_error(ID_STATUS));
+        assert!(open.state.task.is_none(), "it waits for the user");
+        scroll_to_end();
+        assert_eq!(open.text(ID_STATUS), "Loading…");
+        assert!(!open.is_error(ID_STATUS));
+
+        // On the page, nothing tells of it.
+        open.press(ID_BACK);
+        open.finish(Completion::Page(Err(failure(false))));
+        assert_eq!(open.state.view, View::Page);
+        assert!(!open.shows(ID_ALERT));
+
+        open.press(ID_SHOW_IMAGES);
+        assert_eq!(open.text(ID_STATUS), "100 of 120 images");
+        scroll_to_end();
+        open.finish(Completion::Page(Ok(page(100..120))));
+        assert_eq!(open.text(ID_STATUS), "120 images");
+        scroll_to_end();
+        assert!(open.state.task.is_none(), "that was all");
+    }
+
+    #[test]
+    fn the_keys_ask_again_for_the_next_images_at_the_last_one() {
+        let mut open = Open::new(Some(ORIGIN), LanguagePreference::English);
+        open.finish(refreshed(stats(120), 50));
+        open.press(ID_SHOW_IMAGES);
+        open.select(ID_IMAGES, 49);
+        let hwnd = open.window.0;
+        let press = |key: VIRTUAL_KEY| send(hwnd, ID_IMAGES, WM_KEYDOWN, key.0.into());
+        for key in [VK_DOWN, VK_END, VK_NEXT] {
+            open.finish(Completion::Page(Err(failure(false))));
+            press(VK_DELETE);
+            assert!(open.state.task.is_none(), "the deletion must not wait");
+            press(key);
+            assert_eq!(open.state.task, Some(Task::LoadMore), "{key:?}");
+            assert_eq!(selected_item(hwnd, ID_IMAGES), Some(49));
+        }
+    }
+
+    #[test]
+    fn the_images_open_again_while_the_next_ones_load() {
+        let mut open = Open::new(Some(ORIGIN), LanguagePreference::English);
+        open.finish(refreshed(stats(120), 50));
+        let hwnd = open.window.0;
+        let leave_while_loading = |open: &Open| {
+            open.press(ID_SHOW_IMAGES);
+            send(hwnd, ID_IMAGES, WM_VSCROLL, SB_BOTTOM.0 as usize);
+            open.press(ID_BACK);
+            assert_eq!(open.state.task, Some(Task::LoadMore));
+        };
+        leave_while_loading(&open);
+        assert!(open.rests(ID_REFRESH));
+        open.press(ID_REFRESH);
+        assert_eq!(open.state.task, Some(Task::LoadMore), "one at a time");
+        assert_eq!(open.text(ID_MONTH), "9 uploads · 48 views");
+
+        assert!(!open.rests(ID_SHOW_IMAGES));
+        open.press(ID_SHOW_IMAGES);
+        assert_eq!(open.state.view, View::Images);
+        assert_eq!(open.text(ID_STATUS), "Loading…");
+        assert_eq!(send(hwnd, ID_IMAGES, LB_GETCOUNT, 0), 50);
+        open.finish(Completion::Page(Ok(page(50..100))));
+        assert_eq!(open.text(ID_STATUS), "100 of 120 images");
+        assert_eq!(send(hwnd, ID_IMAGES, LB_GETCOUNT, 0), 100);
+        assert_eq!(send(hwnd, ID_IMAGES, LB_GETTOPINDEX, 0), 0);
+        assert_eq!(selected_item(hwnd, ID_IMAGES), Some(0));
+        assert!(open.state.task.is_none());
+
+        // At the top, where the list opens, no scroll would try it again.
+        leave_while_loading(&open);
+        open.press(ID_SHOW_IMAGES);
+        open.finish(Completion::Page(Err(failure(false))));
+        assert_eq!(open.state.view, View::Images);
+        assert_eq!(open.text(ID_STATUS), "100 of 120 images");
+        assert!(!open.is_error(ID_STATUS));
+        // At the end it is tried again, and there the error shows with the way to retry.
+        for _ in 0..2 {
+            send(hwnd, ID_IMAGES, WM_VSCROLL, SB_BOTTOM.0 as usize);
+            assert_eq!(open.state.task, Some(Task::LoadMore));
+            open.finish(Completion::Page(Err(failure(false))));
+            assert!(open.is_error(ID_STATUS));
+            assert!(open.text(ID_STATUS).contains("Scroll the list"));
+        }
+
+        // A refresh replaces the list, so nobody should be in it.
+        open.press(ID_BACK);
+        open.press(ID_REFRESH);
+        assert_eq!(open.state.task, Some(Task::Load));
+        assert!(open.rests(ID_SHOW_IMAGES));
+    }
+
+    #[test]
+    fn a_page_without_new_images_is_not_asked_for_again_and_again() {
+        let mut open = Open::new(Some(ORIGIN), LanguagePreference::English);
+        open.finish(refreshed(stats(5), 1));
+        open.press(ID_SHOW_IMAGES);
+        let task = open.state.task;
+        assert_eq!(task, Some(Task::LoadMore), "the list ends in sight");
+        let mut same = page(0..1);
+        same["next_offset"] = json!(2);
+        open.finish(Completion::Page(Ok(same)));
+        assert!(open.state.task.is_none());
+        assert_eq!(open.text(ID_STATUS), "1 of 5 images");
+    }
+
+    #[test]
+    fn a_deletion_brings_the_next_images_without_a_word_about_it() {
+        let mut open = Open::new(Some(ORIGIN), LanguagePreference::English);
+        open.finish(refreshed(stats(3), 1));
+        open.press(ID_SHOW_IMAGES);
+        open.finish(Completion::Page(Err(failure(false))));
+        let deleted = Completion::Delete(Ok((image_id(0), Some(stats(2)))));
+        open.finish(deleted);
+        assert_eq!(open.text(ID_STATUS), "Image deleted.");
+        assert_eq!(open.state.task, Some(Task::LoadMore));
+        open.finish(Completion::Page(Ok(page(1..3))));
+        assert_eq!(open.text(ID_STATUS), "Image deleted.");
+        assert_eq!(selected_item(open.window.0, ID_IMAGES), Some(0));
+        assert_eq!(open.state.images.len(), 2);
     }
 
     #[test]
@@ -3118,27 +3557,94 @@ mod tests {
         assert_eq!(design(25, 120), 20);
     }
 
-    #[test]
-    fn enter_applies_the_section_that_has_the_focus() {
-        assert_eq!(default_for(ID_PASSWORD), ID_SAVE_PASSWORD);
-        assert_eq!(default_for(ID_LIMIT_FIRST), ID_SAVE_LIMITS);
-        assert_eq!(
-            default_for(ID_LIMIT_FIRST + LIMITS.len() as i32 - 1),
-            ID_SAVE_LIMITS
-        );
-        assert_eq!(default_for(ID_MODE), ID_SAVE_LIMITS);
-        assert_eq!(default_for(ID_IMAGES), ID_OPEN_IMAGE);
-        assert_eq!(default_for(ID_REFRESH), ID_CLOSE);
-        assert_eq!(default_for(ID_TAB_FIRST), ID_CLOSE);
+    /// Checks that all that shows in the window has the room for its text, between the margins and
+    /// beside the other controls.
+    pub(super) fn assert_nothing_is_cut(hwnd: HWND, surface: &Surface) {
+        let dpi = surface.dpi;
+        let shown = &surface.rows.controls;
+        for (index, &(id, bounds)) in shown.iter().enumerate() {
+            let text = shown_text(hwnd, id);
+            let (x, y, across, down) = bounds;
+            // A list has room at its edges, and an arrow around it.
+            if !matches!(kind(id), Kind::List | Kind::Back) {
+                let inside = x >= rows::EDGES.0 && x + across <= rows::EDGES.1;
+                assert!(inside, "{id} “{text}” from {x}, {across} wide");
+            }
+            for &(other, (left, top, width, height)) in &shown[index + 1..] {
+                let beside = x + across <= left || left + width <= x;
+                let apart = beside || y + down <= top || top + height <= y;
+                assert!(apart, "{id} “{text}” and {other}");
+            }
+
+            let mut room = RECT::default();
+            let child = control(hwnd, id).expect("the control exists");
+            unsafe { GetClientRect(child, &mut room) }.expect("the control has a place");
+            let width = scale(surface.text_width(hwnd, &text), dpi);
+            let ring = 2 * scale(form::PAD, dpi);
+            let (needed, room) = match kind(id) {
+                Kind::Text => (surface.measured(hwnd, id, &text, room.right), room.bottom),
+                Kind::Main | Kind::Button => (width + 2 * scale(8, dpi), room.right - ring),
+                Kind::Link => (width, room.right - ring),
+                // The switch and the room before it.
+                Kind::Switch => (width + scale(40 + 12, dpi), room.right - ring),
+                _ => continue,
+            };
+            assert!(needed <= room, "{id} “{text}”: {needed} in {room}");
+        }
     }
 
     #[test]
-    fn every_input_reports_through_wm_command_and_lives_on_a_tab() {
-        for id in framed_ids().chain([ID_MODE]) {
-            assert!(is_input(id), "{id}");
-            assert!(tab_of(id).is_some(), "{id}");
+    fn no_text_is_cut_off_in_any_language() {
+        for language in [LanguagePreference::English, LanguagePreference::Turkish] {
+            let mut open = Open::new(None, language);
+            let hwnd = open.window.0;
+            open.assert_nothing_is_cut();
+            open.wait_in_the_browser(Purpose::Setup);
+            open.assert_nothing_is_cut();
+            open.press(ID_CANCEL);
+            open.finish(Completion::Authorization(Ok(authorization(1))));
+            choose_account(hwnd, &mut open.state, authorization(2));
+            open.assert_nothing_is_cut();
+            open.choose_worker(1);
+            open.assert_nothing_is_cut();
+            open.select(ID_CHOICE, 1);
+            open.assert_nothing_is_cut();
+            let message = model::ready_message(SetupEnd {
+                ready: false,
+                uploads: true,
+                created: true,
+                unlisted: true,
+                password_known: false,
+            });
+            show_done(hwnd, &mut open.state, "Ready", message);
+            open.assert_nothing_is_cut();
+            drop(open);
+
+            let mut open = Open::new(Some(ORIGIN), language);
+            open.assert_nothing_is_cut();
+            let mut full = stats(5000);
+            full["worker_version"] = json!(1);
+            full["warning"] = json!({"uploads": true, "views": true, "storage": true});
+            full["daily"] = json!({"uploads": 1000, "views": 20_000});
+            full["monthly"] = json!({"uploads": 9999, "views": 99_999});
+            full["images"]["stored_bytes"] = json!(800_000_000);
+            open.finish(refreshed(full, 1));
+            open.assert_nothing_is_cut();
+            open.type_text(ID_LIMIT_FIRST, "0");
+            open.press(ID_SAVE_LIMITS);
+            open.type_text(ID_PASSWORD, "short");
+            open.press(ID_SAVE_PASSWORD);
+            assert!(open.is_error(ID_LIMITS_STATUS) && open.is_error(ID_PASSWORD_NOTE));
+            open.assert_nothing_is_cut();
+            open.press(ID_SHOW_IMAGES);
+            open.finish(Completion::Page(Err(failure(false))));
+            assert!(open.is_error(ID_STATUS));
+            open.assert_nothing_is_cut();
+            open.press(ID_BACK);
+            open.finish(Completion::Refresh(Err(failure(true))));
+            open.assert_nothing_is_cut();
+            open.wait_in_the_browser(Purpose::Repair);
+            open.assert_nothing_is_cut();
         }
-        assert_eq!(tab_of(ID_IMAGES_EMPTY), tab_of(ID_IMAGES));
-        assert!(!is_input(ID_SAVE_LIMITS));
     }
 }

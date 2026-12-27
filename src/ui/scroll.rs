@@ -1,10 +1,12 @@
-//! Vertical scrolling of a dialog that is taller than the work area. The native scroll bar holds the
-//! position and the child controls move with it; what the window paints itself follows through
-//! [`offset`] and [`content_bottom`].
+//! Vertical scrolling of a dialog that shows only a part of its content, because the work area is
+//! too low for all of it or because the dialog has one height. [`lay_out`] places its controls. The
+//! native scroll bar holds the position and the child controls move with it; what the window paints
+//! itself follows through [`offset`].
+use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MapWindowPoints, MonitorFromRect,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::{
@@ -18,8 +20,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Distance of one scroll step, in 96-DPI pixels.
 const LINE: i32 = 24;
 /// Room kept visible around a control that is scrolled into view, in 96-DPI pixels. It covers the
-/// rest of the button band below Save and Cancel.
-const REVEAL_MARGIN: i32 = 16;
+/// heading over the first row of a group and the margin under the last button.
+const REVEAL_MARGIN: i32 = 36;
+
+thread_local! {
+    /// What the wheel was turned beyond the last whole pixel, in parts of a pixel: [`WHEEL_DELTA`]
+    /// of them are one. A touchpad scrolls in steps of less than a pixel.
+    static WHEEL_REST: Cell<i32> = const { Cell::new(0) };
+}
+
+/// Left, top, width and height.
+type Bounds = (i32, i32, i32, i32);
 
 /// The outer size of a dialog and how much of its content it shows, in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +62,7 @@ fn kept_inside((x, y): (i32, i32), size: (i32, i32), work: &RECT) -> (i32, i32) 
     )
 }
 
-/// Where [`resize`] puts the window.
+/// Where [`lay_out`] puts the window.
 #[derive(Clone, Copy)]
 pub enum Place {
     /// Where it is, moved only when it grows out of the work area.
@@ -101,12 +112,10 @@ pub fn room(window: HWND) -> i32 {
     work.right - work.left - frame(window).0 - bar_width(window)
 }
 
-/// Gives the window the size for `content` (width, height) device pixels. When the screen is too
-/// low for it, the window takes the height there is and scrolls.
-pub fn resize(window: HWND, content: (i32, i32), place: Place) {
-    let current = window_rect(window);
-    let work = match place {
-        Place::Keep => work_area(&current),
+/// The work area that the window is in, or that `place` brings it to with this `content`.
+fn target_area(window: HWND, content: (i32, i32), place: Place) -> RECT {
+    match place {
+        Place::Keep => work_area(&window_rect(window)),
         Place::At(left, top) => work_area(&RECT {
             left,
             top,
@@ -114,32 +123,128 @@ pub fn resize(window: HWND, content: (i32, i32), place: Place) {
             bottom: top + content.1,
         }),
         Place::Centered { work, .. } => work,
-    };
-    let area = (work.right - work.left, work.bottom - work.top);
-    let fitted = fit(content, frame(window), area, bar_width(window));
+    }
+}
+
+/// Gives the window its `fitted` size at its `place` in the `work` area.
+fn move_window(window: HWND, fitted: &Fit, place: Place, work: &RECT) {
+    let current = window_rect(window);
     let size = (fitted.width, fitted.height);
     let grows = size.0 > current.right - current.left || size.1 > current.bottom - current.top;
     let minimized = unsafe { IsIconic(window) }.as_bool();
     let (x, y) = match place {
-        Place::Keep if grows && !minimized => kept_inside((current.left, current.top), size, &work),
+        Place::Keep if grows && !minimized => kept_inside((current.left, current.top), size, work),
         Place::Keep => (current.left, current.top),
         Place::At(x, y) => (x, y),
         Place::Centered { anchor, .. } => {
             let x = (anchor.left + anchor.right - size.0) / 2;
             let y = (anchor.top + anchor.bottom - size.1) / 2;
-            kept_inside((x, y), size, &work)
+            kept_inside((x, y), size, work)
         }
     };
-    set_range(window, content.1, fitted.view);
     // The scroll bar that came or went changes the client area.
     let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED;
     let _ = unsafe { SetWindowPos(window, None, x, y, size.0, size.1, flags) };
+}
+
+/// How a dialog with this `content` (width, height) and `view`, as [`lay_out`] takes them, fits into
+/// the work area that `place` brings it to.
+fn fit_at(window: HWND, content: (i32, i32), view: Option<i32>, place: Place) -> (Fit, RECT) {
+    let bar = bar_width(window);
+    // A dialog of one height has the room for the bar at all times.
+    let (part, bar) = view.map_or((content, bar), |view| ((content.0 + bar, view), 0));
+    let work = target_area(window, part, place);
+    let area = (work.right - work.left, work.bottom - work.top);
+    (fit(part, frame(window), area, bar), work)
+}
+
+/// The device pixels (width, height) that [`lay_out`] is going to show of a dialog of one height
+/// whose content is `width` wide. The width is that of the content and the scroll bar.
+pub fn visible_size(window: HWND, width: i32, view: i32, place: Place) -> (i32, i32) {
+    let (fitted, _) = fit_at(window, (width, view), Some(view), place);
+    (fitted.width - frame(window).0, fitted.view)
+}
+
+/// Brings the top of the content into view with the next [`lay_out`].
+pub fn to_top(window: HWND) {
+    update(window, SIF_POS, SCROLLINFO::default());
+}
+
+/// Lays out a dialog for its `content` (width, height) in device pixels. One of one height shows
+/// `view` pixels of it and has the room for a scroll bar beside it also while there is nothing to
+/// scroll; without a `view`, the dialog is as high as its content and gets a scroll bar only on a
+/// screen that is too low for it. No dialog is higher than the screen. Each of the `controls` goes
+/// to its bounds in the content; one without bounds is hidden, which takes it out of the Tab order.
+/// What the user looks at keeps its place while other rows come and go. `scales` are those of the
+/// layout before and of this one.
+pub fn lay_out(
+    window: HWND,
+    controls: &[(HWND, Option<Bounds>)],
+    content: (i32, i32),
+    view: Option<i32>,
+    scales: (u32, u32),
+    place: Place,
+) {
+    let (fitted, work) = fit_at(window, content, view, place);
+    let state = SCROLLINFO {
+        nMax: content.1 - 1,
+        nPage: fitted.view as u32,
+        nPos: kept_position(window, controls, scales),
+        ..Default::default()
+    };
+    update(window, SIF_RANGE | SIF_PAGE | SIF_POS, state);
+    move_window(window, &fitted, place, &work);
+    let scrolled = offset(window);
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+    let set = |control: HWND, (x, y, width, height): Bounds, change: SET_WINDOW_POS_FLAGS| {
+        let top = y - scrolled;
+        let _ = unsafe { SetWindowPos(control, None, x, top, width, height, flags | change) };
+    };
+    for &(control, bounds) in controls {
+        if let Some(bounds) = bounds {
+            set(control, bounds, SWP_SHOWWINDOW);
+        }
+    }
+    // After the others, one of which may take over the focus.
+    for (control, _) in controls.iter().filter(|(_, bounds)| bounds.is_none()) {
+        super::focus::leave(window, *control);
+        let hide = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE;
+        set(*control, Bounds::default(), hide);
+    }
     repaint(window);
 }
 
-/// Children move without repainting, and the parent leaves out the area under them.
+/// The scroll position at which what the user looks at keeps its place with the new bounds of the
+/// `controls`: the control with the focus or else the topmost one, of those that show and stay. At
+/// its top the window stays at the top, where whatever is new should be seen.
+fn kept_position(window: HWND, controls: &[(HWND, Option<Bounds>)], (old, new): (u32, u32)) -> i32 {
+    let scrolled = offset(window);
+    if scrolled == 0 {
+        return 0;
+    }
+    let focus = unsafe { GetFocus() };
+    let seen = controls.iter().filter_map(|&(control, bounds)| {
+        let (_, target, ..) = bounds?;
+        let top = rect_within(window, control).top;
+        shows(window, control).then_some((control != focus, top, target))
+    });
+    let Some((_, top, target)) = seen.min() else {
+        return scrolled;
+    };
+    target - top * new as i32 / old as i32
+}
+
+/// Whether all of `control` is in the visible part.
+pub fn shows(window: HWND, control: HWND) -> bool {
+    let style = WINDOW_STYLE(unsafe { GetWindowLongW(control, GWL_STYLE) } as u32);
+    let rect = rect_within(window, control);
+    style.contains(WS_VISIBLE) && rect.top >= 0 && rect.bottom <= info(window).nPage as i32
+}
+
+/// Children move without repainting, and the parent leaves out the area under them. The scroll bar of
+/// a list belongs to its frame.
 fn repaint(window: HWND) {
-    let flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
+    let flags = RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN;
     let _ = unsafe { RedrawWindow(window, None, None, flags) };
 }
 
@@ -154,9 +259,9 @@ fn info(window: HWND) -> SCROLLINFO {
     info
 }
 
-/// Changes the parts of the scroll bar named by `mask`; Windows keeps the position in range. The
-/// controls follow the position.
-fn update(window: HWND, mask: SCROLLINFO_MASK, values: SCROLLINFO) {
+/// Changes the parts of the scroll bar named by `mask`; Windows keeps the position in range.
+/// Returns how far down that moves the content.
+fn update(window: HWND, mask: SCROLLINFO_MASK, values: SCROLLINFO) -> i32 {
     let before = offset(window);
     let values = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -164,21 +269,14 @@ fn update(window: HWND, mask: SCROLLINFO_MASK, values: SCROLLINFO) {
         ..values
     };
     unsafe { SetScrollInfo(window, SB_VERT, &values, true) };
-    let moved = before - offset(window);
-    if moved != 0 {
-        shift_children(window, moved);
-        repaint(window);
-    }
+    before - offset(window)
 }
 
-/// Tells the scroll bar that `view` of `content` pixels are visible; it hides when that is all.
-fn set_range(window: HWND, content: i32, view: i32) {
-    let range = SCROLLINFO {
-        nMax: content - 1,
-        nPage: view as u32,
-        ..Default::default()
-    };
-    update(window, SIF_RANGE | SIF_PAGE, range);
+/// Moves the picture of the window and its controls down by `distance` in one step. Only the strip
+/// that comes into view is painted.
+fn move_content(window: HWND, distance: i32) {
+    let flags = SW_SCROLLCHILDREN | SW_INVALIDATE;
+    unsafe { ScrollWindowEx(window, 0, distance, None, None, None, None, flags) };
 }
 
 fn scroll_to(window: HWND, position: i32) {
@@ -186,7 +284,12 @@ fn scroll_to(window: HWND, position: i32) {
         nPos: position,
         ..Default::default()
     };
-    update(window, SIF_POS, position);
+    let moved = update(window, SIF_POS, position);
+    if moved != 0 {
+        move_content(window, moved);
+        // At once: a fast wheel would else show strips that are still empty.
+        let _ = unsafe { RedrawWindow(window, None, None, RDW_UPDATENOW | RDW_ALLCHILDREN) };
+    }
 }
 
 fn can_scroll(window: HWND) -> bool {
@@ -200,7 +303,8 @@ pub fn offset(window: HWND) -> i32 {
 }
 
 /// The bottom edge of the content in client coordinates, below the visible part while the window is
-/// not scrolled to its end. Before the first [`resize`] it is the bottom of the client area.
+/// not scrolled to its end. Before the first layout it is the bottom of the client area.
+#[cfg(test)]
 pub fn content_bottom(window: HWND) -> i32 {
     let info = info(window);
     if info.nMax > 0 {
@@ -234,18 +338,6 @@ fn rect_within(window: HWND, control: HWND) -> RECT {
     }
 }
 
-fn shift_children(window: HWND, distance: i32) {
-    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
-    let mut next = unsafe { GetWindow(window, GW_CHILD) };
-    while let Ok(child) = next {
-        let rect = rect_within(window, child);
-        unsafe {
-            let _ = SetWindowPos(child, None, rect.left, rect.top + distance, 0, 0, flags);
-            next = GetWindow(child, GW_HWNDNEXT);
-        }
-    }
-}
-
 fn scaled(window: HWND, value: i32) -> i32 {
     value * unsafe { GetDpiForWindow(window) } as i32 / 96
 }
@@ -266,17 +358,24 @@ fn command_target(command: SCROLLBAR_COMMAND, track: i32, info: &SCROLLINFO, lin
     }
 }
 
-/// How far a turn of the wheel by `delta` scrolls down: `lines` steps of `line` pixels per notch, as
-/// set in Windows, and never more than the visible `page`. Windows asks for whole pages with the
-/// highest possible number of lines.
-fn wheel_distance(delta: i32, lines: u32, line: i32, page: i32) -> i32 {
+/// How far a turn of the wheel by `delta` scrolls down: `lines` steps of `line` pixels per notch,
+/// as set in Windows, and never more than the visible `page`. Windows asks for whole pages with the
+/// highest possible number of lines. `rest` is what the turns before left of a pixel; it comes back
+/// with what this one leaves.
+fn wheel_distance(delta: i32, lines: u32, line: i32, page: i32, rest: i32) -> (i32, i32) {
     let notch = (lines.min(100) as i32 * line).min(page);
-    -delta * notch / WHEEL_DELTA as i32
+    let turned = rest - delta * notch;
+    let pixel = WHEEL_DELTA as i32;
+    (turned / pixel, turned % pixel)
 }
 
 /// The scroll position that shows a control at `(top, bottom)` of the visible part with `margin`
-/// around it. A control that is taller than the `view` shows its top.
+/// around it. One that shows stays where it is, also under the pointer that clicked it. A control
+/// that is taller than the `view` shows its top.
 fn revealing(offset: i32, view: i32, (top, bottom): (i32, i32), margin: i32) -> i32 {
+    if top >= 0 && bottom <= view {
+        return offset;
+    }
     let above = top - margin;
     let below = bottom + margin - view;
     offset
@@ -314,7 +413,9 @@ pub fn on_wheel(window: HWND, wparam: WPARAM) -> bool {
     };
     let info = info(window);
     let delta = i32::from((wparam.0 >> 16) as u16 as i16);
-    let distance = wheel_distance(delta, lines, scaled(window, LINE), info.nPage as i32);
+    let (line, page) = (scaled(window, LINE), info.nPage as i32);
+    let (distance, rest) = wheel_distance(delta, lines, line, page, WHEEL_REST.get());
+    WHEEL_REST.set(rest);
     scroll_to(window, info.nPos + distance);
     true
 }
@@ -345,7 +446,8 @@ pub fn on_key(window: HWND, target: HWND, key: u32) -> bool {
     true
 }
 
-fn reveal(window: HWND, control: HWND) {
+/// Scrolls `control` into view.
+pub fn reveal(window: HWND, control: HWND) {
     let info = info(window);
     let rect = rect_within(window, control);
     let margin = scaled(window, REVEAL_MARGIN);
@@ -370,6 +472,10 @@ pub fn follow_focus(window: HWND, previous: HWND) -> HWND {
         return previous;
     }
     if unsafe { IsChild(window, focus) }.as_bool() && can_scroll(window) {
+        if !shows(window, focus) && super::focus::is_first(window, focus) {
+            // With the title and all else that stands over it.
+            scroll_to(window, 0);
+        }
         reveal(window, focus);
     }
     focus
@@ -379,6 +485,7 @@ pub fn follow_focus(window: HWND, previous: HWND) -> HWND {
 mod tests {
     use super::*;
     use crate::ui::test_dialog::TestDialog;
+    use windows::Win32::Graphics::Gdi::GetUpdateRect;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
     use windows::core::w;
 
@@ -448,16 +555,42 @@ mod tests {
 
     #[test]
     fn the_wheel_follows_the_windows_setting_and_never_skips_content() {
-        assert_eq!(wheel_distance(120, 3, 24, 300), -72, "away from the user");
-        assert_eq!(wheel_distance(-240, 3, 24, 300), 144);
-        assert_eq!(wheel_distance(-30, 3, 24, 300), 18, "a precise wheel");
-        assert_eq!(wheel_distance(-120, u32::MAX, 24, 300), 300, "one page");
-        assert_eq!(wheel_distance(-120, 0, 24, 300), 0, "switched off");
+        let distance = |delta, lines| wheel_distance(delta, lines, 24, 300, 0).0;
+        assert_eq!(distance(120, 3), -72, "away from the user");
+        assert_eq!(distance(-240, 3), 144);
+        assert_eq!(distance(-30, 3), 18, "a precise wheel");
+        assert_eq!(distance(-120, u32::MAX), 300, "one page");
+        assert_eq!(distance(-120, 0), 0, "switched off");
+    }
+
+    #[test]
+    fn the_smallest_turns_of_a_touchpad_add_up_to_a_whole_notch() {
+        for step in [1, -1, 7, -7] {
+            let (mut scrolled, mut rest) = (0, 0);
+            for _ in 0..120 {
+                let (distance, left) = wheel_distance(step, 3, 24, 300, rest);
+                (scrolled, rest) = (scrolled + distance, left);
+            }
+            assert_eq!((scrolled, rest), (-72 * step, 0), "steps of {step}");
+        }
+
+        let (dialog, ..) = dialog(TALL);
+        let line = scaled(dialog.window, LINE);
+        for _ in 0..120 {
+            on_wheel(dialog.window, WPARAM(usize::from(-1i16 as u16) << 16));
+        }
+        // At least one line per notch, unless Windows has the wheel switched off.
+        let scrolled = offset(dialog.window);
+        assert!(scrolled == 0 || scrolled >= line, "{scrolled}");
+        on_wheel(dialog.window, WPARAM(120 << 16));
+        assert_eq!(offset(dialog.window), 0, "the way back is as long");
     }
 
     #[test]
     fn a_control_is_revealed_with_the_shortest_scroll() {
-        assert_eq!(revealing(100, 300, (50, 80), 16), 100, "already visible");
+        for shown in [(50, 80), (0, 30), (270, 300)] {
+            assert_eq!(revealing(100, 300, shown, 16), 100, "already visible");
+        }
         assert_eq!(revealing(100, 300, (-40, -10), 16), 44);
         assert_eq!(revealing(100, 300, (310, 340), 16), 156);
         assert_eq!(
@@ -467,12 +600,20 @@ mod tests {
         );
     }
 
-    /// A dialog with controls at the top and the bottom of `height` pixels of content.
+    /// Lays out a dialog that shows all of its content, `height` pixels, if the screen lets it: its
+    /// controls `first` and `last` are at the top and the bottom.
+    fn show_all(window: HWND, (first, last): (HWND, HWND), height: i32, place: Place) {
+        let controls = [
+            (first, Some((10, 10, 80, 24))),
+            (last, Some((10, height - 40, 80, 24))),
+        ];
+        lay_out(window, &controls, (300, height), None, (96, 96), place);
+    }
+
     fn dialog(height: i32) -> (TestDialog, HWND, HWND) {
         let dialog = TestDialog::new();
-        let first = dialog.control(w!("BUTTON"), WS_TABSTOP, (10, 10, 80, 24));
-        let last = dialog.control(w!("BUTTON"), WS_TABSTOP, (10, height - 40, 80, 24));
-        resize(dialog.window, (300, height), Place::Keep);
+        let [first, last] = buttons(&dialog);
+        show_all(dialog.window, (first, last), height, Place::Keep);
         (dialog, first, last)
     }
 
@@ -512,10 +653,10 @@ mod tests {
 
     #[test]
     fn content_that_fits_again_returns_to_the_top_without_a_bar() {
-        let (dialog, first, _last) = dialog(TALL);
+        let (dialog, first, last) = dialog(TALL);
         let window = dialog.window;
         on_scroll_bar(window, WPARAM(SB_BOTTOM.0 as usize));
-        resize(window, (300, 200), Place::Keep);
+        show_all(window, (first, last), 200, Place::Keep);
         assert!(!can_scroll(window));
         assert_eq!((offset(window), content_bottom(window)), (0, 200));
         assert_eq!(rect_within(window, first).top, 10);
@@ -523,6 +664,222 @@ mod tests {
         assert_eq!((area.right, area.bottom), (300, 200));
         assert!(!on_wheel(window, WPARAM(0)), "the wheel has nothing to do");
         assert!(!on_key(window, first, VK_NEXT.0.into()));
+    }
+
+    #[test]
+    fn scrolling_repaints_only_the_strip_that_comes_into_view() {
+        let dialog = TestDialog::new();
+        let whole = dialog.control(w!("BUTTON"), WS_TABSTOP, (10, 60, 80, 24));
+        let height = client(dialog.window).bottom;
+        // Its last 10 pixels are below the lower edge.
+        let cut = dialog.control(w!("BUTTON"), WS_TABSTOP, (10, height - 14, 80, 24));
+        dialog.show_unseen();
+        let to_paint = |window: HWND| {
+            let mut part = RECT::default();
+            let _ = unsafe { GetUpdateRect(window, Some(&mut part), false) };
+            (part.top, part.bottom)
+        };
+        let paint = RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN;
+        let _ = unsafe { RedrawWindow(dialog.window, None, None, paint) };
+        assert_eq!(to_paint(dialog.window), (0, 0));
+
+        move_content(dialog.window, -30);
+        assert_eq!(rect_within(dialog.window, whole).top, 30);
+        assert_eq!(to_paint(dialog.window), (height - 30, height));
+        assert_eq!(to_paint(whole), (0, 0), "its picture moved with it");
+        assert_eq!(to_paint(cut), (14, 24), "the part that was cut off");
+    }
+
+    /// Lays out rows 100 pixels apart, 80 wide and 24 high, in a dialog that shows 250 pixels. A
+    /// row without a place is `None`; `last` is the height of the content.
+    fn show_rows(dialog: &TestDialog, rows: &[(HWND, Option<i32>)], last: i32) {
+        let bounds = |top| (10, top, 80, 24);
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|&(row, top)| (row, top.map(bounds)))
+            .collect();
+        lay_out(
+            dialog.window,
+            &rows,
+            (300, last),
+            Some(250),
+            (96, 96),
+            Place::Keep,
+        );
+    }
+
+    fn buttons<const N: usize>(dialog: &TestDialog) -> [HWND; N] {
+        std::array::from_fn(|_| dialog.button("Row", WS_TABSTOP))
+    }
+
+    #[test]
+    fn a_dialog_of_one_height_keeps_it_whatever_its_content() {
+        let dialog = TestDialog::new();
+        let window = dialog.window;
+        let [first, last] = buttons(&dialog);
+        let size = || {
+            let rect = window_rect(window);
+            (rect.right - rect.left, rect.bottom - rect.top)
+        };
+        show_rows(&dialog, &[(first, Some(10)), (last, Some(560))], 600);
+        let (opened, area) = (size(), client(window));
+        assert_eq!((area.right, area.bottom), (300, 250));
+        assert_eq!(content_bottom(window), 600);
+        assert!(shows(window, first) && !shows(window, last));
+
+        for height in [900, TALL, 100, 600] {
+            show_rows(&dialog, &[(first, Some(10)), (last, None)], height);
+            assert_eq!(size(), opened, "with content of {height}");
+            assert_eq!(can_scroll(window), height > 250);
+        }
+        assert!(!shows(window, last), "it has no place");
+    }
+
+    #[test]
+    fn a_dialog_of_one_height_is_cut_to_a_low_work_area() {
+        let dialog = TestDialog::new();
+        let (content, view, place) = ((300, 2 * TALL), Some(TALL), Place::Keep);
+        lay_out(dialog.window, &[], content, view, (96, 96), place);
+        let outer = window_rect(dialog.window);
+        let work = work_area(&outer);
+        assert!(outer.top >= work.top && outer.bottom <= work.bottom);
+        on_scroll_bar(dialog.window, WPARAM(SB_BOTTOM.0 as usize));
+        let bottom = content_bottom(dialog.window);
+        assert_eq!(bottom, client(dialog.window).bottom, "all of it is reached");
+    }
+
+    #[test]
+    fn a_dialog_knows_before_the_layout_what_it_is_going_to_show() {
+        let dialog = TestDialog::new();
+        let window = dialog.window;
+        for view in [250, TALL] {
+            let expected = visible_size(window, 300, view, Place::Keep);
+            // Also while all of the content shows and there is no scroll bar.
+            for height in [100, 2 * TALL] {
+                let content = (300, height);
+                lay_out(window, &[], content, Some(view), (96, 96), Place::Keep);
+                let area = client(window);
+                let bar = if can_scroll(window) {
+                    bar_width(window)
+                } else {
+                    0
+                };
+                assert_eq!((area.right + bar, area.bottom), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_that_is_shown_anew_starts_at_its_top() {
+        let dialog = TestDialog::new();
+        let window = dialog.window;
+        let [first, second] = buttons(&dialog);
+        show_rows(&dialog, &[(first, Some(10)), (second, Some(400))], 900);
+        scroll_to(window, 300);
+        to_top(window);
+        show_rows(&dialog, &[(first, None), (second, Some(20))], 900);
+        assert_eq!((offset(window), rect_within(window, second).top), (0, 20));
+    }
+
+    #[test]
+    fn a_control_without_a_place_is_hidden_and_gives_the_focus_away() {
+        let dialog = TestDialog::new();
+        let edit = dialog.control(w!("EDIT"), WS_TABSTOP, (0, 0, 80, 24));
+        let [row] = buttons(&dialog);
+        show_rows(&dialog, &[(edit, Some(10)), (row, Some(110))], 600);
+        let _ = unsafe { SetFocus(row) };
+        show_rows(&dialog, &[(edit, Some(10)), (row, None)], 600);
+        assert!(!shows(dialog.window, row));
+        assert_eq!(unsafe { GetFocus() }, edit);
+        show_rows(&dialog, &[(edit, Some(10)), (row, Some(110))], 600);
+        assert!(shows(dialog.window, row));
+
+        // One that shows only from now on can take it.
+        let [new] = buttons(&dialog);
+        super::super::focus::set_home(dialog.window, Some(new));
+        let _ = unsafe { SetFocus(row) };
+        show_rows(
+            &dialog,
+            &[(row, None), (edit, Some(10)), (new, Some(110))],
+            600,
+        );
+        assert_eq!(unsafe { GetFocus() }, new);
+    }
+
+    #[test]
+    fn what_the_user_looks_at_keeps_its_place_when_rows_come_and_go() {
+        let dialog = TestDialog::new();
+        let window = dialog.window;
+        let [first, second, third, fourth, new] = buttons(&dialog);
+        // The rows without and with a new one after the first.
+        let without = [
+            (first, Some(10)),
+            (new, None),
+            (second, Some(110)),
+            (third, Some(210)),
+            (fourth, Some(310)),
+        ];
+        let with = [
+            (first, Some(10)),
+            (new, Some(110)),
+            (second, Some(210)),
+            (third, Some(310)),
+            (fourth, Some(410)),
+        ];
+        let top = |row| rect_within(window, row).top;
+        let _ = unsafe { SetFocus(window) };
+        show_rows(&dialog, &without, 1000);
+        show_rows(&dialog, &with, 1100);
+        assert_eq!((offset(window), top(new)), (0, 110), "at the top it shows");
+
+        show_rows(&dialog, &without, 1000);
+        scroll_to(window, 100);
+        assert_eq!(top(second), 10);
+        show_rows(&dialog, &with, 1100);
+        assert_eq!((offset(window), top(second)), (200, 10), "the topmost row");
+        show_rows(&dialog, &without, 1000);
+        assert_eq!((offset(window), top(second)), (100, 10));
+
+        // The new row pushes the third one down, so the second one would have to give way.
+        let _ = unsafe { SetFocus(third) };
+        let below = [
+            (first, Some(10)),
+            (second, Some(110)),
+            (new, Some(210)),
+            (third, Some(310)),
+            (fourth, Some(410)),
+        ];
+        assert_eq!(top(third), 110);
+        show_rows(&dialog, &below, 1100);
+        assert_eq!((offset(window), top(third)), (200, 110), "the focus");
+
+        // Nothing that shows has a place in the new layout.
+        show_rows(&dialog, &[(first, Some(10)), (second, None)], 1100);
+        scroll_to(window, 500);
+        show_rows(&dialog, &[(first, Some(10))], 1200);
+        assert_eq!(offset(window), 500);
+    }
+
+    #[test]
+    fn the_visible_part_stays_the_same_at_another_scale() {
+        let dialog = TestDialog::new();
+        let window = dialog.window;
+        let [row] = buttons(&dialog);
+        let lay_out_at = |scales: (u32, u32)| {
+            let scale = |value: i32| value * scales.1 as i32 / 96;
+            let bounds = (scale(10), scale(400), scale(80), scale(24));
+            let content = (scale(300), scale(1000));
+            let rows = [(row, Some(bounds))];
+            let view = Some(scale(200));
+            lay_out(window, &rows, content, view, scales, Place::Keep);
+        };
+        lay_out_at((96, 96));
+        scroll_to(window, 350);
+        lay_out_at((96, 144));
+        assert_eq!(rect_within(window, row).top, 75);
+        assert_eq!(offset(window), 525);
+        lay_out_at((144, 96));
+        assert_eq!(offset(window), 350);
     }
 
     #[test]
@@ -538,7 +895,8 @@ mod tests {
 
     #[test]
     fn the_window_is_centered_on_its_owner_or_put_where_windows_suggests() {
-        let (dialog, ..) = dialog(200);
+        let (dialog, first, last) = dialog(200);
+        let lay_out_at = |place| show_all(dialog.window, (first, last), 200, place);
         let work = work_area(&window_rect(dialog.window));
         let anchor = RECT {
             left: work.left + 100,
@@ -546,16 +904,12 @@ mod tests {
             right: work.left + 600,
             bottom: work.top + 500,
         };
-        resize(dialog.window, (300, 200), Place::Centered { anchor, work });
+        lay_out_at(Place::Centered { anchor, work });
         let rect = window_rect(dialog.window);
         assert!((rect.left + rect.right - anchor.left - anchor.right).abs() <= 1);
         assert!((rect.top + rect.bottom - anchor.top - anchor.bottom).abs() <= 1);
 
-        resize(
-            dialog.window,
-            (300, 200),
-            Place::At(work.left + 7, work.top + 9),
-        );
+        lay_out_at(Place::At(work.left + 7, work.top + 9));
         let rect = window_rect(dialog.window);
         assert_eq!((rect.left, rect.top), (work.left + 7, work.top + 9));
         assert!(room(dialog.window) > 300);
@@ -634,5 +988,25 @@ mod tests {
         focus(first);
         assert_eq!(follow_focus(window, last), first);
         assert_eq!(offset(window), 0);
+    }
+
+    #[test]
+    fn the_first_control_comes_with_all_that_stands_over_it() {
+        let dialog = TestDialog::new();
+        let window = dialog.window;
+        let [first, last] = buttons(&dialog);
+        let controls = [
+            (first, Some((10, 200, 80, 24))),
+            (last, Some((10, TALL - 40, 80, 24))),
+        ];
+        let scales = (96, 96);
+        lay_out(window, &controls, (300, TALL), None, scales, Place::Keep);
+        let mut focused = HWND::default();
+        for (control, at_top) in [(last, false), (first, true)] {
+            let _ = unsafe { SetFocus(control) };
+            focused = follow_focus(window, focused);
+            assert_eq!(focused, control);
+            assert_eq!(offset(window) == 0, at_top);
+        }
     }
 }
