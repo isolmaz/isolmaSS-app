@@ -143,10 +143,10 @@ impl Canvas<'_> {
         self.text(text, rect, style, color, align);
         if self.look.hot && !self.look.disabled {
             let width = self.width_of(text, style);
-            let left = match align {
-                Align::Left => rect.left,
-                Align::Center => (rect.left + rect.right - width) / 2,
-                Align::Right => rect.right - width,
+            let left = if align == Align::Right {
+                rect.right - width
+            } else {
+                rect.left
             };
             let y = (rect.top + rect.bottom) / 2 + self.scale(style.0 / 2);
             line(self.hdc, (left, left + width), y, self.dpi, color);
@@ -492,6 +492,55 @@ mod tests {
     }
 
     #[test]
+    fn the_link_under_the_shortcut_is_underlined_under_the_pointer_and_its_caption_is_not() {
+        let _theme = ForcedTheme::new(ThemePreference::Dark);
+        let accent = channels(palette().link);
+        let (caption, link) = ("Press · ", "Change");
+        // Under the letters of the line below the key cap.
+        let y = PAD + (layout::CAPTION_Y + layout::SMALL_LINE / 2 + 6) * 3;
+        let row = |look| {
+            let bitmap = drawn(83 * 3, look, |canvas| {
+                canvas.shortcut(&["Hello"], (caption, link), false);
+            });
+            let width = |text| text_width(bitmap.hdc, &utf16(text), DPI, SMALL);
+            let colored = (0..WIDTH).filter(|&x| bitmap.pixel(x, y) == accent);
+            (colored.collect::<Vec<_>>(), width(caption), width(link))
+        };
+        let (underline, caption_width, link_width) = row(HOT);
+        let left = (WIDTH - caption_width - link_width) / 2 + caption_width;
+        let (first, last) = (underline[0], underline[underline.len() - 1]);
+        // The ends of the stroke are round and reach a little further.
+        assert!((first - left).abs() <= 3, "{first}, not {left}");
+        assert!((last - left - link_width).abs() <= 3, "it ends at {last}");
+        assert_eq!(underline.len() as i32, last - first + 1, "without a gap");
+
+        let (letters, ..) = row(Look::default());
+        assert!((letters.len() as i32) < link_width / 4, "only the letter g");
+    }
+
+    #[test]
+    fn a_button_changes_its_fill_under_the_pointer_and_while_it_is_pressed() {
+        const PRESSED: Look = Look {
+            hot: false,
+            pressed: true,
+            ..HOT
+        };
+        for preference in THEMES {
+            let _theme = ForcedTheme::new(preference);
+            let palette = palette();
+            assert_ne!(palette.control, palette.control_hover);
+            for (look, fill) in [
+                (Look::default(), palette.control),
+                (HOT, palette.control_hover),
+                (PRESSED, palette.control_hover),
+            ] {
+                let button = drawn(HEIGHT, look, |canvas| canvas.button(""));
+                assert_color(button.pixel(WIDTH / 2, HEIGHT / 2), fill, 0, "the fill");
+            }
+        }
+    }
+
+    #[test]
     fn a_switch_shows_its_state_with_the_knob_and_the_accent() {
         for preference in THEMES {
             let _theme = ForcedTheme::new(preference);
@@ -630,6 +679,8 @@ mod tests {
             ("Ctrl+Shift+S", 3),
             ("Ctrl+Alt+Shift+PrintScreen", 4),
             ("Ctrl+Alt+Shift+Win+PrintScreen", 5),
+            // The settings file may spell the modifiers out.
+            ("Control+Alt+Shift+Windows+PrintScreen", 5),
         ] {
             let (count, (left, right)) = caps(shortcut);
             assert_eq!(count, keys, "{shortcut}");

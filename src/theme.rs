@@ -8,8 +8,8 @@
 //! Windows accent color and the text size are read once and cached until
 //! [`invalidate_theme_cache`] runs (window procs call it from `WM_SETTINGCHANGE`).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
 
 /// Current system theme, derived from `AppsUseLightTheme`.
@@ -549,7 +549,7 @@ fn ink_on(fill: COLORREF, usual: COLORREF, other: COLORREF) -> COLORREF {
 pub fn accent() -> (COLORREF, COLORREF) {
     let [light, dark] = *ACCENT
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .get_or_insert_with(|| accent_shades(ACCENT_KEY));
     let (white, black) = (rgb(0xFFFFFF), rgb(0x000000));
     match theme() {
@@ -728,7 +728,7 @@ pub fn invalidate_theme_cache() {
     THEME.store(0, Ordering::Release);
     CONTRAST.store(0, Ordering::Release);
     TEXT_SCALE.store(0, Ordering::Release);
-    *ACCENT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    *ACCENT.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 // ---------------------------------------------------------------------------

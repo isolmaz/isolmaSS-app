@@ -630,9 +630,6 @@ fn smooth_rounded(
 
 fn smooth_solid(hdc: HDC, rect: crate::capture::Rect, diameter: i32, color: COLORREF) -> bool {
     use windows::Win32::Graphics::GdiPlus::*;
-    if !gdiplus_ready() {
-        return false;
-    }
     let bounds = (
         rect.left as f32,
         rect.top as f32,
@@ -641,7 +638,7 @@ fn smooth_solid(hdc: HDC, rect: crate::capture::Rect, diameter: i32, color: COLO
     );
     unsafe {
         let mut graphics = std::ptr::null_mut();
-        if GdipCreateFromHDC(hdc, &mut graphics) != Ok {
+        if !gdiplus_ready() || GdipCreateFromHDC(hdc, &mut graphics) != Ok {
             return false;
         }
         GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
@@ -735,10 +732,6 @@ fn smooth_stroke(
             GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
             GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
             GdipClosePathFigure(path);
-        }
-        if d >= w.max(h) {
-            // GDI+ draws a circle as short lines, whose miter joins stick out of the frame.
-            GdipSetPenLineJoin(pen, LineJoinRound);
         }
         GdipDrawPath(graphics, pen, path);
         GdipDeletePen(pen);

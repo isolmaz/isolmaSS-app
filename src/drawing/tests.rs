@@ -827,6 +827,27 @@ fn a_solid_shape_fills_the_pixels_inside_its_geometry_and_leaves_those_outside()
 }
 
 #[test]
+fn a_solid_shape_falls_back_to_plain_gdi_where_gdiplus_cannot_draw() {
+    let canvas = Canvas::new(60, 50, WHITE);
+    let rect = Rect::new(10, 10, 50, 40);
+    unsafe {
+        // GDI+ refuses a metafile of this kind, and GDI records what it draws there.
+        let recorder = CreateMetaFileW(PCWSTR::null());
+        assert!(!smooth_solid(recorder, rect, 16, RED));
+        solid(recorder, rect, 16, RED);
+        let recorded = CloseMetaFile(recorder);
+        assert!(PlayMetaFile(canvas.hdc, recorded).as_bool());
+        let _ = DeleteMetaFile(recorded);
+    }
+    for (x, y) in [(30, 25), (10, 25), (49, 25), (30, 10), (30, 39)] {
+        assert_eq!(canvas.pixel(x, y), rgb(RED), "({x}, {y}) is filled");
+    }
+    for (x, y) in [(9, 25), (50, 25), (30, 9), (30, 40), (10, 10), (49, 39)] {
+        assert_eq!(canvas.pixel(x, y), rgb(WHITE), "({x}, {y}) is outside");
+    }
+}
+
+#[test]
 fn smooth_drawing_reports_when_it_cannot_draw() {
     let canvas = Canvas::new(20, 20, WHITE);
     let frame = RECT {
