@@ -1,7 +1,7 @@
 use crate::annotation::{AnnotationKind, AnnotationObject, ToolKind, bgra_to_colorref};
 use crate::capture::Rect;
 use windows::Win32::Foundation::COLORREF;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{HDC, PATCOPY, PatBlt};
 
 mod menu;
 pub use menu::show_command_menu;
@@ -21,10 +21,10 @@ pub enum ToolbarAction {
     UploadOptions,
     /// Listed in the command menu and bound to Ctrl+T only; the toolbar has no button for it.
     Pin,
-    /// Copies the text of the selection. It and `RedactSensitive` have no toolbar button
-    /// either; the command menu lists them after Pin and Ctrl+Shift+C / Ctrl+Shift+R run them.
+    /// Copies the text of the selection.
     CopyText,
-    /// Covers the e-mail addresses and phone numbers of the selection.
+    /// Covers the e-mail addresses and phone numbers of the selection; listed in the command
+    /// menu and bound to Ctrl+Shift+R only.
     RedactSensitive,
     /// Selects the whole monitor; listed in the command menu and bound to Ctrl+A only.
     SelectMonitor,
@@ -34,22 +34,33 @@ pub enum ToolbarAction {
     Cancel,
 }
 
-/// The tools behind the "more tools" chevron, in rail order. A collapsed rail leaves them out.
-pub const MORE_TOOLS: [ToolKind; 8] = [
+/// The tools that are always on the rail, top to bottom.
+const MAIN_TOOLS: [ToolKind; 6] = [
+    ToolKind::Select,
+    ToolKind::Rectangle,
+    ToolKind::Arrow,
+    ToolKind::Pen,
+    ToolKind::Text,
+    ToolKind::Blur,
+];
+
+/// The tools behind the "more tools" chevron, top to bottom. They open in a second column, each
+/// on the row of the main tool it is related to. A collapsed rail leaves them out.
+pub const MORE_TOOLS: [ToolKind; 6] = [
+    ToolKind::ColorPicker,
     ToolKind::Ellipse,
     ToolKind::Line,
     ToolKind::Highlight,
-    ToolKind::Text,
     ToolKind::Step,
-    ToolKind::Blur,
     ToolKind::Redact,
-    ToolKind::ColorPicker,
 ];
 
-/// The commands at the end of the action bar, left to right.
-const ACTION_BAR: [ToolbarAction; 6] = [
-    ToolbarAction::Save,
+/// The commands at the end of the action bar, left to right. The ones up to Upload deliver the
+/// selection; a wider gap sets the rest apart.
+const ACTION_BAR: [ToolbarAction; 7] = [
     ToolbarAction::Copy,
+    ToolbarAction::CopyText,
+    ToolbarAction::Save,
     ToolbarAction::Upload,
     ToolbarAction::AllCommands,
     ToolbarAction::Settings,
@@ -108,6 +119,8 @@ pub struct Toolbar {
     pub active_thickness: i32,
     pub dpi: u32,
     expanded: bool,
+    /// Whether the second column opens to the right of the main one; the chevron points there.
+    opens_right: bool,
     viewport: Rect,
     /// The captured region the panels float around; tooltips open away from it.
     selection: Rect,
@@ -128,9 +141,9 @@ impl Toolbar {
     pub const WHEEL_ROW: i32 = 26;
 
     /// Builds a floating tool rail and action strip. Each panel flips to the
-    /// opposite edge when the selection reaches a monitor boundary. An expanded rail that
-    /// is too tall for the work area as one column gets a second column for the tools
-    /// behind the chevron; a grid replaces the panels only when that is still too tall.
+    /// opposite edge when the selection reaches a monitor boundary. An expanded rail has the
+    /// tools behind the chevron in a second column; a grid replaces the panels when they do
+    /// not fit the work area.
     #[allow(clippy::too_many_arguments)]
     pub fn layout(
         selection: &Rect,
@@ -153,31 +166,12 @@ impl Toolbar {
         let inner_pad = scale(Self::INNER_PAD);
         let pad = scale(6);
         let tool_button = scale(Self::TOOL_BUTTON);
-        let tool_items = [
-            (ToolbarItem::Tool(ToolKind::Select), true),
-            (ToolbarItem::Tool(ToolKind::Rectangle), true),
-            (ToolbarItem::Tool(ToolKind::Arrow), true),
-            (ToolbarItem::Tool(ToolKind::Pen), true),
-            (ToolbarItem::MoreTools, true),
-            (ToolbarItem::Tool(ToolKind::Ellipse), true),
-            (ToolbarItem::Tool(ToolKind::Line), true),
-            (ToolbarItem::Tool(ToolKind::Highlight), true),
-            (ToolbarItem::Tool(ToolKind::Text), true),
-            (ToolbarItem::Tool(ToolKind::Step), true),
-            (ToolbarItem::Tool(ToolKind::Blur), true),
-            (ToolbarItem::Tool(ToolKind::Redact), true),
-            (ToolbarItem::Tool(ToolKind::ColorPicker), true),
-            (ToolbarItem::Action(ToolbarAction::Undo), can_undo),
-            (ToolbarItem::Action(ToolbarAction::Redo), can_redo),
-        ];
-        let more_count = MORE_TOOLS.len() as i32;
-        let hidden = if expanded { 0 } else { more_count };
-        let visible_count = tool_items.len() as i32 - hidden;
-        let tool_width = tool_button + pad * 2;
-        let rail_height = |rows: i32, group_gaps: i32| {
-            pad * 2 + rows * tool_button + (rows - 1) * scale(2) + group_gaps
-        };
-        let tool_height = rail_height(visible_count, scale(12));
+        let group_gap = scale(6);
+        let step = tool_button + scale(2);
+        // The chevron, Undo and Redo follow the tools in the main column.
+        let rows = MAIN_TOOLS.len() as i32 + 3;
+        let tool_height = pad * 2 + rows * tool_button + (rows - 1) * scale(2) + 2 * group_gap;
+        let tool_width = tool_button + pad * 2 + if expanded { step } else { 0 };
 
         let action_button = scale(32);
         let action_gap = scale(3);
@@ -197,8 +191,11 @@ impl Toolbar {
             0
         };
         let action_count = ACTION_BAR.len() as i32;
-        let action_width =
-            pad * 2 + style_width + action_count * action_button + (action_count - 1) * action_gap;
+        let action_width = pad * 2
+            + style_width
+            + action_count * action_button
+            + (action_count - 2) * action_gap
+            + section_gap;
         let action_height = scale(Self::ACTION_HEIGHT);
         let safe = Rect::new(
             viewport.left + outer_pad,
@@ -207,18 +204,6 @@ impl Toolbar {
             (viewport.right - outer_pad).max(viewport.left + outer_pad),
             (viewport.bottom - outer_pad).max(viewport.top + outer_pad),
         );
-        // An expanded rail too tall for the work area as one column keeps the collapsed rail
-        // as its main column and puts the overflow tools in a second one beside it. Only
-        // when even that is too tall does the grid below take over.
-        let two_columns = expanded && tool_height + action_height > safe.height();
-        let (tool_width, tool_height) = if two_columns {
-            (
-                tool_width + tool_button + scale(2),
-                rail_height(visible_count - more_count, scale(12)).max(rail_height(more_count, 0)),
-            )
-        } else {
-            (tool_width, tool_height)
-        };
         let contains = |outer: Rect, inner: Rect| {
             inner.left >= outer.left
                 && inner.top >= outer.top
@@ -281,6 +266,9 @@ impl Toolbar {
             (tool, action)
         };
 
+        // Every placement comes with whether its rail is held at its left edge, right after the
+        // selection. The second column then opens to the right, and to the left where the right
+        // edge is held, so the main column keeps its place.
         let outside = [
             (
                 true,
@@ -308,8 +296,8 @@ impl Toolbar {
             ),
         ]
         .into_iter()
-        .map(|(right, below, x, y)| make_l(right, below, x, y))
-        .find(|(tool, action)| contains(safe, *tool) && contains(safe, *action));
+        .map(|(right, below, x, y)| (make_l(right, below, x, y), right))
+        .find(|((tool, action), _)| contains(safe, *tool) && contains(safe, *action));
 
         // A selection as tall as the work area (a window snapped to half the screen)
         // leaves no room above or below it, but usually plenty beside it. The action bar
@@ -317,8 +305,8 @@ impl Toolbar {
         let bar_top = selection.bottom.min(safe.bottom) - action_height;
         let beside = [(false, selection.right + gap), (true, selection.left - gap)]
             .into_iter()
-            .map(|(right, x)| make_l(right, true, x, bar_top))
-            .find(|(tool, action)| contains(safe, *tool) && contains(safe, *action));
+            .map(|(right, x)| (make_l(right, true, x, bar_top), !right))
+            .find(|((tool, action), _)| contains(safe, *tool) && contains(safe, *action));
 
         let inside = if selection.width() >= action_width + inner_pad * 2
             && selection.height() >= tool_height + action_height + inner_pad * 2
@@ -326,7 +314,8 @@ impl Toolbar {
             let shared_x = selection.right - inner_pad;
             let shared_y = selection.bottom - inner_pad - action_height;
             let candidate = make_l(true, true, shared_x, shared_y);
-            (contains(safe, candidate.0) && contains(safe, candidate.1)).then_some(candidate)
+            (contains(safe, candidate.0) && contains(safe, candidate.1))
+                .then_some((candidate, false))
         } else {
             None
         };
@@ -334,68 +323,72 @@ impl Toolbar {
         // A selection as wide as the work area leaves no room for the rail beside it, but often
         // enough above or below: the whole L goes there, its bar next to the selection and its
         // right side as far right as the work area allows.
-        let flush_right = (selection.right + gap + tool_width)
-            .clamp((safe.left + action_width).min(safe.right), safe.right);
+        let after_selection = selection.right + gap + tool_width;
+        let flush_right =
+            after_selection.clamp((safe.left + action_width).min(safe.right), safe.right);
+        let held_left = flush_right == after_selection;
         let flush = [
             (true, selection.top - gap - action_height),
             (false, selection.bottom + gap + action_height),
         ]
         .into_iter()
-        .map(|(rail_on_top, y)| make_l(true, rail_on_top, flush_right, y))
-        .find(|(tool, action)| contains(safe, *tool) && contains(safe, *action));
+        .map(|(rail_on_top, y)| (make_l(true, rail_on_top, flush_right, y), held_left))
+        .find(|((tool, action), _)| contains(safe, *tool) && contains(safe, *action));
 
-        let (tool_bounds, action_bounds) =
+        let ((tool_bounds, action_bounds), opens_right) =
             outside.or(beside).or(flush).or(inside).unwrap_or_else(|| {
                 // Nothing keeps the selection free. Keep the complete L bounded to the selected
                 // monitor's work area rather than leaking onto another monitor.
-                make_l(true, true, safe.right, safe.bottom - action_height)
+                let corner = make_l(true, true, safe.right, safe.bottom - action_height);
+                (corner, false)
             });
 
         let mut buttons = Vec::with_capacity(
-            visible_count as usize
+            rows as usize
+                + MORE_TOOLS.len()
                 + usize::from(show_color)
                 + usize::from(show_thickness)
                 + ACTION_BAR.len(),
         );
-        // The main column stays on the selection's side, so the chevron does not move
-        // sideways when the rail grows a second column; it keeps its row too while the rail
-        // grows upward from a bar below the selection.
-        let rail_centre = tool_bounds.left + tool_bounds.right;
-        let main_on_left = rail_centre >= selection.left + selection.right;
         let column_x = |column: usize| {
-            let offset = column as i32 * (tool_button + scale(2));
-            if main_on_left {
+            let offset = column as i32 * step;
+            if opens_right {
                 tool_bounds.left + pad + offset
             } else {
                 tool_bounds.right - pad - tool_button - offset
             }
         };
-        let mut y = [tool_bounds.bottom - pad - tool_button; 2];
-        for (item, enabled) in tool_items
+        let rail_items = MAIN_TOOLS
+            .map(ToolbarItem::Tool)
             .into_iter()
-            .filter(|(item, _)| expanded || !is_more_tool(*item))
-        {
+            .chain([ToolbarItem::MoreTools])
+            .chain(MORE_TOOLS.map(ToolbarItem::Tool))
+            .chain([ToolbarAction::Undo, ToolbarAction::Redo].map(ToolbarItem::Action));
+        let mut y = [tool_bounds.top + pad; 2];
+        for item in rail_items.filter(|item| expanded || !is_more_tool(*item)) {
+            let is_enabled = match item {
+                ToolbarItem::Action(ToolbarAction::Undo) => can_undo,
+                ToolbarItem::Action(ToolbarAction::Redo) => can_redo,
+                _ => true,
+            };
             let is_checked = matches!(item, ToolbarItem::Tool(tool) if tool == active_tool)
                 || matches!(item, ToolbarItem::MoreTools)
                     && (expanded || is_more_tool(ToolbarItem::Tool(active_tool)));
-            let column = usize::from(two_columns && is_more_tool(item));
+            let column = usize::from(is_more_tool(item));
             let (left, top) = (column_x(column), y[column]);
             buttons.push(ToolbarButton {
                 item,
                 rect: Rect::new(left, top, left + tool_button, top + tool_button),
-                is_enabled: enabled,
+                is_enabled,
                 is_checked,
             });
-            y[column] -= tool_button
-                + scale(2)
-                + if matches!(
-                    item,
-                    ToolbarItem::MoreTools | ToolbarItem::Action(ToolbarAction::Undo)
-                ) {
-                    scale(6)
-                } else {
-                    0
-                };
+            // The gap after the first row is in both columns, which keeps the rows level.
+            let ends_group = matches!(
+                item,
+                ToolbarItem::Tool(ToolKind::Select | ToolKind::ColorPicker)
+                    | ToolbarItem::MoreTools
+            );
+            y[column] += step + if ends_group { group_gap } else { 0 };
         }
         let item_y = action_bounds.top + (action_height - action_button) / 2;
         let mut x = action_bounds.left + pad;
@@ -433,7 +426,12 @@ impl Toolbar {
                 is_enabled: true,
                 is_checked: false,
             });
-            x += action_button + action_gap;
+            x += action_button
+                + if action == ToolbarAction::Upload {
+                    section_gap
+                } else {
+                    action_gap
+                };
         }
         let mut toolbar = Self {
             tool_bounds,
@@ -446,6 +444,7 @@ impl Toolbar {
             active_thickness,
             dpi,
             expanded,
+            opens_right,
             viewport,
             selection: *selection,
             wheel_row: scale(Self::WHEEL_ROW),
@@ -493,6 +492,8 @@ impl Toolbar {
         }
         self.tool_bounds = bounds;
         self.action_bounds = bounds;
+        // Here the tools behind the chevron follow it.
+        self.opens_right = true;
         self.dpi = (cell * 96 / 32).max(24) as u32;
         self.wheel_row = (cell * Self::WHEEL_ROW / 32).max(12);
     }
@@ -500,7 +501,8 @@ impl Toolbar {
     /// Opens the line-width wheel under the thickness button, or above it when the work
     /// area has no room below. A rail at the bar's left end can reach under that button;
     /// the wheel then takes the side that clears the rail, else moves right past it, and
-    /// never covers a rail button. Rows run from thin (top) to thick.
+    /// never covers a rail button. In a grid, where buttons are all around that button, it
+    /// opens beyond the whole grid. Rows run from thin (top) to thick.
     fn add_wheel(&mut self, safe: Rect) {
         let Some(anchor) = self
             .buttons
@@ -514,10 +516,14 @@ impl Toolbar {
         let pad = (4 * self.dpi as i32 / 96).max(1);
         let height = Self::WHEEL_ROWS * row + pad * 2;
         let width = anchor.width().max(row * 2);
-        let below = anchor.bottom + pad;
-        let above = anchor.top - pad - height;
-        // The grid is one panel under the wheel; only a real rail has to stay clear.
         let rail = (self.tool_bounds != self.action_bounds).then_some(self.tool_bounds);
+        let beyond = if rail.is_some() {
+            anchor
+        } else {
+            self.tool_bounds
+        };
+        let below = beyond.bottom + pad;
+        let above = beyond.top - pad - height;
         let past_rail = rail.map_or(anchor.left, |rail| rail.right + pad);
         let bounds_at = |top: i32, left: i32| {
             let left = left.clamp(safe.left, (safe.right - width).max(safe.left));
@@ -537,7 +543,7 @@ impl Toolbar {
                 && rail.is_none_or(|rail| !bounds.intersects(&rail))
         })
         .unwrap_or_else(|| {
-            // A work area shorter than the wheel: keep it in view, above the button.
+            // Not enough room on either side: keep it in view, as high as it goes.
             bounds_at(
                 above.clamp(safe.top, (safe.bottom - height).max(safe.top)),
                 anchor.left,
@@ -779,33 +785,16 @@ impl Toolbar {
                     draw_tool_icon(hdc, button.rect, tool, ink, card, self.dpi)
                 }
                 ToolbarItem::MoreTools => {
-                    icon(
-                        hdc,
-                        button.rect,
-                        if self.expanded { 0xe70d } else { 0xe70e },
-                        scale(16),
-                        ink,
-                        true,
-                    );
+                    // It points to where the second column opens, and back while that is open.
+                    let chevron = if self.expanded != self.opens_right {
+                        0xe76c
+                    } else {
+                        0xe76b
+                    };
+                    icon(hdc, button.rect, chevron, scale(16), ink, true);
                 }
                 ToolbarItem::Action(action) => {
-                    let codepoint = match action {
-                        ToolbarAction::Undo => 0xe7a7,
-                        ToolbarAction::Redo => 0xe7a6,
-                        ToolbarAction::Save => 0xe74e,
-                        ToolbarAction::SaveAs => 0xe792,
-                        ToolbarAction::Copy => 0xe8c8,
-                        ToolbarAction::Upload => 0xe753,
-                        ToolbarAction::UploadOptions => 0xe72e,
-                        ToolbarAction::Pin => 0xe718,
-                        ToolbarAction::CopyText => 0xe8d2,
-                        ToolbarAction::RedactSensitive => 0xe73b,
-                        ToolbarAction::SelectMonitor => 0xe7f4,
-                        ToolbarAction::AllCommands => 0xe712,
-                        ToolbarAction::Settings => 0xe713,
-                        ToolbarAction::Cancel => 0xe711,
-                    };
-                    icon(hdc, button.rect, codepoint, scale(16), ink, true);
+                    draw_action_icon(hdc, button.rect, action, ink, self.dpi)
                 }
             }
         }
@@ -1064,6 +1053,62 @@ fn draw_tool_icon(
     icon(hdc, rect, glyph, unit(16), ink, true);
 }
 
+/// Draws the icon of a command. Copy text has geometry of its own: the letter glyph is the Text
+/// tool's.
+fn draw_action_icon(hdc: HDC, rect: Rect, action: ToolbarAction, ink: COLORREF, dpi: u32) {
+    let glyph = match action {
+        ToolbarAction::CopyText => {
+            draw_copy_text_icon(hdc, rect, ink, dpi);
+            return;
+        }
+        ToolbarAction::Undo => 0xe7a7,
+        ToolbarAction::Redo => 0xe7a6,
+        ToolbarAction::Save => 0xe74e,
+        ToolbarAction::SaveAs => 0xe792,
+        ToolbarAction::Copy => 0xe8c8,
+        ToolbarAction::Upload => 0xe753,
+        ToolbarAction::UploadOptions => 0xe72e,
+        ToolbarAction::Pin => 0xe718,
+        ToolbarAction::RedactSensitive => 0xe73b,
+        ToolbarAction::SelectMonitor => 0xe7f4,
+        ToolbarAction::AllCommands => 0xe712,
+        ToolbarAction::Settings => 0xe713,
+        ToolbarAction::Cancel => 0xe711,
+    };
+    let size = (16 * dpi as i32 / 96).max(1);
+    crate::drawing::icon(hdc, rect, glyph, size, ink, true);
+}
+
+/// The strokes of the Copy text icon, a letter in a viewfinder: the first and the last pixel of
+/// each as (left, top, right, bottom), in 96-DPI pixels from the middle of the button.
+const COPY_TEXT_STROKES: [(i32, i32, i32, i32); 10] = [
+    (-7, -7, -4, -7),
+    (-7, -7, -7, -4),
+    (4, -7, 7, -7),
+    (7, -7, 7, -4),
+    (-7, 7, -4, 7),
+    (-7, 4, -7, 7),
+    (4, 7, 7, 7),
+    (7, 4, 7, 7),
+    (-3, -3, 3, -3),
+    (0, -3, 0, 3),
+];
+
+fn draw_copy_text_icon(hdc: HDC, rect: Rect, ink: COLORREF, dpi: u32) {
+    let at = |value: i32| value * dpi as i32 / 96;
+    let stroke = at(1).max(1);
+    let x = (rect.left + rect.right - stroke) / 2;
+    let y = (rect.top + rect.bottom - stroke) / 2;
+    crate::drawing::with_brush(hdc, ink, || {
+        for (left, top, right, bottom) in COPY_TEXT_STROKES {
+            let (width, height) = (at(right) - at(left) + stroke, at(bottom) - at(top) + stroke);
+            unsafe {
+                let _ = PatBlt(hdc, x + at(left), y + at(top), width, height, PATCOPY);
+            }
+        }
+    });
+}
+
 /// Owns a popup menu handle and destroys it on drop.
 struct MenuGuard(windows::Win32::UI::WindowsAndMessaging::HMENU);
 
@@ -1248,7 +1293,7 @@ mod tests {
         );
         assert!(toolbar.wheel_bounds.is_none());
         assert!(
-            toolbar.action_bounds.width() <= 320,
+            toolbar.action_bounds.width() <= 360,
             "{:?}",
             toolbar.action_bounds
         );
@@ -1512,6 +1557,27 @@ mod tests {
     }
 
     #[test]
+    fn copy_text_has_a_button_beside_copy() {
+        let toolbar = layout(Rect::new(200, 100, 800, 600), Rect::new(0, 0, 1920, 1040));
+        let button = |action: ToolbarAction| {
+            let item = ToolbarItem::Action(action);
+            let button = toolbar.buttons.iter().find(|button| button.item == item);
+            button.expect("the button is always shown")
+        };
+        let copy = button(ToolbarAction::Copy).rect;
+        let copy_text = button(ToolbarAction::CopyText);
+        let rect = copy_text.rect;
+        assert_eq!((rect.left, rect.top), (copy.right + 3, copy.top));
+        assert_eq!((rect.width(), rect.height()), (copy.width(), copy.height()));
+        assert!(copy_text.is_enabled && !copy_text.is_checked);
+        assert_eq!(
+            toolbar.hit_test(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)),
+            Some(ToolbarItem::Action(ToolbarAction::CopyText))
+        );
+        assert_eq!(shortcut(copy_text.item), Some("Ctrl+Shift+C"));
+    }
+
+    #[test]
     fn tiny_selection_fallback_is_complete_and_monitor_bounded() {
         let viewport = Rect::new(1920, 40, 3200, 900);
         let toolbar = layout(Rect::new(2500, 400, 2510, 410), viewport);
@@ -1598,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn ellipse_and_line_sit_behind_the_chevron_next_to_the_other_shapes() {
+    fn every_tool_behind_the_chevron_sits_level_with_its_relative() {
         let selection = Rect::new(200, 100, 800, 600);
         let viewport = Rect::new(0, 0, 1920, 1040);
         let build = |active: ToolKind, expanded: bool| {
@@ -1627,7 +1693,7 @@ mod tests {
         };
         let collapsed = build(ToolKind::Rectangle, false);
         let expanded = build(ToolKind::Rectangle, true);
-        for tool in [ToolKind::Ellipse, ToolKind::Line] {
+        for tool in MORE_TOOLS {
             assert!(button(&collapsed, tool).is_none(), "{tool:?}");
             let shown = button(&expanded, tool).expect("shown when expanded");
             assert_eq!(
@@ -1638,19 +1704,26 @@ mod tests {
                 Some(ToolbarItem::Tool(tool))
             );
         }
-        // The collapsed rail is as wide as ever; the shapes follow "more" upwards.
-        assert_eq!(collapsed.tool_bounds.width(), expanded.tool_bounds.width());
-        let top_of = |tool: ToolKind| button(&expanded, tool).unwrap().rect.top;
-        let more = expanded
-            .buttons
-            .iter()
-            .find(|button| button.item == ToolbarItem::MoreTools)
-            .unwrap()
-            .rect
-            .top;
-        assert!(more > top_of(ToolKind::Ellipse));
-        assert!(top_of(ToolKind::Ellipse) > top_of(ToolKind::Line));
-        assert!(top_of(ToolKind::Line) > top_of(ToolKind::Highlight));
+        // The second column is a button and its 2 px gap wide.
+        assert_eq!(
+            expanded.tool_bounds.width(),
+            collapsed.tool_bounds.width() + 34
+        );
+        let relatives = [
+            (ToolKind::Select, ToolKind::ColorPicker),
+            (ToolKind::Rectangle, ToolKind::Ellipse),
+            (ToolKind::Arrow, ToolKind::Line),
+            (ToolKind::Pen, ToolKind::Highlight),
+            (ToolKind::Text, ToolKind::Step),
+            (ToolKind::Blur, ToolKind::Redact),
+        ];
+        assert_eq!(relatives.map(|(main, _)| main), MAIN_TOOLS);
+        assert_eq!(relatives.map(|(_, more)| more), MORE_TOOLS);
+        for (main, more) in relatives {
+            assert!(button(&collapsed, main).is_some(), "{main:?}");
+            let top_of = |tool: ToolKind| button(&expanded, tool).unwrap().rect.top;
+            assert_eq!(top_of(main), top_of(more), "{main:?} and {more:?}");
+        }
 
         // An active hidden shape lights the chevron; once shown it is checked itself.
         let lit = |toolbar: &Toolbar| {
@@ -1733,14 +1806,17 @@ mod tests {
 
         // Every overflow tool, the picker included, adds a rail button and none an action
         // bar button.
-        let more = MORE_TOOLS.len() as i32;
         assert_eq!(
             expanded.buttons.len(),
             collapsed.buttons.len() + MORE_TOOLS.len()
         );
         assert_eq!(
-            expanded.tool_bounds.height() - collapsed.tool_bounds.height(),
-            more * (Toolbar::TOOL_BUTTON + 2)
+            expanded.tool_bounds.height(),
+            collapsed.tool_bounds.height()
+        );
+        assert_eq!(
+            expanded.tool_bounds.width() - collapsed.tool_bounds.width(),
+            Toolbar::TOOL_BUTTON + 2
         );
         assert_eq!(
             expanded.action_bounds.width(),

@@ -312,7 +312,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         !tb.buttons
             .iter()
-            .any(|button| button.item == ToolbarItem::Tool(ToolKind::Blur))
+            .any(|button| button.item == ToolbarItem::Tool(ToolKind::Redact))
     );
     assert!(tb.tool_bounds.left >= 0);
     assert!(tb.tool_bounds.bottom <= capture.height);
@@ -344,7 +344,7 @@ pub fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
         Some(ToolbarItem::Action(ToolbarAction::Copy))
     );
     println!(
-        "  - Toolbar layout: coherent bottom-up L, {} controls aligned.",
+        "  - Toolbar layout: coherent L, {} controls aligned.",
         tb.buttons.len()
     );
     println!("  -> PASSED");

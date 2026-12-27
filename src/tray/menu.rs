@@ -21,6 +21,7 @@ const COPY_LAST_LINK: usize = 110;
 const RETRY_UPLOAD: usize = 111;
 const FOCUS_PIN: usize = 112;
 const CLOSE_PINS: usize = 113;
+const CAPTURE_DELAYED: usize = 114;
 const EXIT: usize = 200;
 
 /// What the user picked. The menu runs none of it: while it is open it holds captures and further
@@ -88,13 +89,7 @@ fn append(menu: HMENU, id: usize, text: &str, flags: MENU_ITEM_FLAGS) -> Result<
     unsafe { AppendMenuW(menu, flags, id, PCWSTR(label.as_ptr())) }
 }
 
-pub(super) fn show(
-    owner: HWND,
-    point: POINT,
-    recent: Vec<PathBuf>,
-    hotkey: &str,
-) -> Result<Option<Choice>> {
-    let _suspension = crate::hotkey::OverlayInputSuspension::new();
+fn build(recent: &[PathBuf], hotkey: &str) -> Result<PopupMenu> {
     let menu = PopupMenu(unsafe { CreatePopupMenu()? });
     let capture = if hotkey.is_empty() {
         crate::i18n::t("&Take screenshot").to_owned()
@@ -104,6 +99,12 @@ pub(super) fn show(
     append(menu.0, CAPTURE, &capture, MF_STRING)?;
     // Left-clicking the icon captures, so the menu marks that item as default (bold).
     unsafe { SetMenuDefaultItem(menu.0, CAPTURE as u32, 0)? };
+    append(
+        menu.0,
+        CAPTURE_DELAYED,
+        crate::i18n::t("Take screenshot in 3 seconds"),
+        MF_STRING,
+    )?;
     append(
         menu.0,
         CAPTURE_LAST_REGION,
@@ -159,7 +160,17 @@ pub(super) fn show(
     }
     unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())? };
     append(menu.0, EXIT, crate::i18n::t("&Quit isolmaSS"), MF_STRING)?;
+    Ok(menu)
+}
 
+pub(super) fn show(
+    owner: HWND,
+    point: POINT,
+    recent: Vec<PathBuf>,
+    hotkey: &str,
+) -> Result<Option<Choice>> {
+    let _suspension = crate::hotkey::OverlayInputSuspension::new();
+    let menu = build(&recent, hotkey)?;
     unsafe {
         let _ = SetForegroundWindow(owner);
     }
@@ -191,6 +202,7 @@ fn choice_of(selected: usize, recent: &[PathBuf]) -> Option<Choice> {
         CLOSE_PINS => return Some(Choice::ClosePins),
         CAPTURE => TrayCommand::Capture(Instant::now()),
         CAPTURE_LAST_REGION => TrayCommand::CaptureLastRegion(Instant::now()),
+        CAPTURE_DELAYED => TrayCommand::CaptureDelayed(Instant::now()),
         SETTINGS => TrayCommand::Settings,
         OPEN_FOLDER => TrayCommand::OpenFolder,
         CHECK_UPDATES => TrayCommand::CheckUpdates,
@@ -207,6 +219,42 @@ fn choice_of(selected: usize, recent: &[PathBuf]) -> Option<Choice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{LanguagePreference, set_preference};
+    use crate::settings::test_env::lock;
+    use crate::tray::CAPTURE_DELAY_MS;
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemID, GetMenuStringW, MF_BYPOSITION};
+
+    #[test]
+    fn the_capture_in_three_seconds_comes_right_after_take_screenshot() {
+        let _language = lock(&crate::i18n::TEST_LANGUAGE_LOCK);
+        let first_two = |language| {
+            set_preference(language);
+            let menu = build(&[], "PrintScreen").expect("a menu");
+            let ids = [0, 1].map(|position| unsafe { GetMenuItemID(menu.0, position) } as usize);
+            let mut label = [0u16; 64];
+            let length = unsafe { GetMenuStringW(menu.0, 1, Some(&mut label), MF_BYPOSITION) };
+            (ids, String::from_utf16_lossy(&label[..length as usize]))
+        };
+        let english = first_two(LanguagePreference::English);
+        let turkish = first_two(LanguagePreference::Turkish);
+        set_preference(LanguagePreference::System);
+        let ids = [CAPTURE, CAPTURE_DELAYED];
+        assert_eq!(english, (ids, "Take screenshot in 3 seconds".to_owned()));
+        assert_eq!(
+            turkish,
+            (ids, "3 saniye sonra ekran görüntüsü al".to_owned())
+        );
+        assert_eq!(CAPTURE_DELAY_MS, 3_000, "as long as the label says");
+
+        let picked = choice_of(CAPTURE_DELAYED, &[]);
+        assert!(
+            matches!(
+                picked,
+                Some(Choice::Command(TrayCommand::CaptureDelayed(_)))
+            ),
+            "{picked:?}"
+        );
+    }
 
     #[test]
     fn a_picked_item_is_handed_over_and_not_run_by_the_menu() {

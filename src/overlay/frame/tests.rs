@@ -5,7 +5,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT;
 
 const WIDTH: i32 = 800;
 const HEIGHT: i32 = 700;
-/// Leaves room for the toolbar beside it in every scale.
+/// The toolbar has a place that covers nothing of it in every scale.
 const REGION: Rect = Rect::new(220, 80, 560, 330);
 const RED: [u8; 4] = [49, 49, 224, 255];
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -319,6 +319,13 @@ fn the_toolbar_notices_and_the_magnifier_leave_nothing_behind() {
     for at in [(320, 200), (327, 203), (125, 5), (759, 479), (520, 90)] {
         twins.move_to(at);
     }
+    // As Settings, opened from the editor, changes it. Off is the usual zoom for the picker.
+    for zoom in [4, 12, 0] {
+        let drawn = twins.edit(&format!("zoom {zoom}"), |state, _| {
+            state.settings.magnifier_zoom = zoom;
+        });
+        assert!(!drawn.is_empty(), "the magnifier changes to {zoom}");
+    }
     twins.edit("the picker ends", |state, hwnd| state.step_back(hwnd));
     twins.edit("the session ends", |state, hwnd| {
         state.discard_session();
@@ -429,10 +436,15 @@ fn a_long_random_session_never_shows_a_stale_pixel() {
 
 #[test]
 fn small_changes_draw_a_small_area() {
-    let mut twins = Twins::new(session);
+    // Wide enough for a frame that is away from the toolbar, whose area is the box around the
+    // rail and the bar, and from the readout: they would be drawn again with it.
+    let mut twins = Twins::new(|| {
+        let mut state = editor();
+        state.set_selection_active(Rect::new(60, 80, 560, 330));
+        state
+    });
     twins.tool(ToolKind::Rectangle);
-    // Away from the toolbar and the readout, which would be drawn again with it.
-    twins.drag((232, 110), (262, 150));
+    twins.drag((72, 110), (102, 150));
     twins.drag((420, 250), (480, 300));
     assert!(twins.edit("nothing", |_, _| {}).is_empty());
 
@@ -453,7 +465,7 @@ fn small_changes_draw_a_small_area() {
 
     twins.move_to((370, 200));
     twins.key(TAB, 0);
-    let near = Rect::new(232, 110, 262, 150).inflate(24, 24);
+    let near = Rect::new(72, 110, 102, 150).inflate(24, 24);
     let drawn = twins.key(RIGHT, 0);
     assert_eq!(drawn.union(&near), near, "only the frame: {drawn:?}");
 }
@@ -742,6 +754,19 @@ fn moving_the_region_keeps_the_readout() {
     twins.move_to((360, 100));
     assert!(chrome_is_shown(&twins.partial));
     twins.release((360, 100));
+}
+
+#[test]
+fn the_readout_goes_with_the_room_for_it_and_leaves_nothing_behind() {
+    let mut twins = Twins::new(with_notice);
+    assert!(twins.partial.hud_rect.is_some());
+    for (region, shown) in [(Rect::new(0, 0, WIDTH, HEIGHT), false), (REGION, true)] {
+        twins.edit("another region", |state, _| {
+            state.committed_selection = Some(region);
+        });
+        assert_eq!(twins.partial.hud_rect.is_some(), shown, "{region:?}");
+        assert!(twins.partial.notice_rect.is_some(), "{region:?}");
+    }
 }
 
 #[test]

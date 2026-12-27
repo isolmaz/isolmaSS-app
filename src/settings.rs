@@ -32,6 +32,8 @@ fn default_jpeg_quality() -> u8 {
     90
 }
 
+pub(crate) const DEFAULT_MAGNIFIER_ZOOM: u8 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SaveFormat {
@@ -69,8 +71,9 @@ pub struct Settings {
     /// Copy in the editor also saves the screenshot, so that it is among the recent captures.
     #[serde(default)]
     pub save_copies: bool,
-    #[serde(default)]
-    pub capture_delay_ms: u32,
+    /// How many times the magnifier enlarges the pixels: 4, 8 or 12, and 0 while it is off. Older
+    /// files without the key mean the default.
+    pub magnifier_zoom: u8,
     #[serde(default)]
     pub save_format: SaveFormat,
     #[serde(default = "default_jpeg_quality")]
@@ -119,7 +122,7 @@ impl Default for Settings {
             start_with_windows: false,
             notify_after_save: true,
             save_copies: false,
-            capture_delay_ms: 0,
+            magnifier_zoom: DEFAULT_MAGNIFIER_ZOOM,
             save_format: SaveFormat::Png,
             jpeg_quality: default_jpeg_quality(),
             check_updates_automatically: true,
@@ -343,8 +346,8 @@ impl Settings {
             Some(crate::i18n::t(
                 "The line width must be between 1 and 64 pixels.",
             ))
-        } else if self.capture_delay_ms > 5_000 {
-            Some(crate::i18n::t("The delay must not exceed 5 seconds."))
+        } else if !matches!(self.magnifier_zoom, 0 | 4 | 8 | 12) {
+            Some(crate::i18n::t("The magnifier must be off, 4×, 8× or 12×."))
         } else if !(1..=100).contains(&self.jpeg_quality) {
             Some(crate::i18n::t(
                 "The JPEG quality must be between 1 and 100.",
@@ -480,8 +483,7 @@ impl Settings {
     }
 
     /// A Cloudflare connection change merges into the latest on-disk preferences under
-    /// the settings lock, so edits still pending in an open Settings window never reach
-    /// the file.
+    /// the settings lock.
     pub fn save_cloud_url(url: Option<String>) -> std::io::Result<()> {
         let _lock = crate::instance::SettingsLock::acquire()?;
         let path = Self::config_path().ok_or_else(no_config_path)?;
@@ -604,6 +606,7 @@ mod tests {
         assert_eq!(loaded.default_thickness, 11);
         assert_eq!(loaded.theme_preference, ThemePreference::System);
         assert_eq!(loaded.skipped_update_version, None);
+        assert_eq!(loaded.magnifier_zoom, 8);
         assert!(loaded.enable_window_snap && loaded.close_after_action);
         loaded.validate().expect("migrated settings remain usable");
     }
@@ -742,7 +745,7 @@ mod tests {
             start_with_windows: true,
             notify_after_save: false,
             save_copies: true,
-            capture_delay_ms: 250,
+            magnifier_zoom: 12,
             save_format: SaveFormat::Jpeg,
             jpeg_quality: 60,
             check_updates_automatically: false,
@@ -786,6 +789,18 @@ mod tests {
         assert!(!loaded.save_copies);
         assert_eq!(loaded.save_format, SaveFormat::Png);
         assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
+    fn the_magnifier_is_off_or_has_one_of_three_zooms() {
+        let mut settings = Settings::default();
+        let accepted: Vec<u8> = (0..=u8::MAX)
+            .filter(|&zoom| {
+                settings.magnifier_zoom = zoom;
+                settings.validate().is_ok()
+            })
+            .collect();
+        assert_eq!(accepted, [0, 4, 8, 12]);
     }
 
     #[test]
@@ -960,7 +975,7 @@ mod tests {
             ("close_after_action", serde_json::json!("ask")),
             // Out of range or damaged by hand.
             ("default_thickness", serde_json::json!(1000)),
-            ("capture_delay_ms", serde_json::json!(6000)),
+            ("magnifier_zoom", serde_json::json!(5)),
             ("jpeg_quality", serde_json::json!(0)),
             ("save_directory", serde_json::json!("shots")),
             ("hotkey", serde_json::json!({ "vk": 1 })),
@@ -977,6 +992,31 @@ mod tests {
             names(sandbox.settings_file().parent().unwrap()),
             ["settings.json"],
             "no backup is needed"
+        );
+    }
+
+    #[test]
+    fn a_file_with_the_capture_delay_of_older_versions_loads_without_a_loss() {
+        let sandbox = Sandbox::new("settings_old_delay");
+        let stored = custom_settings(&sandbox);
+        // Older versions refused more than 5000.
+        for delay in [0, 3000, 6000] {
+            let old = [("capture_delay_ms", serde_json::json!(delay))];
+            store_with(&sandbox, &stored, &old);
+            let (mut loaded, warning) = Settings::load_with_warning().expect("an old file");
+            assert_eq!(warning, None, "{delay}");
+            let expected = to_fields(&stored).unwrap();
+            assert_eq!(to_fields(&loaded).unwrap(), expected, "{delay}");
+
+            loaded.save_merged().expect("save");
+            let (saved, warning) = Settings::load_with_warning().expect("the saved file");
+            assert_eq!(warning, None, "{delay}");
+            assert_eq!(to_fields(&saved).unwrap(), expected, "{delay}");
+        }
+        assert_eq!(
+            names(sandbox.settings_file().parent().unwrap()),
+            ["settings.json"],
+            "nothing was reset"
         );
     }
 
@@ -1251,7 +1291,7 @@ mod tests {
         };
         in_use.save().unwrap();
 
-        // Connected from Settings, which is then cancelled: the copy in use follows the file.
+        // Connected from Settings without another change: the copy in use follows the file.
         Settings::save_cloud_url(Some(first.clone())).unwrap();
         in_use.adopt_stored_elsewhere().expect("follow the file");
         assert_eq!(in_use.cloud_url, Some(first.clone()));
@@ -1438,7 +1478,7 @@ mod tests {
         let broken: [(&str, Damage); 13] = [
             ("line width", |s| s.default_thickness = 0),
             ("line width", |s| s.default_thickness = 65),
-            ("delay", |s| s.capture_delay_ms = 5_001),
+            ("magnifier", |s| s.magnifier_zoom = 5),
             ("JPEG quality", |s| s.jpeg_quality = 0),
             ("JPEG quality", |s| s.jpeg_quality = 101),
             ("screenshots folder", |s| {

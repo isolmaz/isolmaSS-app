@@ -275,8 +275,7 @@ const MENU_COMMANDS: &[(ToolbarAction, ToolbarAction)] = &[
     (ToolbarAction::Save, ToolbarAction::SaveAs),
     (ToolbarAction::Upload, ToolbarAction::UploadOptions),
     (ToolbarAction::UploadOptions, ToolbarAction::Pin),
-    (ToolbarAction::Pin, ToolbarAction::CopyText),
-    (ToolbarAction::CopyText, ToolbarAction::RedactSensitive),
+    (ToolbarAction::Pin, ToolbarAction::RedactSensitive),
     (ToolbarAction::RedactSensitive, ToolbarAction::SelectMonitor),
 ];
 
@@ -309,61 +308,60 @@ fn object_grip_radius(dpi: u32) -> i32 {
     4 * dpi as i32 / 96
 }
 
-fn selection_grip_boxes(selection: &Rect, half: i32) -> [Rect; 8] {
-    let middle_x = selection.left + selection.width() / 2;
-    let middle_y = selection.top + selection.height() / 2;
-    [
-        (selection.left, selection.top),
-        (selection.right, selection.top),
-        (selection.left, selection.bottom),
-        (selection.right, selection.bottom),
-        (middle_x, selection.top),
-        (selection.right, middle_y),
-        (middle_x, selection.bottom),
-        (selection.left, middle_y),
-    ]
-    .map(|(x, y)| Rect::new(x - half, y - half, x + half, y + half))
-}
-
-/// Places the "W × H px" readout: above the selection, else below it, else inside its
-/// top-left corner past the grip. The first candidate that fits the viewport and clears
-/// every obstacle (toolbar panels) and selection grip wins; the inside one is the fallback.
-fn place_capture_hud(selection: Rect, viewport: Rect, dpi: u32, obstacles: &[Rect]) -> Rect {
+/// Places the "W × H px" readout outside `selection`, where it covers nothing of the image. The
+/// first place in a fixed order wins that fits `viewport` and clears every obstacle (the toolbar
+/// panels, the width wheel): above and then below the selection, flush with its left and then its
+/// right edge; past an obstacle along its lower and then its upper edge; beside it, level with
+/// its top and then its bottom; past an obstacle, beyond the end of the edge. `None` without such
+/// a place, as for a selection that fills the work area.
+fn place_capture_hud(
+    selection: Rect,
+    viewport: Rect,
+    dpi: u32,
+    obstacles: &[Rect],
+) -> Option<Rect> {
     let scale = |value: i32| (value * dpi as i32 / 96).max(1);
     let width = scale(136).min(viewport.width().max(1));
     let height = scale(28);
-    let grip = selection_handle_size(dpi);
-    let frame = Rect::selection_frame_thickness(dpi);
-    let gap = frame + grip / 2 + scale(4);
+    let air = scale(8);
+    // Clears the frame around the selection and the grips on it.
+    let gap = Rect::selection_frame_thickness(dpi) + selection_handle_size(dpi) / 2 + scale(4);
+    let (above, below) = (selection.top - gap - height, selection.bottom + gap);
     let max_x = (viewport.right - width).max(viewport.left);
-    let x = selection.left.clamp(viewport.left, max_x);
-    let above = Rect::new(
-        x,
-        selection.top - gap - height,
-        x + width,
-        selection.top - gap,
-    );
-    let below = Rect::new(
-        x,
-        selection.bottom + gap,
-        x + width,
-        selection.bottom + gap + height,
-    );
-    let inside_x = (selection.left + scale(8) + grip).clamp(viewport.left, max_x);
-    let inside_y = (selection.top + scale(8) + grip)
-        .clamp(viewport.top, (viewport.bottom - height).max(viewport.top));
-    let inside = Rect::new(inside_x, inside_y, inside_x + width, inside_y + height);
-    let grips = selection_grip_boxes(&selection.selection_frame(dpi), grip / 2 + scale(1));
-    [above, below, inside]
+    let max_y = (viewport.bottom - height).max(viewport.top);
+    let flush = [above, below].into_iter().flat_map(|y| {
+        [selection.left, selection.right - width].map(|x| (x.clamp(viewport.left, max_x), y))
+    });
+    let past_obstacles = [below, above].into_iter().flat_map(|y| {
+        let shown = obstacles.iter().filter(|obstacle| !obstacle.is_empty());
+        shown.flat_map(move |panel| [(panel.left - air - width, y), (panel.right + air, y)])
+    });
+    let along_the_edge = past_obstacles
+        .clone()
+        .filter(|&(x, _)| x < selection.right && x + width > selection.left);
+    let beside = [selection.top, selection.bottom - height]
         .into_iter()
-        .filter(|rect| rect.top >= viewport.top && rect.bottom <= viewport.bottom)
-        .find(|rect| {
-            !obstacles
-                .iter()
-                .chain(&grips)
-                .any(|blocked| rects_intersect(rect, blocked))
+        .flat_map(|y| {
+            let y = y.clamp(viewport.top, max_y);
+            [
+                (selection.left - gap - width, y),
+                (selection.right + gap, y),
+            ]
+        });
+    flush
+        .chain(along_the_edge)
+        .chain(beside)
+        .chain(past_obstacles)
+        .map(|(x, y)| Rect::new(x, y, x + width, y + height))
+        .find(|place| {
+            place.left >= viewport.left
+                && place.top >= viewport.top
+                && place.right <= viewport.right
+                && place.bottom <= viewport.bottom
+                && !obstacles
+                    .iter()
+                    .any(|blocked| rects_intersect(place, blocked))
         })
-        .unwrap_or(inside)
 }
 
 /// Places the transient notice of `size` beside the action bar `bar`, `gap` away from it:
@@ -951,7 +949,8 @@ pub struct OverlayState {
     last_down_mode: Option<OverlayMode>,
 
     toolbar: Option<Toolbar>,
-    /// Size readout placed after the toolbar layout of the latest frame.
+    /// Size readout placed after the toolbar layout of the latest frame; `None` without a target
+    /// or without room outside it.
     hud_rect: Option<Rect>,
     tools_expanded: bool,
     /// The tool the colour picker interrupted; `Some` exactly while the picker is active.
@@ -2817,7 +2816,7 @@ mod tests {
         let selection = Rect::new(400, 300, 1000, 700);
         assert_eq!(
             place_capture_hud(selection, VIEWPORT, 96, &[]),
-            Rect::new(400, 262, 536, 290)
+            Some(Rect::new(400, 262, 536, 290))
         );
     }
 
@@ -2826,45 +2825,211 @@ mod tests {
         let selection = Rect::new(200, 0, 900, 400);
         assert_eq!(
             place_capture_hud(selection, VIEWPORT, 96, &[]),
-            Rect::new(200, 410, 336, 438)
+            Some(Rect::new(200, 410, 336, 438))
         );
     }
 
     #[test]
-    fn hud_moves_below_when_the_action_bar_sits_above() {
+    fn hud_takes_the_right_end_or_goes_below_when_the_action_bar_sits_above() {
         let selection = Rect::new(400, 300, 1000, 700);
-        let action_bar = Rect::new(348, 250, 632, 292);
+        let over_the_left_end = Rect::new(348, 250, 632, 292);
         assert_eq!(
-            place_capture_hud(selection, VIEWPORT, 96, &[action_bar]),
-            Rect::new(400, 710, 536, 738)
+            place_capture_hud(selection, VIEWPORT, 96, &[over_the_left_end]),
+            Some(Rect::new(864, 262, 1000, 290))
+        );
+        let over_both_ends = Rect::new(348, 250, 1052, 292);
+        assert_eq!(
+            place_capture_hud(selection, VIEWPORT, 96, &[over_both_ends]),
+            Some(Rect::new(400, 710, 536, 738))
         );
     }
 
     #[test]
-    fn hud_sits_inside_past_the_corner_grip_for_a_full_screen_selection() {
-        let hud = place_capture_hud(VIEWPORT, VIEWPORT, 96, &[]);
-        assert_eq!(hud, Rect::new(16, 16, 152, 44));
-        let grips = selection_grip_boxes(&VIEWPORT.selection_frame(96), 4);
-        assert!(grips.iter().all(|grip| !rects_intersect(&hud, grip)));
-    }
-
-    #[test]
-    fn hud_falls_back_inside_when_every_outside_spot_is_blocked() {
+    fn hud_goes_beside_when_everything_above_and_below_is_blocked() {
         let selection = Rect::new(400, 300, 1000, 700);
         let above = Rect::new(0, 200, 1920, 300);
         let below = Rect::new(0, 690, 1920, 800);
         assert_eq!(
             place_capture_hud(selection, VIEWPORT, 96, &[above, below]),
-            Rect::new(416, 316, 552, 344)
+            Some(Rect::new(254, 300, 390, 328))
         );
     }
 
     #[test]
     fn hud_scales_with_dpi() {
         let selection = Rect::new(400, 300, 1000, 700);
-        let hud = place_capture_hud(selection, VIEWPORT, 192, &[]);
-        assert_eq!((hud.width(), hud.height()), (272, 56));
-        assert!(hud.bottom <= selection.top);
+        assert_eq!(
+            place_capture_hud(selection, VIEWPORT, 192, &[]),
+            Some(Rect::new(400, 224, 672, 280))
+        );
+    }
+
+    /// What the readout has to clear: the panels of the real toolbar for `selection`.
+    fn toolbar_panels(
+        selection: Rect,
+        viewport: Rect,
+        dpi: u32,
+        expanded: bool,
+        wheel_open: bool,
+    ) -> [Rect; 3] {
+        let toolbar = Toolbar::layout(
+            &selection,
+            viewport,
+            ToolKind::Rectangle,
+            [49, 49, 224, 255],
+            4,
+            expanded,
+            true,
+            true,
+            wheel_open,
+            true,
+            true,
+            dpi,
+            None,
+        );
+        [
+            toolbar.tool_bounds,
+            toolbar.action_bounds,
+            toolbar.wheel_bounds.unwrap_or_default(),
+        ]
+    }
+
+    /// The readout beside the closed toolbar, in `VIEWPORT` at 96 DPI.
+    fn hud_with_toolbar(selection: Rect) -> Option<Rect> {
+        let panels = toolbar_panels(selection, VIEWPORT, 96, false, false);
+        place_capture_hud(selection, VIEWPORT, 96, &panels)
+    }
+
+    #[test]
+    fn hud_clears_the_bar_below_a_selection_at_the_top_edge() {
+        // The bar is under the left end of the edge, the right one is free.
+        assert_eq!(
+            hud_with_toolbar(Rect::new(1000, 0, 1900, 500)),
+            Some(Rect::new(1764, 510, 1900, 538))
+        );
+        // It reaches under both ends: the readout goes past it, to the right and to the left.
+        assert_eq!(
+            hud_with_toolbar(Rect::new(1465, 0, 1895, 500)),
+            Some(Rect::new(1780, 510, 1916, 538))
+        );
+        assert_eq!(
+            hud_with_toolbar(Rect::new(150, 0, 500, 500)),
+            Some(Rect::new(49, 510, 185, 538))
+        );
+    }
+
+    #[test]
+    fn hud_sits_beside_a_selection_of_full_height() {
+        assert_eq!(
+            hud_with_toolbar(Rect::new(960, 0, 1920, 1040)),
+            Some(Rect::new(814, 0, 950, 28))
+        );
+        assert_eq!(
+            hud_with_toolbar(Rect::new(0, 0, 960, 1040)),
+            Some(Rect::new(970, 0, 1106, 28))
+        );
+    }
+
+    #[test]
+    fn hud_sits_beside_a_selection_that_leaves_too_little_above_below_and_on_the_left() {
+        assert_eq!(
+            hud_with_toolbar(Rect::new(100, 30, 700, 1010)),
+            Some(Rect::new(710, 30, 846, 58))
+        );
+    }
+
+    #[test]
+    fn hud_sits_above_or_below_a_selection_of_full_width() {
+        assert_eq!(
+            hud_with_toolbar(Rect::new(0, 300, 1920, 700)),
+            Some(Rect::new(0, 262, 136, 290))
+        );
+        assert_eq!(
+            hud_with_toolbar(Rect::new(0, 0, 1920, 400)),
+            Some(Rect::new(0, 410, 136, 438))
+        );
+    }
+
+    #[test]
+    fn hud_goes_past_the_end_of_an_edge_that_the_bar_covers() {
+        // The bar of a tiny selection in the corner is in the way below it and beside it.
+        assert_eq!(
+            hud_with_toolbar(Rect::new(0, 0, 12, 12)),
+            Some(Rect::new(375, 22, 511, 50))
+        );
+    }
+
+    #[test]
+    fn hud_is_left_out_when_the_selection_fills_the_work_area() {
+        assert_eq!(hud_with_toolbar(VIEWPORT), None);
+        // The whole monitor, with the taskbar.
+        assert_eq!(hud_with_toolbar(Rect::new(0, 0, 1920, 1080)), None);
+    }
+
+    fn assert_hud_is_clear(
+        selection: Rect,
+        viewport: Rect,
+        dpi: u32,
+        (expanded, wheel_open): (bool, bool),
+    ) {
+        let panels = toolbar_panels(selection, viewport, dpi, expanded, wheel_open);
+        let what = (selection, viewport, dpi, expanded, wheel_open);
+        // The selection with its frame and the grips on that.
+        let grip = selection_handle_size(dpi) / 2;
+        let framed = selection.selection_frame(dpi).inflate(grip, grip);
+        let Some(hud) = place_capture_hud(selection, viewport, dpi, &panels) else {
+            // It needs its size and 4 px of air on some side. A grid can cover such a side.
+            let scale = |value: i32| value * dpi as i32 / 96;
+            let (width, height) = (scale(136) + scale(4), scale(28) + scale(4));
+            let has_room = framed.left - viewport.left >= width
+                || viewport.right - framed.right >= width
+                || framed.top - viewport.top >= height
+                || viewport.bottom - framed.bottom >= height;
+            assert!(!has_room || panels[0] == panels[1], "{what:?}");
+            return;
+        };
+        assert_eq!(viewport.union(&hud), viewport, "{what:?}: {hud:?}");
+        assert!(!rects_intersect(&hud, &framed), "{what:?}: {hud:?}");
+        for panel in panels {
+            assert!(!rects_intersect(&hud, &panel), "{what:?}: {hud:?}");
+        }
+    }
+
+    #[test]
+    fn hud_is_never_on_the_selection_or_the_toolbar() {
+        // The two ends of a selection on one axis: every pair of places near to and far from
+        // the edges of the work area.
+        let spans = |low: i32, high: i32| -> Vec<(i32, i32)> {
+            let middle = (low + high) / 2;
+            let near_low = [low, low + 12, low + 60, low + 160];
+            let near_high = [high - 160, high - 60, high - 12, high];
+            let ends: Vec<i32> = near_low
+                .into_iter()
+                .chain([middle])
+                .chain(near_high)
+                .collect();
+            ends.iter()
+                .flat_map(|&start| ends.iter().map(move |&end| (start, end)))
+                .filter(|(start, end)| start < end)
+                .collect()
+        };
+        for viewport in [
+            VIEWPORT,
+            Rect::new(0, 0, 1366, 728),
+            Rect::new(-1280, 40, 0, 760),
+        ] {
+            let rows = spans(viewport.top, viewport.bottom);
+            for (left, right) in spans(viewport.left, viewport.right) {
+                for &(top, bottom) in &rows {
+                    let selection = Rect::new(left, top, right, bottom);
+                    for dpi in [96, 144, 192] {
+                        for state in [(false, false), (true, false), (false, true)] {
+                            assert_hud_is_clear(selection, viewport, dpi, state);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,12 +1,12 @@
 //! Keyboard focus of the dialogs built from plain child controls. Windows takes the focus away from
 //! a control that is disabled, so that no key reaches the dialog, and gives it to the bare window
 //! on activation, where typed text reaches nothing.
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_SETDONTCLICK, BS_AUTORADIOBUTTON, BS_RADIOBUTTON, BS_TYPEMASK, GW_CHILD, GW_HWNDNEXT,
-    GWL_STYLE, GetPropW, GetWindow, GetWindowLongW, IsChild, RemovePropW, SendMessageW, SetPropW,
-    SetWindowLongW, WINDOW_STYLE, WS_DISABLED, WS_TABSTOP, WS_VISIBLE,
+    BS_AUTORADIOBUTTON, BS_RADIOBUTTON, BS_TYPEMASK, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetPropW,
+    GetWindow, GetWindowLongW, IsChild, RemovePropW, SetPropW, WINDOW_STYLE, WS_DISABLED,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -40,9 +40,10 @@ fn acts_on_space(control: HWND) -> bool {
 }
 
 /// Where the focus goes when `lost`, the control that had it, cannot keep it: the first other tab
-/// stop on which a key that is pressed twice changes nothing. That is the selected tab in Settings
-/// and in the tabbed Cloudflare window. While the guided setup works, only its Cancel button may be
-/// left; then the window itself takes the focus, where Tab and Esc still work.
+/// stop on which a key that is pressed twice changes nothing. That is the first combo box in
+/// Settings and the selected tab in the tabbed Cloudflare window. While the guided setup works, only
+/// its Cancel button may be left; then the window itself takes the focus, where Tab and Esc still
+/// work.
 fn resting_place(window: HWND, lost: HWND) -> HWND {
     tab_stops(window)
         .find(|stop| *stop != lost && !acts_on_space(*stop))
@@ -95,31 +96,11 @@ pub fn forget(window: HWND) {
     let _ = unsafe { RemovePropW(window, LAST_FOCUS) };
 }
 
-/// Windows lets Tab reach a group of radio buttons only through the checked one. While none is
-/// checked, the `first` button of the group takes that role, and the focus alone does not choose it.
-pub fn keep_radio_group_reachable(first: HWND, any_checked: bool) {
-    unsafe {
-        SendMessageW(
-            first,
-            BM_SETDONTCLICK,
-            WPARAM(usize::from(!any_checked)),
-            LPARAM(0),
-        );
-        if !any_checked {
-            let reachable = style(first) | WS_TABSTOP;
-            SetWindowLongW(first, GWL_STYLE, reachable.0 as i32);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::test_dialog::TestDialog;
-    use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BM_SETCHECK, BN_CLICKED, SW_HIDE, ShowWindow, WS_GROUP,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
 
     fn focus(control: HWND) {
         let _ = unsafe { SetFocus(control) };
@@ -219,43 +200,5 @@ mod tests {
         focus(dialog.window);
         restore(dialog.window);
         assert_eq!(unsafe { GetFocus() }, dialog.window);
-    }
-
-    #[test]
-    fn a_radio_group_without_a_choice_is_reachable_and_not_changed_by_the_focus() {
-        let dialog = TestDialog::new();
-        let radio = WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_TABSTOP;
-        let other = dialog.button("Custom", WS_TABSTOP);
-        let red = dialog.button("Red", radio | WS_GROUP);
-        let blue = dialog.button("Blue", radio);
-        let check = |button: HWND, checked: bool| {
-            let state = if checked { BST_CHECKED } else { BST_UNCHECKED };
-            unsafe { SendMessageW(button, BM_SETCHECK, WPARAM(state.0 as usize), LPARAM(0)) };
-        };
-        let stops = || tab_stops(dialog.window).collect::<Vec<_>>();
-
-        check(red, false);
-        check(blue, true);
-        keep_radio_group_reachable(red, true);
-        assert_eq!(stops(), [other, blue], "the checked button is the tab stop");
-
-        check(blue, false);
-        assert_eq!(stops(), [other], "Windows drops the group");
-        keep_radio_group_reachable(red, false);
-        assert_eq!(stops(), [other, red]);
-
-        focus(other);
-        dialog.take_commands();
-        focus(red);
-        assert!(
-            dialog.take_commands().is_empty(),
-            "Tab does not choose the color"
-        );
-        // Without the switch the focus alone counts as a click.
-        keep_radio_group_reachable(red, true);
-        focus(other);
-        dialog.take_commands();
-        focus(red);
-        assert_eq!(dialog.take_commands(), [(red, BN_CLICKED)]);
     }
 }

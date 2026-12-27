@@ -265,7 +265,7 @@ fn prepare_within(
     settings: &Settings,
 ) -> Result<Prepared, String> {
     let origin = settings.cloud_url.as_deref().ok_or_else(|| {
-        crate::i18n::t("Connect Cloudflare in Settings > Sharing before uploading.").to_string()
+        crate::i18n::t("Connect Cloudflare in Settings before uploading.").to_string()
     })?;
     let credentials = cloudflare_setup::load_credentials(origin)?;
     let encode_as = |format| {
@@ -829,10 +829,7 @@ pub(crate) mod tests {
         settings.cloud_url = None;
         assert_eq!(
             prepare(&pixels(8, 6), 8, 6, &selection, &settings).err(),
-            Some(
-                crate::i18n::t("Connect Cloudflare in Settings > Sharing before uploading.")
-                    .to_string()
-            )
+            Some(crate::i18n::t("Connect Cloudflare in Settings before uploading.").to_string())
         );
 
         settings.cloud_url = Some(ORIGIN.to_string());

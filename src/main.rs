@@ -318,7 +318,7 @@ fn confirm_startup(settings: &mut Settings) {
             tray::window_handle(),
             title,
             i18n::t(
-                "Start isolmaSS whenever you sign in to Windows? You can switch this off in Settings › General.",
+                "Start isolmaSS whenever you sign in to Windows? You can switch this off in Settings.",
             ),
         )
     {
@@ -435,7 +435,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
     if unsafe { SetTimer(tray::window_handle(), UPDATE_TIMER, UPDATE_TICK_MS, None) } == 0 {
         diagnostics::record("update", "Could not start the update schedule.");
     }
-    let mut scheduled: Option<(Instant, bool)> = None;
+    let mut scheduled: Option<Instant> = None;
     let mut msg = MSG::default();
     let mut running = true;
     // Quit asked while an upload or a save is running; the loop ends once it is done.
@@ -457,9 +457,9 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
             unsafe {
                 let _ = KillTimer(tray::window_handle(), CAPTURE_TIMER);
             }
-            if let Some((triggered, last_region)) = scheduled.take() {
+            if let Some(triggered) = scheduled.take() {
                 tray::end_countdown();
-                capture(triggered, last_region);
+                capture(triggered, false);
                 reload = true;
             }
         }
@@ -480,44 +480,48 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
             }
         }
         for command in tray::take_commands() {
-            let last_region = matches!(command, TrayCommand::CaptureLastRegion(_));
             if exit_requested {
                 if matches!(
                     command,
-                    TrayCommand::Capture(_) | TrayCommand::CaptureLastRegion(_)
+                    TrayCommand::Capture(_)
+                        | TrayCommand::CaptureLastRegion(_)
+                        | TrayCommand::CaptureDelayed(_)
                 ) {
                     tray::capture_finished();
                 }
                 continue;
             }
             match command {
-                TrayCommand::Capture(triggered) | TrayCommand::CaptureLastRegion(triggered) => {
-                    if tray::capture_is_stale(triggered) {
-                        continue;
-                    }
-                    if settings.capture_delay_ms > 0 {
-                        scheduled = Some((triggered, last_region));
-                        if unsafe {
-                            SetTimer(
-                                tray::window_handle(),
-                                CAPTURE_TIMER,
-                                settings.capture_delay_ms,
-                                None,
-                            )
-                        } == 0
-                        {
-                            scheduled = None;
-                            tray::capture_finished();
-                            tray::show_notification(
-                                crate::i18n::t("Capture failed"),
-                                crate::i18n::t("Could not start the capture timer."),
-                            );
-                        } else {
-                            tray::announce_countdown(settings.capture_delay_ms);
-                        }
+                TrayCommand::Capture(triggered)
+                | TrayCommand::CaptureLastRegion(triggered)
+                | TrayCommand::CaptureDelayed(triggered)
+                    if tray::capture_is_stale(triggered) => {}
+                TrayCommand::Capture(triggered) => {
+                    capture(triggered, false);
+                    reload = true;
+                }
+                TrayCommand::CaptureLastRegion(triggered) => {
+                    capture(triggered, true);
+                    reload = true;
+                }
+                TrayCommand::CaptureDelayed(triggered) => {
+                    let started = unsafe {
+                        SetTimer(
+                            tray::window_handle(),
+                            CAPTURE_TIMER,
+                            tray::CAPTURE_DELAY_MS,
+                            None,
+                        )
+                    } != 0;
+                    if started {
+                        scheduled = Some(triggered);
+                        tray::announce_countdown();
                     } else {
-                        capture(triggered, last_region);
-                        reload = true;
+                        tray::capture_finished();
+                        tray::show_notification(
+                            crate::i18n::t("Capture failed"),
+                            crate::i18n::t("Could not start the capture timer."),
+                        );
                     }
                 }
                 TrayCommand::CancelCapture => {
@@ -537,7 +541,7 @@ fn run_interactive_session(open_settings: bool) -> Result<(), Box<dyn std::error
                     tray::capture_finished();
                     match show_settings_dialog(&settings, Some(tray::window_handle())) {
                         Ok(Some(latest)) => apply_settings(&mut settings, latest, &mut runtime),
-                        // The Cloudflare window stores a new address without Settings being saved.
+                        // The Cloudflare window stores a new address without a change in Settings.
                         Ok(None) => {
                             if let Err(error) = settings.adopt_stored_elsewhere() {
                                 diagnostics::record("settings merge", &error.to_string());
@@ -745,7 +749,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "[isolmaSS] SUCCESS: Set HKCU\\Control Panel\\Keyboard -> PrintScreenKeyForSnippingEnabled = 0."
                     );
                     println!(
-                        "[isolmaSS] The Windows option that opens the Snipping Tool with PrintScreen is off. Settings > General switches it on again."
+                        "[isolmaSS] The Windows option that opens the Snipping Tool with PrintScreen is off. To turn it on again, choose a shortcut other than PrintScreen alone in Settings, which then offers it."
                     );
                 } else {
                     eprintln!(

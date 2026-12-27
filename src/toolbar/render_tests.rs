@@ -377,9 +377,14 @@ fn every_toolbar_command_shows_its_keyboard_shortcut() {
     }
 }
 
-/// Work areas where the expanded rail is too tall as one column: the work area, its dpi
-/// and a selection with room for the rail on its right and the action bar below it.
-const SHORT_WORK_AREAS: [(Rect, u32, Rect); 3] = [
+/// Work areas from roomy to nearly too small for the L: the work area, its dpi and a selection
+/// with room for the rail on its right and the action bar below it.
+const WORK_AREAS: [(Rect, u32, Rect); 4] = [
+    (
+        Rect::new(0, 0, 1920, 1040),
+        96,
+        Rect::new(200, 100, 800, 600),
+    ),
     (
         Rect::new(0, 0, 1920, 1040),
         192,
@@ -397,12 +402,14 @@ const SHORT_WORK_AREAS: [(Rect, u32, Rect); 3] = [
     ),
 ];
 
-/// What the collapsed rail shows, bottom to top; a split rail keeps it as its main column.
-const MAIN_COLUMN: [ToolbarItem; 7] = [
+/// What the collapsed rail shows, top to bottom; an expanded rail keeps it as its main column.
+const MAIN_COLUMN: [ToolbarItem; 9] = [
     ToolbarItem::Tool(ToolKind::Select),
     ToolbarItem::Tool(ToolKind::Rectangle),
     ToolbarItem::Tool(ToolKind::Arrow),
     ToolbarItem::Tool(ToolKind::Pen),
+    ToolbarItem::Tool(ToolKind::Text),
+    ToolbarItem::Tool(ToolKind::Blur),
     ToolbarItem::MoreTools,
     ToolbarItem::Action(ToolbarAction::Undo),
     ToolbarItem::Action(ToolbarAction::Redo),
@@ -417,18 +424,11 @@ fn inside(inner: Rect, outer: Rect) -> bool {
 }
 
 #[test]
-fn an_expanded_rail_too_tall_for_one_column_gets_a_second_one_and_keeps_the_l() {
-    for (viewport, dpi, selection) in SHORT_WORK_AREAS {
+fn an_expanded_rail_gets_a_second_column_and_keeps_the_l() {
+    for (viewport, dpi, selection) in WORK_AREAS {
         let what = format!("{viewport:?} at {dpi} dpi");
         let scale = |value: i32| value * dpi as i32 / 96;
-        let (size, pad, gap) = (scale(32), scale(6), scale(2));
-        let rows = (MAIN_COLUMN.len() + MORE_TOOLS.len()) as i32;
-        let one_column = 2 * pad + rows * size + (rows - 1) * gap + scale(12);
-        let safe_height = viewport.height() - 2 * scale(Toolbar::OUTER_PAD);
-        assert!(
-            one_column + scale(Toolbar::ACTION_HEIGHT) > safe_height,
-            "{what}: one column fits"
-        );
+        let (size, pad, gap, group_gap) = (scale(32), scale(6), scale(2), scale(6));
 
         let toolbar = toolbar_for(selection, viewport, true, false, dpi);
         let collapsed = toolbar_for(selection, viewport, false, false, dpi);
@@ -438,36 +438,34 @@ fn an_expanded_rail_too_tall_for_one_column_gets_a_second_one_and_keeps_the_l() 
 
         // Two columns with the 2 px (design) gap, still an L beside and below the selection.
         assert_eq!(rail.width(), 2 * size + 2 * pad + gap, "{what}");
-        assert_eq!(
-            rail.height(),
-            2 * pad + MORE_TOOLS.len() as i32 * size + (MORE_TOOLS.len() as i32 - 1) * gap,
-            "{what}"
-        );
+        // Nine rows in three groups, open and closed.
+        let height = 2 * pad + 9 * size + 8 * gap + 2 * group_gap;
+        assert_eq!(rail.height(), height, "{what}");
+        assert_eq!(collapsed.tool_bounds.height(), height, "{what}");
         assert_eq!(rail.left, selection.right + scale(Toolbar::GAP), "{what}");
         assert_eq!(bar.top, selection.bottom + scale(Toolbar::GAP), "{what}");
         assert_eq!((rail.bottom, rail.right), (bar.top, bar.right), "{what}");
         assert!(inside(rail, viewport) && inside(bar, viewport), "{what}");
         assert!(!rail.intersects(&selection) && !bar.intersects(&selection));
 
-        // The main column is the collapsed rail, row for row, next to the selection.
+        // The main column is the collapsed rail, next to the selection. It fills the panel.
         for item in MAIN_COLUMN {
             let rect = rect_of(&toolbar, item);
-            let plain = rect_of(&collapsed, item);
+            assert_eq!(rect, rect_of(&collapsed, item), "{what}: {item:?}");
             assert_eq!(rect.left, rail.left + pad, "{what}: {item:?}");
             assert_eq!((rect.width(), rect.height()), (size, size), "{what}");
-            assert_eq!(
-                rect.top - rail.bottom,
-                plain.top - collapsed.tool_bounds.bottom,
-                "{what}: {item:?}"
-            );
         }
-        // The tools behind the chevron stack in the second column from the bottom up.
+        let redo = rect_of(&toolbar, ToolbarItem::Action(ToolbarAction::Redo));
+        assert_eq!(redo.bottom + pad, rail.bottom, "{what}");
+        // The tools behind the chevron stack in the second column from the top down, the first
+        // one in a group of its own.
         let more_left = rail.left + pad + size + gap;
         for (index, tool) in MORE_TOOLS.into_iter().enumerate() {
-            let bottom = rail.bottom - pad - index as i32 * (size + gap);
+            let group = if index > 0 { group_gap } else { 0 };
+            let top = rail.top + pad + index as i32 * (size + gap) + group;
             assert_eq!(
                 rect_of(&toolbar, ToolbarItem::Tool(tool)),
-                Rect::new(more_left, bottom - size, more_left + size, bottom),
+                Rect::new(more_left, top, more_left + size, top + size),
                 "{what}: {tool:?}"
             );
         }
@@ -491,47 +489,59 @@ fn an_expanded_rail_too_tall_for_one_column_gets_a_second_one_and_keeps_the_l() 
 
 #[test]
 fn the_split_rail_flips_with_the_l_and_the_main_column_stays_next_to_the_selection() {
-    let viewport = Rect::new(0, 0, 1920, 1040);
-    let (size, pad, gap) = (64, 12, 4);
-    // The rail's side of the selection decides which column is the main one; where the
-    // chevron stays put when the rail grows, it must not move.
+    let screen = Rect::new(0, 0, 1920, 1040);
+    // The edge that holds the rail decides where the second column opens.
     let cases = [
         (
             "right of the selection",
             Rect::new(400, 200, 1200, 700),
-            true,
             true,
         ),
         (
             "left of the selection",
             Rect::new(1100, 200, 1900, 700),
             false,
-            true,
         ),
         (
             "beside a left-half window",
             Rect::new(0, 0, 960, 1040),
-            true,
             true,
         ),
         (
             "beside a right-half window",
             Rect::new(960, 0, 1920, 1040),
             false,
-            true,
         ),
-        ("inside a full-screen selection", viewport, true, false),
+        ("inside a full-screen selection", screen, false),
+        ("below a tiny selection", Rect::new(0, 0, 60, 40), false),
     ];
-    for (what, selection, main_on_left, chevron_stays) in cases {
-        let toolbar = toolbar_for(selection, viewport, true, false, 192);
+    // No place is free and the L is in the corner, held at its right edge. By chance the rail
+    // starts where one beside the selection would: the closed one, then the open one.
+    let small = Rect::new(0, 0, 800, 600);
+    let corner = [
+        ("in the corner, closed", Rect::new(365, 20, 740, 560), false),
+        ("in the corner, open", Rect::new(331, 20, 706, 560), false),
+    ];
+    let cases = cases
+        .into_iter()
+        .flat_map(|case| [96, 192].map(|dpi| (dpi, screen, case)))
+        .chain(corner.map(|case| (96, small, case)));
+    for (dpi, viewport, (place, selection, opens_right)) in cases {
+        let scale = |value: i32| value * dpi as i32 / 96;
+        let (size, pad, gap) = (scale(32), scale(6), scale(2));
+        let what = format!("{place} at {dpi} dpi");
+        let toolbar = toolbar_for(selection, viewport, true, false, dpi);
         let (rail, bar) = (toolbar.tool_bounds, toolbar.action_bounds);
         assert_ne!(rail, bar, "{what}: the grid took over");
         assert_eq!(rail.width(), 2 * size + 2 * pad + gap, "{what}");
-        assert_eq!(rail.bottom, bar.top, "{what}");
+        assert!(
+            rail.bottom == bar.top || rail.top == bar.bottom,
+            "{what}: {rail:?} and {bar:?} are no L"
+        );
         assert!(inside(rail, viewport) && inside(bar, viewport), "{what}");
         let main = rect_of(&toolbar, ToolbarItem::Tool(ToolKind::Select));
         let more = rect_of(&toolbar, ToolbarItem::Tool(ToolKind::Ellipse));
-        if main_on_left {
+        if opens_right {
             assert_eq!(main.left, rail.left + pad, "{what}");
             assert_eq!(more.left, main.right + gap, "{what}");
             assert_eq!(more.right + pad, rail.right, "{what}");
@@ -540,63 +550,167 @@ fn the_split_rail_flips_with_the_l_and_the_main_column_stays_next_to_the_selecti
             assert_eq!(more.right + gap, main.left, "{what}");
             assert_eq!(more.left - pad, rail.left, "{what}");
         }
-        if chevron_stays {
-            let collapsed = toolbar_for(selection, viewport, false, false, 192);
+        let collapsed = toolbar_for(selection, viewport, false, false, dpi);
+        assert_eq!(collapsed.opens_right, opens_right, "{what}: closed");
+        for item in MAIN_COLUMN {
             assert_eq!(
-                rect_of(&toolbar, ToolbarItem::MoreTools),
-                rect_of(&collapsed, ToolbarItem::MoreTools),
-                "{what}"
+                rect_of(&toolbar, item),
+                rect_of(&collapsed, item),
+                "{what}: {item:?} moves"
             );
         }
     }
 }
 
 #[test]
-fn at_96_dpi_the_expanded_rail_stays_one_column_with_the_rows_it_always_had() {
+fn at_96_dpi_the_rows_run_from_top_to_bottom() {
     let viewport = Rect::new(0, 0, 1920, 1040);
-    let toolbar = toolbar_for(Rect::new(200, 100, 800, 600), viewport, true, false, 96);
-    assert_eq!(toolbar.tool_bounds, Rect::new(808, 76, 852, 608));
-    // Rows climb from the bottom in 34 px steps; the chevron and Undo add a 6 px gap above.
-    let rows = [
-        (ToolbarItem::Tool(ToolKind::Select), 570),
-        (ToolbarItem::Tool(ToolKind::Rectangle), 536),
-        (ToolbarItem::Tool(ToolKind::Arrow), 502),
-        (ToolbarItem::Tool(ToolKind::Pen), 468),
-        (ToolbarItem::MoreTools, 434),
-        (ToolbarItem::Tool(ToolKind::Ellipse), 394),
-        (ToolbarItem::Tool(ToolKind::Line), 360),
-        (ToolbarItem::Tool(ToolKind::Highlight), 326),
-        (ToolbarItem::Tool(ToolKind::Text), 292),
-        (ToolbarItem::Tool(ToolKind::Step), 258),
-        (ToolbarItem::Tool(ToolKind::Blur), 224),
-        (ToolbarItem::Tool(ToolKind::Redact), 190),
-        (ToolbarItem::Tool(ToolKind::ColorPicker), 156),
-        (ToolbarItem::Action(ToolbarAction::Undo), 122),
-        (ToolbarItem::Action(ToolbarAction::Redo), 82),
+    let selection = Rect::new(200, 100, 800, 600);
+    let collapsed = toolbar_for(selection, viewport, false, false, 96);
+    let expanded = toolbar_for(selection, viewport, true, false, 96);
+    assert_eq!(collapsed.tool_bounds, Rect::new(808, 280, 852, 608));
+    assert_eq!(expanded.tool_bounds, Rect::new(808, 280, 886, 608));
+    assert_eq!(collapsed.action_bounds, Rect::new(493, 608, 852, 650));
+    assert_eq!(expanded.action_bounds, Rect::new(527, 608, 886, 650));
+    // Rows go down in 34 px steps, with 6 px more after a group.
+    let main_column = [
+        (ToolbarItem::Tool(ToolKind::Select), 286),
+        (ToolbarItem::Tool(ToolKind::Rectangle), 326),
+        (ToolbarItem::Tool(ToolKind::Arrow), 360),
+        (ToolbarItem::Tool(ToolKind::Pen), 394),
+        (ToolbarItem::Tool(ToolKind::Text), 428),
+        (ToolbarItem::Tool(ToolKind::Blur), 462),
+        (ToolbarItem::MoreTools, 496),
+        (ToolbarItem::Action(ToolbarAction::Undo), 536),
+        (ToolbarItem::Action(ToolbarAction::Redo), 570),
     ];
-    for (item, top) in rows {
-        assert_eq!(
-            rect_of(&toolbar, item),
-            Rect::new(814, top, 846, top + 32),
-            "{item:?}"
-        );
+    for (item, top) in main_column {
+        let rect = Rect::new(814, top, 846, top + 32);
+        assert_eq!(rect_of(&collapsed, item), rect, "{item:?}");
+        assert_eq!(rect_of(&expanded, item), rect, "{item:?}");
+    }
+    let second_column = [
+        (ToolKind::ColorPicker, 286),
+        (ToolKind::Ellipse, 326),
+        (ToolKind::Line, 360),
+        (ToolKind::Highlight, 394),
+        (ToolKind::Step, 428),
+        (ToolKind::Redact, 462),
+    ];
+    for (tool, top) in second_column {
+        let rect = rect_of(&expanded, ToolbarItem::Tool(tool));
+        assert_eq!(rect, Rect::new(848, top, 880, top + 32), "{tool:?}");
+    }
+    // The bar: the style controls, what delivers the selection, what belongs to the window.
+    let bar = [
+        (ToolbarItem::Color, 499, 531),
+        (ToolbarItem::Thickness, 539, 591),
+        (ToolbarItem::Action(ToolbarAction::Copy), 599, 631),
+        (ToolbarItem::Action(ToolbarAction::CopyText), 634, 666),
+        (ToolbarItem::Action(ToolbarAction::Save), 669, 701),
+        (ToolbarItem::Action(ToolbarAction::Upload), 704, 736),
+        (ToolbarItem::Action(ToolbarAction::AllCommands), 744, 776),
+        (ToolbarItem::Action(ToolbarAction::Settings), 779, 811),
+        (ToolbarItem::Action(ToolbarAction::Cancel), 814, 846),
+    ];
+    for (item, left, right) in bar {
+        let rect = Rect::new(left, 613, right, 645);
+        assert_eq!(rect_of(&collapsed, item), rect, "{item:?}");
+    }
+    assert_eq!(collapsed.buttons.len(), main_column.len() + bar.len());
+}
+
+#[test]
+fn the_grid_takes_over_exactly_when_the_rail_and_the_bar_overflow() {
+    // At 96 dpi the rail is 328 px and the bar 42 px high, and the work area keeps 8 px at
+    // each edge.
+    for (expanded, width) in [(false, 44), (true, 78)] {
+        let toolbar_in = |height: i32| {
+            let viewport = Rect::new(0, 0, 1920, height);
+            let selection = Rect::new(300, 100, 900, 300);
+            toolbar_for(selection, viewport, expanded, false, 96)
+        };
+        let rail = toolbar_in(328 + 42 + 16).tool_bounds;
+        assert_eq!((rail.width(), rail.height()), (width, 328));
+        let grid = toolbar_in(328 + 42 + 16 - 1);
+        assert_eq!(grid.tool_bounds, grid.action_bounds, "{expanded}");
     }
 }
 
 #[test]
-fn the_rail_splits_exactly_when_one_column_and_the_bar_overflow_the_work_area() {
-    // At 96 dpi one column is 532 px, two are 282 px, the bar 42 px, and the work area
-    // keeps 8 px at each edge.
-    let rail_in = |height: i32| {
-        let viewport = Rect::new(0, 0, 1920, height);
-        toolbar_for(Rect::new(300, 100, 900, 300), viewport, true, false, 96)
+fn the_grid_lists_the_buttons_row_by_row() {
+    for expanded in [false, true] {
+        let viewport = Rect::new(0, 0, 320, 240);
+        let toolbar = toolbar_for(Rect::new(10, 10, 18, 18), viewport, expanded, false, 96);
+        assert_eq!(toolbar.tool_bounds, toolbar.action_bounds);
+        let in_order = toolbar
+            .buttons
+            .is_sorted_by_key(|button| (button.rect.top, button.rect.left));
+        assert!(in_order, "{:?}", toolbar.buttons);
+        let first = toolbar.buttons[0].rect;
+        let last = toolbar.buttons[toolbar.buttons.len() - 1].rect;
+        assert!(first.top < last.top, "more than one row");
+    }
+}
+
+/// Whether the tip of the chevron, in its middle row, is right of its ends.
+fn chevron_points_right(toolbar: &Toolbar, viewport: Rect) -> bool {
+    let canvas = render_in(toolbar, viewport, None);
+    let rect = rect_of(toolbar, ToolbarItem::MoreTools);
+    let fill = fill_of(&canvas, rect);
+    let glyph = rect.inflate(-12, -12);
+    let ink: Vec<(i32, i32)> = (glyph.top..glyph.bottom)
+        .flat_map(|y| (glyph.left..glyph.right).map(move |x| (x, y)))
+        .filter(|&(x, y)| distance(canvas.pixel(x, y), fill) > 90)
+        .collect();
+    let (top, bottom) = (
+        ink.first().expect("a chevron is drawn").1,
+        ink.last().expect("a chevron is drawn").1,
+    );
+    let first_in = |row: i32| {
+        let start = ink.iter().find(|at| at.1 == row);
+        start.expect("ink in the row").0
     };
-    let size = |toolbar: &Toolbar| (toolbar.tool_bounds.width(), toolbar.tool_bounds.height());
-    assert_eq!(size(&rail_in(532 + 42 + 16)), (44, 532));
-    assert_eq!(size(&rail_in(532 + 42 + 16 - 1)), (78, 282));
-    assert_eq!(size(&rail_in(282 + 42 + 16)), (78, 282));
-    let grid = rail_in(282 + 42 + 16 - 1);
-    assert_eq!(grid.tool_bounds, grid.action_bounds);
+    first_in((top + bottom) / 2) > first_in(top)
+}
+
+#[test]
+fn the_chevron_points_to_where_the_second_column_opens() {
+    let _theme = ForcedTheme::new(ThemePreference::Light);
+    let screen = Rect::new(0, 0, 1920, 1040);
+    let small = Rect::new(0, 0, 640, 440);
+    let crowded = Rect::new(0, 0, 1600, 1200);
+    let cases = [
+        ("right of it", Rect::new(400, 200, 1200, 700), screen, true),
+        ("left of it", Rect::new(1100, 200, 1900, 700), screen, false),
+        ("inside it", screen, screen, false),
+        ("the grid", Rect::new(10, 10, 18, 18), small, true),
+        // In the corner, held at its right edge, the rail starts by chance where one beside the
+        // selection would: the closed one, then the open one.
+        (
+            "the corner, closed",
+            Rect::new(730, 40, 1480, 1120),
+            crowded,
+            false,
+        ),
+        (
+            "the corner, open",
+            Rect::new(662, 40, 1412, 1120),
+            crowded,
+            false,
+        ),
+    ];
+    for (what, selection, viewport, opens_right) in cases {
+        let collapsed = toolbar_for(selection, viewport, false, false, DPI);
+        assert_eq!(collapsed.opens_right, opens_right, "{what}");
+        let points_right = chevron_points_right(&collapsed, viewport);
+        assert_eq!(points_right, opens_right, "{what}: closed");
+        // Open, it points back to the main column.
+        let expanded = toolbar_for(selection, viewport, true, false, DPI);
+        assert_eq!(expanded.opens_right, opens_right, "{what}");
+        let points_right = chevron_points_right(&expanded, viewport);
+        assert_eq!(points_right, !opens_right, "{what}: open");
+    }
 }
 
 #[test]
@@ -776,23 +890,42 @@ fn the_open_wheel_owns_its_whole_panel_for_hits_and_hover() {
 }
 
 #[test]
-fn splitting_the_rail_keeps_the_button_order_the_command_menu_follows() {
-    let viewport = Rect::new(0, 0, 1920, 1040);
-    let selection = Rect::new(400, 200, 1200, 700);
-    let layout_at = |dpi: u32| {
-        let toolbar = toolbar_for(selection, viewport, true, false, dpi);
-        let menu = build_command_menu(&toolbar.buttons)
-            .expect("the menu is built")
-            .expect("there are buttons");
-        let items: Vec<ToolbarItem> = toolbar.buttons.iter().map(|button| button.item).collect();
-        (toolbar.tool_bounds.width(), items, menu.items)
-    };
-    let (one_column, one_items, one_menu) = layout_at(96);
-    let (two_columns, two_items, two_menu) = layout_at(192);
-    assert_eq!((one_column, two_columns), (44, 156), "one rail splits");
-    assert_eq!(one_items, two_items);
-    assert_eq!(one_menu, two_menu);
-    assert_eq!(two_menu, two_items);
+fn the_command_menu_follows_the_button_order() {
+    let toolbar = standard(true, false);
+    let menu = build_command_menu(&toolbar.buttons)
+        .expect("the menu is built")
+        .expect("there are buttons");
+    let items: Vec<ToolbarItem> = toolbar.buttons.iter().map(|button| button.item).collect();
+    assert_eq!(menu.items, items);
+    assert_eq!(
+        items,
+        [
+            ToolbarItem::Tool(ToolKind::Select),
+            ToolbarItem::Tool(ToolKind::Rectangle),
+            ToolbarItem::Tool(ToolKind::Arrow),
+            ToolbarItem::Tool(ToolKind::Pen),
+            ToolbarItem::Tool(ToolKind::Text),
+            ToolbarItem::Tool(ToolKind::Blur),
+            ToolbarItem::MoreTools,
+            ToolbarItem::Tool(ToolKind::ColorPicker),
+            ToolbarItem::Tool(ToolKind::Ellipse),
+            ToolbarItem::Tool(ToolKind::Line),
+            ToolbarItem::Tool(ToolKind::Highlight),
+            ToolbarItem::Tool(ToolKind::Step),
+            ToolbarItem::Tool(ToolKind::Redact),
+            ToolbarItem::Action(ToolbarAction::Undo),
+            ToolbarItem::Action(ToolbarAction::Redo),
+            ToolbarItem::Color,
+            ToolbarItem::Thickness,
+            ToolbarItem::Action(ToolbarAction::Copy),
+            ToolbarItem::Action(ToolbarAction::CopyText),
+            ToolbarItem::Action(ToolbarAction::Save),
+            ToolbarItem::Action(ToolbarAction::Upload),
+            ToolbarItem::Action(ToolbarAction::AllCommands),
+            ToolbarItem::Action(ToolbarAction::Settings),
+            ToolbarItem::Action(ToolbarAction::Cancel),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,6 +1141,14 @@ fn glyphs_are_drawn_in_the_ink_of_their_state() {
         );
         assert_ink(
             &canvas,
+            glyph(action(ToolbarAction::CopyText)),
+            t.card,
+            t.text,
+            &[t.text_disabled, t.accent_ink],
+            "drawn action icon",
+        );
+        assert_ink(
+            &canvas,
             glyph(tool(ToolKind::Rectangle)),
             t.accent_tint,
             t.accent_ink,
@@ -1060,7 +1201,7 @@ fn the_more_tools_button_is_lit_while_expanded_or_hiding_the_active_tool() {
     let hidden = Toolbar::layout(
         &SELECTION,
         VIEWPORT,
-        ToolKind::Blur,
+        ToolKind::Redact,
         PRESET_COLORS[0],
         5,
         false,
@@ -1404,8 +1545,8 @@ fn the_text_background_switch_is_a_square_button_after_the_style_controls() {
         assert_eq!((button.rect.width(), button.rect.height()), (32, 32));
         assert_eq!(toolbar.hit_test(centre(button.rect)), Some(item));
         let swatch = rect_of(&toolbar, ToolbarItem::Color);
-        let save = rect_of(&toolbar, ToolbarItem::Action(ToolbarAction::Save));
-        assert!(swatch.right < button.rect.left && button.rect.right < save.left);
+        let copy = rect_of(&toolbar, ToolbarItem::Action(ToolbarAction::Copy));
+        assert!(swatch.right < button.rect.left && button.rect.right < copy.left);
     }
     assert_eq!(shortcut(item), Some("Ctrl+B"));
 }
@@ -1588,6 +1729,33 @@ fn every_other_tool_has_its_own_centred_glyph_in_the_ink_colour() {
             );
         }
     }
+}
+
+#[test]
+fn the_copy_text_icon_is_a_letter_in_a_viewfinder() {
+    let rect = Rect::new(0, 0, 64, 64);
+    let canvas = Canvas::new(64, 64, WHITE);
+    draw_action_icon(canvas.hdc, rect, ToolbarAction::CopyText, RED, DPI);
+    // The four corners, both ends of the letter's bar and the foot of its stem.
+    let strokes = [
+        (17, 17),
+        (46, 17),
+        (17, 46),
+        (46, 46),
+        (25, 26),
+        (38, 26),
+        (32, 38),
+    ];
+    for (x, y) in strokes {
+        assert_eq!(canvas.pixel(x, y), rgb(RED), "({x}, {y})");
+    }
+    // Between the corners and beside the stem.
+    for (x, y) in [(32, 17), (17, 32), (27, 32)] {
+        assert_eq!(canvas.pixel(x, y), rgb(WHITE), "({x}, {y})");
+    }
+    let text_tool = Canvas::new(64, 64, WHITE);
+    draw_tool_icon(text_tool.hdc, rect, ToolKind::Text, RED, WHITE, DPI);
+    assert_ne!(canvas.pixels(), text_tool.pixels());
 }
 
 // ---------------------------------------------------------------------------
@@ -1815,10 +1983,9 @@ fn there_is_no_menu_without_buttons() {
 }
 
 /// The commands that only the command menu lists, besides Pin.
-const MENU_COMMANDS: [ToolbarAction; 5] = [
+const MENU_COMMANDS: [ToolbarAction; 4] = [
     ToolbarAction::SaveAs,
     ToolbarAction::UploadOptions,
-    ToolbarAction::CopyText,
     ToolbarAction::RedactSensitive,
     ToolbarAction::SelectMonitor,
 ];

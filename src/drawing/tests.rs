@@ -785,6 +785,48 @@ fn rounded_falls_back_to_plain_gdi_for_slivers() {
 }
 
 #[test]
+fn a_solid_shape_fills_the_pixels_inside_its_geometry_and_leaves_those_outside() {
+    const MARGIN: i32 = 4;
+    // The track of a switch, its knobs and a progress bar at 96 DPI, and the track at 144 and 192.
+    for (width, height, diameter) in [
+        (40, 20, 20),
+        (12, 12, 12),
+        (14, 14, 14),
+        (120, 3, 8),
+        (60, 30, 30),
+        (80, 40, 40),
+    ] {
+        let canvas = Canvas::new(width + 2 * MARGIN, height + 2 * MARGIN, WHITE);
+        let rect = Rect::new(MARGIN, MARGIN, MARGIN + width, MARGIN + height);
+        solid(canvas.hdc, rect, diameter, RED);
+
+        // Counted in half pixels, the center of a round corner is an integer, and its radius is the
+        // diameter in pixels. A point is inside when it lies nearer than that to the rectangle
+        // between the centers.
+        let radius = diameter.min(width).min(height);
+        let is_inside = |(x, y): (i32, i32)| {
+            let (x, y) = (2 * (x - MARGIN), 2 * (y - MARGIN));
+            let dx = x - x.clamp(radius, 2 * width - radius);
+            let dy = y - y.clamp(radius, 2 * height - radius);
+            dx * dx + dy * dy < radius * radius
+        };
+        for y in 0..canvas.height {
+            for x in 0..canvas.width {
+                let corners = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(is_inside);
+                let pixel = canvas.pixel(x, y);
+                let place = || format!("({x}, {y}) of {width} × {height}: {pixel:?}");
+                if corners == [true; 4] {
+                    assert_eq!(pixel, rgb(RED), "{}", place());
+                } else if corners == [false; 4] {
+                    // At most one of the 64 samples of a pixel, 4 in green and in blue.
+                    assert!(distance(pixel, rgb(WHITE)) <= 8, "{}", place());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn smooth_drawing_reports_when_it_cannot_draw() {
     let canvas = Canvas::new(20, 20, WHITE);
     let frame = RECT {
@@ -809,6 +851,12 @@ fn smooth_drawing_reports_when_it_cannot_draw() {
         BLUE
     ));
     assert!(!smooth_stroke(HDC::default(), frame, 4, 2, RED));
+    assert!(!smooth_solid(
+        HDC::default(),
+        Rect::new(2, 2, 18, 18),
+        4,
+        RED
+    ));
     assert!(!smooth_rounded(
         canvas.hdc,
         Rect::new(2, 2, 3, 18),
@@ -1209,236 +1257,6 @@ fn tab_label_is_dim_until_selected_or_hot_and_the_selected_tab_gets_an_accent_pi
         assert_color(focused.pixel(20, 80), t.text, 4, "focus ring");
         let (plain, _) = tab(default);
         assert_color(plain.pixel(20, 80), BACKDROP, 0, "no ring without focus");
-    }
-}
-
-/// The toggle's geometry at `DPI`: track left/top and size, per the 40 x 20 design.
-const TOGGLE: RECT = RECT {
-    left: 0,
-    top: 0,
-    right: 600,
-    bottom: 120,
-};
-
-fn toggle(look: Look) -> (Canvas, Vec<Rgb>) {
-    paint((600, 120), |hdc, brush| {
-        fluent_toggle(hdc, TOGGLE, &mut utf16("Hello"), DPI, look, brush)
-    })
-}
-
-/// Pixels in row `y`, within `[from, to)`, close to `color`.
-fn run_length(canvas: &Canvas, y: i32, from: i32, to: i32, color: COLORREF) -> i32 {
-    (from..to)
-        .filter(|&x| distance(canvas.pixel(x, y), rgb(color)) <= 12)
-        .count() as i32
-}
-
-#[test]
-fn toggle_track_knob_and_labels_follow_the_state() {
-    let scale = (DPI / 96) as i32;
-    let (track_width, track_height) = (40 * scale, 20 * scale);
-    let x = TOGGLE.right - track_width - focus_extent(DPI);
-    let y = (TOGGLE.top + TOGGLE.bottom - track_height) / 2;
-    let middle = y + track_height / 2;
-    for (preference, theme) in THEMES {
-        let _theme = ForcedTheme::new(preference);
-        let t = tokens_for(theme);
-        let default = Look::default();
-        // (look, track fill, border, knob colour, knob on the right)
-        let states = [
-            (
-                "off",
-                default,
-                t.page,
-                t.text_secondary,
-                t.text_secondary,
-                false,
-            ),
-            (
-                "on",
-                Look {
-                    selected: true,
-                    ..default
-                },
-                t.accent,
-                t.accent,
-                t.accent_text,
-                true,
-            ),
-            (
-                "on hot",
-                Look {
-                    selected: true,
-                    hot: true,
-                    ..default
-                },
-                t.accent_hover,
-                t.accent_hover,
-                t.accent_text,
-                true,
-            ),
-            (
-                "on pressed",
-                Look {
-                    selected: true,
-                    pressed: true,
-                    ..default
-                },
-                t.accent_pressed,
-                t.accent_pressed,
-                t.accent_text,
-                true,
-            ),
-            (
-                "disabled off",
-                Look {
-                    disabled: true,
-                    ..default
-                },
-                t.page,
-                t.text_disabled,
-                t.text_secondary,
-                false,
-            ),
-            (
-                "disabled on",
-                Look {
-                    disabled: true,
-                    selected: true,
-                    ..default
-                },
-                t.page,
-                t.text_disabled,
-                t.accent_text,
-                true,
-            ),
-        ];
-        for (name, look, track, border, knob, right) in states {
-            let (canvas, _) = toggle(look);
-            let what = format!("{theme:?} {name}");
-            // The knob's centre sits half a track height from the end the state
-            // points to; the opposite stretch of track is left empty.
-            let (knob_x, empty_x) = if right {
-                (x + track_width - track_height / 2, x + 15 * scale)
-            } else {
-                (x + track_height / 2, x + track_width - 15 * scale)
-            };
-            assert_color(
-                canvas.pixel(knob_x, middle),
-                knob,
-                2,
-                &format!("{what}: knob"),
-            );
-            assert_color(
-                canvas.pixel(empty_x, middle),
-                track,
-                2,
-                &format!("{what}: track"),
-            );
-            // Without an outline (the border matches the track) the fill starts half a
-            // pixel inside the edge; otherwise the 1 px border sits on the edge itself.
-            let edge = if border == track { y + 1 } else { y };
-            assert_color(
-                canvas.pixel(x + track_width / 2, edge),
-                border,
-                4,
-                &format!("{what}: edge"),
-            );
-            assert_color(
-                canvas.pixel(x + track_width / 2, y - 3),
-                BACKDROP,
-                0,
-                &format!("{what}: no ring"),
-            );
-        }
-
-        // The knob grows under the pointer and while pressed.
-        let width = |look: Look| {
-            let (canvas, _) = toggle(look);
-            run_length(
-                &canvas,
-                middle,
-                x + 2,
-                x + track_width - 2,
-                t.text_secondary,
-            )
-        };
-        let resting = width(default);
-        assert!(
-            width(Look {
-                hot: true,
-                ..default
-            }) >= resting + 3 * scale / 2,
-            "hot"
-        );
-        assert!(
-            width(Look {
-                pressed: true,
-                ..default
-            }) >= resting + 3 * scale / 2,
-            "pressed"
-        );
-
-        // Label left, state word right-aligned a fixed gap before the switch.
-        let (canvas, _) = toggle(Look {
-            selected: true,
-            ..default
-        });
-        let blank = vec![rgb(BACKDROP); (TOGGLE.right * TOGGLE.bottom) as usize];
-        let state_area = (x - 58 * scale, 0, x - 8 * scale, TOGGLE.bottom);
-        let word = canvas
-            .changed_within(&blank, state_area)
-            .expect("the state word");
-        assert!(
-            word.2 > x - 8 * scale - 12 && word.2 <= x - 8 * scale + 2,
-            "{word:?}"
-        );
-        assert!(canvas.closest(state_area.0, 0, state_area.2, 120, rgb(t.text_secondary)) <= 6);
-        let label_area = (0, 0, x - 58 * scale - 8 * scale, TOGGLE.bottom);
-        let label = canvas
-            .changed_within(&blank, label_area)
-            .expect("the label");
-        assert!((0..12).contains(&label.0), "{label:?}");
-        assert!(canvas.closest(0, 0, label_area.2, 120, rgb(t.text)) <= 6);
-    }
-}
-
-#[test]
-fn toggle_focus_ring_surrounds_the_switch_only_with_keyboard_focus() {
-    let scale = (DPI / 96) as i32;
-    let x = TOGGLE.right - 40 * scale - focus_extent(DPI);
-    let y = (TOGGLE.top + TOGGLE.bottom - 20 * scale) / 2;
-    let top_middle = x + 20 * scale;
-    for (preference, theme) in THEMES {
-        let _theme = ForcedTheme::new(preference);
-        let t = tokens_for(theme);
-        let (focused, _) = toggle(Look {
-            focus: true,
-            ..Look::default()
-        });
-        for offset in 1..=3 {
-            assert_color(
-                focused.pixel(top_middle, y - offset),
-                t.focus_inner,
-                4,
-                "inner stroke",
-            );
-        }
-        for offset in 4..=9 {
-            assert_color(
-                focused.pixel(top_middle, y - offset),
-                t.text,
-                4,
-                "outer stroke",
-            );
-        }
-        let (plain, _) = toggle(Look::default());
-        assert_color(
-            plain.pixel(top_middle, y - 2),
-            BACKDROP,
-            0,
-            "no ring without focus",
-        );
     }
 }
 

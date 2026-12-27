@@ -438,6 +438,14 @@ pub fn rounded(
     });
 }
 
+/// Fills all of `rect` with one `color`; `diameter` is that of its corners. [`rounded`] without a
+/// border of another color ends half a pixel inside `rect`.
+pub fn solid(hdc: HDC, rect: crate::capture::Rect, diameter: i32, color: COLORREF) {
+    if !smooth_solid(hdc, rect, diameter, color) {
+        rounded(hdc, rect, diameter, color, color);
+    }
+}
+
 /// Translucent black layers (rectangle, corner diameter, alpha) that form the soft
 /// flyout shadow under `rect`: each is wider, lower and fainter than the one before.
 fn elevation_layers(
@@ -516,12 +524,24 @@ unsafe fn add_rounded_outline(
     rect: crate::capture::Rect,
     radius: i32,
 ) {
-    use windows::Win32::Graphics::GdiPlus::*;
     let x = rect.left as f32 + 0.5;
     let y = rect.top as f32 + 0.5;
     let w = (rect.right - rect.left) as f32 - 1.0;
     let h = (rect.bottom - rect.top) as f32 - 1.0;
-    let d = (radius as f32).clamp(0.0, w.min(h));
+    unsafe { add_rounded(path, (x, y, w, h), radius) }
+}
+
+/// Adds the rectangle (left, top, width, height) with corners of this `diameter` to `path`.
+///
+/// # Safety
+/// `path` must be a valid GDI+ path.
+unsafe fn add_rounded(
+    path: *mut windows::Win32::Graphics::GdiPlus::GpPath,
+    (x, y, w, h): (f32, f32, f32, f32),
+    diameter: i32,
+) {
+    use windows::Win32::Graphics::GdiPlus::*;
+    let d = (diameter as f32).clamp(0.0, w.min(h));
     unsafe {
         if d < 1.0 {
             GdipAddPathRectangle(path, x, y, w, h);
@@ -602,6 +622,40 @@ fn smooth_rounded(
                 GdipDeletePen(pen);
             }
         }
+        GdipDeletePath(path);
+        GdipDeleteGraphics(graphics);
+        drawn
+    }
+}
+
+fn smooth_solid(hdc: HDC, rect: crate::capture::Rect, diameter: i32, color: COLORREF) -> bool {
+    use windows::Win32::Graphics::GdiPlus::*;
+    if !gdiplus_ready() {
+        return false;
+    }
+    let bounds = (
+        rect.left as f32,
+        rect.top as f32,
+        (rect.right - rect.left) as f32,
+        (rect.bottom - rect.top) as f32,
+    );
+    unsafe {
+        let mut graphics = std::ptr::null_mut();
+        if GdipCreateFromHDC(hdc, &mut graphics) != Ok {
+            return false;
+        }
+        GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
+        GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+        // What cannot be created stays null; the calls below then fail without drawing.
+        let mut path = std::ptr::null_mut();
+        GdipCreatePath(FillModeAlternate, &mut path);
+        add_rounded(path, bounds, diameter);
+        // By itself, GDI+ draws a curve as chords that run up to a quarter of a pixel inside it.
+        GdipFlattenPath(path, std::ptr::null_mut(), 1.0 / 32.0);
+        let mut brush = std::ptr::null_mut();
+        GdipCreateSolidFill(argb(color), &mut brush);
+        let drawn = GdipFillPath(graphics, brush.cast(), path) == Ok;
+        GdipDeleteBrush(brush.cast());
         GdipDeletePath(path);
         GdipDeleteGraphics(graphics);
         drawn
@@ -827,6 +881,11 @@ impl Align {
     }
 }
 
+/// Size in 96-DPI pixels and weight of UI text.
+pub type TextStyle = (i32, i32);
+
+const BODY: TextStyle = (crate::theme::FONT_BODY_PX, 400);
+
 /// Draws single-line UI text in the body font.
 pub fn ui_text(
     hdc: HDC,
@@ -836,25 +895,42 @@ pub fn ui_text(
     color: COLORREF,
     align: Align,
 ) {
+    sized_text(hdc, text, rect, dpi, BODY, color, align);
+}
+
+/// [`ui_text`] in another size or weight.
+pub fn sized_text(
+    hdc: HDC,
+    text: &mut [u16],
+    rect: &mut windows::Win32::Foundation::RECT,
+    dpi: u32,
+    (size, weight): TextStyle,
+    color: COLORREF,
+    align: Align,
+) {
     // An empty slice carries a dangling pointer that DrawTextW dereferences.
     if text.is_empty() {
         return;
     }
-    with_font(
-        hdc,
-        -scaled(crate::theme::FONT_BODY_PX, dpi),
-        400,
-        || unsafe {
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, color);
-            let _ = DrawTextW(
-                hdc,
-                text,
-                rect,
-                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | align.format(),
-            );
-        },
-    );
+    with_font(hdc, -scaled(size, dpi), weight, || unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, color);
+        let _ = DrawTextW(
+            hdc,
+            text,
+            rect,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | align.format(),
+        );
+    });
+}
+
+/// The width in device pixels of `text` as [`sized_text`] draws it.
+pub fn text_width(hdc: HDC, text: &[u16], dpi: u32, (size, weight): TextStyle) -> i32 {
+    let mut extent = SIZE::default();
+    with_font(hdc, -scaled(size, dpi), weight, || unsafe {
+        let _ = GetTextExtentPoint32W(hdc, text, &mut extent);
+    });
+    extent.cx
 }
 
 /// Thickness in device pixels of the focus visual's two strokes, from the
@@ -864,7 +940,7 @@ fn focus_widths(dpi: u32) -> (i32, i32) {
 }
 
 /// How far the focus visual reaches beyond the control it surrounds.
-fn focus_extent(dpi: u32) -> i32 {
+pub fn focus_extent(dpi: u32) -> i32 {
     let (inner, outer) = focus_widths(dpi);
     inner + outer
 }
@@ -876,11 +952,22 @@ fn focus_extent(dpi: u32) -> i32 {
 /// needs room around the control.
 pub fn focus_ring(hdc: HDC, rect: windows::Win32::Foundation::RECT, radius: i32, dpi: u32) {
     let tokens = crate::theme::tokens();
+    colored_focus_ring(hdc, rect, radius, dpi, (tokens.focus_inner, tokens.text));
+}
+
+/// [`focus_ring`] with these colors of the inner and the outer stroke.
+pub fn colored_focus_ring(
+    hdc: HDC,
+    rect: windows::Win32::Foundation::RECT,
+    radius: i32,
+    dpi: u32,
+    (inner_color, outer_color): (COLORREF, COLORREF),
+) {
     let (inner, outer) = focus_widths(dpi);
     // (distance from `rect` to the stroke's outer edge, thickness, colour)
     for (reach, width, color) in [
-        (inner, inner, tokens.focus_inner),
-        (inner + outer, outer, tokens.text),
+        (inner, inner, inner_color),
+        (inner + outer, outer, outer_color),
     ] {
         let frame = windows::Win32::Foundation::RECT {
             left: rect.left - reach,
@@ -1008,104 +1095,6 @@ pub fn fluent_tab(
     }
     if look.focus {
         focus_ring_inside(hdc, rect, scaled(crate::theme::RADIUS_CONTROL, dpi), dpi);
-    }
-}
-
-/// Windows 11 ToggleSwitch row: the label on the left, "On/Off" and a
-/// 40×20 switch on the right.
-pub fn fluent_toggle(
-    hdc: HDC,
-    rect: windows::Win32::Foundation::RECT,
-    text: &mut [u16],
-    dpi: u32,
-    look: Look,
-    background: HBRUSH,
-) {
-    let tokens = crate::theme::tokens();
-    unsafe {
-        let _ = FillRect(hdc, &rect, background);
-    }
-    let on = look.selected;
-    let track_width = scaled(40, dpi);
-    let track_height = scaled(20, dpi);
-    // Keeps room right of the switch for its focus visual.
-    let x = rect.right - track_width - focus_extent(dpi);
-    let y = (rect.top + rect.bottom - track_height) / 2;
-    let (track, border) = if look.disabled {
-        (tokens.page, tokens.text_disabled)
-    } else if on {
-        let fill = if look.pressed {
-            tokens.accent_pressed
-        } else if look.hot {
-            tokens.accent_hover
-        } else {
-            tokens.accent
-        };
-        (fill, fill)
-    } else {
-        (tokens.page, tokens.text_secondary)
-    };
-    rounded(
-        hdc,
-        crate::capture::Rect::new(x, y, x + track_width, y + track_height),
-        track_height,
-        track,
-        border,
-    );
-    let knob = scaled(if look.hot || look.pressed { 14 } else { 12 }, dpi);
-    let inset = (track_height - knob) / 2;
-    let knob_x = if on {
-        x + track_width - knob - inset
-    } else {
-        x + inset
-    };
-    let knob_color = if on {
-        tokens.accent_text
-    } else {
-        tokens.text_secondary
-    };
-    rounded(
-        hdc,
-        crate::capture::Rect::new(knob_x, y + inset, knob_x + knob, y + inset + knob),
-        knob,
-        knob_color,
-        knob_color,
-    );
-    let mut state_text: Vec<u16> = if on {
-        crate::i18n::t("On")
-    } else {
-        crate::i18n::t("Off")
-    }
-    .encode_utf16()
-    .collect();
-    // Right-aligned at a fixed gap from the switch, so the gap does not
-    // change with the word.
-    let mut state_rect = windows::Win32::Foundation::RECT {
-        left: x - scaled(58, dpi),
-        right: x - scaled(8, dpi),
-        ..rect
-    };
-    ui_text(
-        hdc,
-        &mut state_text,
-        &mut state_rect,
-        dpi,
-        tokens.text_secondary,
-        Align::Right,
-    );
-    let mut label = windows::Win32::Foundation::RECT {
-        right: state_rect.left - scaled(8, dpi),
-        ..rect
-    };
-    ui_text(hdc, text, &mut label, dpi, tokens.text, Align::Left);
-    if look.focus {
-        let switch = windows::Win32::Foundation::RECT {
-            left: x,
-            top: y,
-            right: x + track_width,
-            bottom: y + track_height,
-        };
-        focus_ring(hdc, switch, track_height / 2, dpi);
     }
 }
 

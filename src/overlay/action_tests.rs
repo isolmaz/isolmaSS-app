@@ -644,12 +644,12 @@ fn state_with_toolbar() -> OverlayState {
 #[test]
 fn the_command_menu_lists_every_tool_even_when_the_strip_is_collapsed() {
     let mut state = state_with_toolbar();
-    state.active_tool = ToolKind::Text;
+    state.active_tool = ToolKind::Highlight;
     let shown = state.toolbar.as_ref().unwrap().buttons.clone();
     assert!(
         !shown
             .iter()
-            .any(|b| b.item == ToolbarItem::Tool(ToolKind::Text))
+            .any(|b| b.item == ToolbarItem::Tool(ToolKind::Highlight))
     );
     let menu = state.command_menu_buttons().expect("a toolbar is laid out");
     assert_eq!(
@@ -666,26 +666,24 @@ fn the_command_menu_lists_every_tool_even_when_the_strip_is_collapsed() {
     assert_eq!(
         &items[undo - MORE_TOOLS.len()..undo],
         &[
+            ToolbarItem::Tool(ToolKind::ColorPicker),
             ToolbarItem::Tool(ToolKind::Ellipse),
             ToolbarItem::Tool(ToolKind::Line),
             ToolbarItem::Tool(ToolKind::Highlight),
-            ToolbarItem::Tool(ToolKind::Text),
             ToolbarItem::Tool(ToolKind::Step),
-            ToolbarItem::Tool(ToolKind::Blur),
             ToolbarItem::Tool(ToolKind::Redact),
-            ToolbarItem::Tool(ToolKind::ColorPicker),
         ]
     );
-    let text = menu
+    let highlighter = menu
         .iter()
-        .find(|b| b.item == ToolbarItem::Tool(ToolKind::Text))
+        .find(|b| b.item == ToolbarItem::Tool(ToolKind::Highlight))
         .unwrap();
-    assert!(text.is_checked && text.is_enabled);
-    let blur = menu
+    assert!(highlighter.is_checked && highlighter.is_enabled);
+    let redact = menu
         .iter()
-        .find(|b| b.item == ToolbarItem::Tool(ToolKind::Blur))
+        .find(|b| b.item == ToolbarItem::Tool(ToolKind::Redact))
         .unwrap();
-    assert!(!blur.is_checked);
+    assert!(!redact.is_checked);
 }
 
 #[test]
@@ -779,20 +777,20 @@ fn the_command_menu_offers_every_command_without_a_button_next_to_its_kin() {
         .iter()
         .map(|button| button.item)
         .collect();
-    let save = items
+    let copy = items
         .iter()
-        .position(|item| *item == ToolbarItem::Action(ToolbarAction::Save))
+        .position(|item| *item == ToolbarItem::Action(ToolbarAction::Copy))
         .unwrap();
     assert_eq!(
-        &items[save..],
+        &items[copy..],
         &[
+            ToolbarItem::Action(ToolbarAction::Copy),
+            ToolbarItem::Action(ToolbarAction::CopyText),
             ToolbarItem::Action(ToolbarAction::Save),
             ToolbarItem::Action(ToolbarAction::SaveAs),
-            ToolbarItem::Action(ToolbarAction::Copy),
             ToolbarItem::Action(ToolbarAction::Upload),
             ToolbarItem::Action(ToolbarAction::UploadOptions),
             ToolbarItem::Action(ToolbarAction::Pin),
-            ToolbarItem::Action(ToolbarAction::CopyText),
             ToolbarItem::Action(ToolbarAction::RedactSensitive),
             ToolbarItem::Action(ToolbarAction::SelectMonitor),
             ToolbarItem::Action(ToolbarAction::Settings),
@@ -803,7 +801,6 @@ fn the_command_menu_offers_every_command_without_a_button_next_to_its_kin() {
         ToolbarAction::SaveAs,
         ToolbarAction::UploadOptions,
         ToolbarAction::Pin,
-        ToolbarAction::CopyText,
         ToolbarAction::RedactSensitive,
         ToolbarAction::SelectMonitor,
     ] {

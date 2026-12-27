@@ -312,6 +312,29 @@ fn the_border_moves_the_region_with_its_annotations() {
 }
 
 #[test]
+fn a_region_without_a_size_readout_moves_by_its_border_and_the_arrow_keys() {
+    let mut state = with_toolbar();
+    state.active_tool = ToolKind::Select;
+    state.set_selection_active(Rect::new(20, 10, 620, 470));
+    state.composite_scene();
+    assert_eq!(state.hud_rect, None, "no room for it outside");
+    let mut editor = Editor::new(state);
+    assert_eq!(editor.state.cursor_at((18, 100)), IDC_SIZEALL);
+    editor.drag((18, 100), (23, 104));
+    assert_eq!(
+        editor.state.committed_selection(),
+        Some(Rect::new(25, 14, 625, 474))
+    );
+    // The right arrow key, with a drawing tool too.
+    editor.state.active_tool = ToolKind::Rectangle;
+    editor.send(WM_OVERLAY_KEYDOWN, 39, 0);
+    assert_eq!(
+        editor.state.committed_selection(),
+        Some(Rect::new(26, 14, 626, 474))
+    );
+}
+
+#[test]
 fn what_a_redaction_covers_stays_under_it_when_the_region_is_dragged() {
     let redaction = AnnotationKind::Redact {
         rect: Rect::new(140, 140, 260, 260),
