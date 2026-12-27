@@ -22,7 +22,7 @@ Ctrl+U uploads the capture to your Worker and copies the link. Anyone you send i
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/share-dark.gif">
-  <img src="docs/media/share-light.gif" alt="Uploading with Ctrl+U, then the share page in a browser">
+  <img src="docs/media/share-light.gif" alt="Uploading, then the share page in a browser">
 </picture>
 
 The Cloudflare window shows your Worker's usage, warns when a limit is near, sets your limits and lists your images. Deleting an image stops its link at once.
