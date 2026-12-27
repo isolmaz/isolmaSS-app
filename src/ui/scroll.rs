@@ -991,6 +991,17 @@ mod tests {
     }
 
     #[test]
+    fn the_content_stays_while_no_control_has_the_focus() {
+        let (dialog, _, last) = dialog(TALL);
+        let window = dialog.window;
+        let halfway = (TALL / 2) as usize;
+        on_scroll_bar(window, WPARAM(halfway << 16 | SB_THUMBTRACK.0 as usize));
+        let _ = unsafe { SetFocus(window) };
+        assert_eq!(follow_focus(window, last), window);
+        assert_eq!(offset(window), TALL / 2);
+    }
+
+    #[test]
     fn the_first_control_comes_with_all_that_stands_over_it() {
         let dialog = TestDialog::new();
         let window = dialog.window;
