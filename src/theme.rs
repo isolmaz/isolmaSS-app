@@ -217,9 +217,6 @@ pub struct Tokens {
     /// Ghost and toolbar buttons under the pointer, and while pressed.
     pub subtle_hover: COLORREF,
     pub subtle_pressed: COLORREF,
-    /// Background and text of the selected item in a list.
-    pub selection: COLORREF,
-    pub selection_text: COLORREF,
     /// Failure text and glyphs on `page`/`card`.
     pub critical: COLORREF,
     /// Inner stroke of the focus visual; contrasts with `text`, the outer stroke.
@@ -349,8 +346,6 @@ pub const fn tokens_for(theme: Theme) -> Tokens {
             control_hover: rgb(0xF9F9F9),
             subtle_hover: rgb(0xF0F0F0),
             subtle_pressed: rgb(0xEAEAEA),
-            selection: rgb(0xF0F0F0),
-            selection_text: rgb(0x1A1A1A),
             critical: rgb(0xC42B1C),
             focus_inner: rgb(0xFFFFFF),
         },
@@ -371,8 +366,6 @@ pub const fn tokens_for(theme: Theme) -> Tokens {
             control_hover: rgb(0x323232),
             subtle_hover: rgb(0x383838),
             subtle_pressed: rgb(0x333333),
-            selection: rgb(0x383838),
-            selection_text: rgb(0xFFFFFF),
             critical: rgb(0xFF99A4),
             focus_inner: rgb(0x1A1A1A),
         },
@@ -493,8 +486,6 @@ fn contrast_tokens(colors: &SystemColors) -> Tokens {
         control_hover: colors.window,
         subtle_hover: colors.window,
         subtle_pressed: colors.window,
-        selection: colors.highlight,
-        selection_text: colors.highlight_text,
         critical: colors.window_text,
         focus_inner: colors.window,
     }

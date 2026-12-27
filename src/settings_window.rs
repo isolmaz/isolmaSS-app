@@ -1,32 +1,33 @@
-//! Compact native settings dialog in one column: the capture shortcut, the settings that matter
-//! most, and the others under "More settings". Every change is stored at once. It scrolls only when
-//! the screen is too low for all of it.
-use crate::drawing::{Look, TextStyle, text_width};
+//! Compact native settings dialog in one column: the capture shortcut and under it the settings in
+//! groups, in the order in which a capture goes. The window has one height and scrolls. Every
+//! change is stored at once.
+use crate::drawing::{Look, text_width, with_font};
 use crate::hotkey::{HotkeyConfig, PrintScreenOption};
 use crate::i18n::LanguagePreference;
 use crate::settings::{SaveFormat, Settings};
 use crate::theme::ThemePreference;
-use crate::ui::{focus, scroll};
+use crate::ui::form::rows::{self, LINE, WIDTH};
+use crate::ui::form::{self, combo, scale};
+use crate::ui::scroll;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
-    ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW,
+    TRANSPARENT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, IsWindowEnabled, SetActiveWindow, SetFocus, VK_ESCAPE, VK_RETURN,
+    EnableWindow, IsWindowEnabled, SetActiveWindow, SetFocus, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
-mod combo;
 mod layout;
-mod style;
-use layout::WIDTH;
+mod shortcut;
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("isolmaSS_SettingsClass");
 /// Posted when the user is done with the combo box `wparam`: `lparam` is 1 for a choice and 0 for a
@@ -52,8 +53,6 @@ pub struct SettingsWindowState {
     /// version that takes the place of `{}` in it.
     update_message: (&'static str, String),
     update_frame: u8,
-    /// Whether "More settings" is open.
-    more_open: bool,
     recording_hotkey: bool,
     original_hotkey: HotkeyConfig,
     print_screen: PrintScreenOption,
@@ -62,6 +61,7 @@ pub struct SettingsWindowState {
     owner: Option<HWND>,
     font: HFONT,
     small_font: HFONT,
+    heading_font: HFONT,
     /// The lines between the rows, painted behind the controls.
     lines: Vec<i32>,
     page_brush: HBRUSH,
@@ -77,7 +77,6 @@ impl SettingsWindowState {
             update_status: UpdateStatus::Idle,
             update_message: ("", String::new()),
             update_frame: 0,
-            more_open: false,
             recording_hotkey: false,
             original_hotkey: current.hotkey.clone(),
             print_screen: PrintScreenOption::Hidden,
@@ -85,6 +84,7 @@ impl SettingsWindowState {
             owner,
             font: HFONT::default(),
             small_font: HFONT::default(),
+            heading_font: HFONT::default(),
             lines: Vec::new(),
             page_brush: HBRUSH::default(),
             input_brush: HBRUSH::default(),
@@ -102,7 +102,7 @@ impl SettingsWindowState {
     }
 
     fn refresh_brushes(&mut self) {
-        let palette = style::palette();
+        let palette = form::palette();
         delete_objects([self.page_brush.0, self.input_brush.0]);
         unsafe {
             self.page_brush = CreateSolidBrush(palette.page);
@@ -110,13 +110,21 @@ impl SettingsWindowState {
         }
     }
 
+    fn fonts(&self) -> [*mut std::ffi::c_void; 3] {
+        [self.font.0, self.small_font.0, self.heading_font.0]
+    }
+
     fn refresh_fonts(&mut self, hwnd: HWND) {
-        let previous = [self.font.0, self.small_font.0];
+        let previous = self.fonts();
         let font = |(size, weight)| crate::theme::create_ui_font(self.dpi, size, weight);
-        (self.font, self.small_font) = (font(style::LABEL), font(style::SMALL));
+        self.font = font(form::LABEL);
+        self.small_font = font(form::SMALL);
+        self.heading_font = font(form::HEADING);
         for id in ALL_CONTROLS {
             let font = if SMALL_TEXT_IDS.contains(id) {
                 self.small_font
+            } else if HEADING_IDS.contains(id) {
+                self.heading_font
             } else {
                 self.font
             };
@@ -130,7 +138,7 @@ impl SettingsWindowState {
     }
 }
 
-fn delete_objects(objects: [*mut std::ffi::c_void; 2]) {
+fn delete_objects<const N: usize>(objects: [*mut std::ffi::c_void; N]) {
     for object in objects.into_iter().filter(|object| !object.is_null()) {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(object));
@@ -140,7 +148,7 @@ fn delete_objects(objects: [*mut std::ffi::c_void; 2]) {
 
 impl Drop for SettingsWindowState {
     fn drop(&mut self) {
-        delete_objects([self.font.0, self.small_font.0]);
+        delete_objects(self.fonts());
         delete_objects([self.page_brush.0, self.input_brush.0]);
     }
 }
@@ -160,12 +168,14 @@ const ID_PRINT_SCREEN_NOTE: i32 = 117;
 const ID_HOTKEY_RECORD: i32 = 200;
 /// Switches the PrintScreen option of Windows.
 const ID_PRINT_SCREEN: i32 = 201;
-/// Shows and hides the rows of the settings that are changed rarely.
-const ID_MORE: i32 = 202;
 
 /// The controls whose text is fixed apart from the language; [`fixed_text`] gives it.
 /// The controls that show values are set elsewhere.
-const FIXED_TEXT_IDS: [i32; 16] = [
+const FIXED_TEXT_IDS: [i32; 19] = [
+    ID_HEADING_CAPTURE,
+    ID_HEADING_SAVING,
+    ID_HEADING_SHARING,
+    ID_HEADING_APP,
     ID_LABEL_FOLDER,
     ID_LABEL_MAGNIFIER,
     ID_LABEL_CLOUD,
@@ -174,7 +184,6 @@ const FIXED_TEXT_IDS: [i32; 16] = [
     ID_LABEL_THEME,
     ID_LABEL_LANGUAGE,
     ID_BROWSE,
-    ID_MORE,
     ID_CHECK_UPDATE,
     ID_WINDOW_SNAP,
     ID_CLOSE_AFTER_ACTION,
@@ -188,6 +197,10 @@ const FIXED_TEXT_IDS: [i32; 16] = [
 /// of it, from [`link`].
 fn fixed_text(id: i32) -> &'static str {
     match id {
+        ID_HEADING_CAPTURE => crate::i18n::t("Capture"),
+        ID_HEADING_SAVING => crate::i18n::t("Copying and saving"),
+        ID_HEADING_SHARING => crate::i18n::t("Sharing"),
+        ID_HEADING_APP => crate::i18n::t("App"),
         ID_LABEL_FOLDER => crate::i18n::t("Folder"),
         ID_LABEL_MAGNIFIER => crate::i18n::t("Magnifier"),
         ID_LABEL_CLOUD => crate::i18n::t("Cloudflare sharing"),
@@ -196,7 +209,6 @@ fn fixed_text(id: i32) -> &'static str {
         ID_LABEL_THEME => crate::i18n::t("Theme"),
         ID_LABEL_LANGUAGE => crate::i18n::t("Language"),
         ID_BROWSE => crate::i18n::t("Change folder"),
-        ID_MORE => crate::i18n::t("More settings"),
         ID_CHECK_UPDATE => crate::i18n::t("Check for updates"),
         ID_WINDOW_SNAP => crate::i18n::t("Click a window to select it"),
         ID_CLOSE_AFTER_ACTION => crate::i18n::t("Close the editor after copying or saving"),
@@ -208,19 +220,31 @@ fn fixed_text(id: i32) -> &'static str {
     }
 }
 
-/// The text that the link `id` shows, and its type. The label of the row says what it changes; a
-/// screen reader reads that from the text of the window, which contains this one.
-fn link(settings: &Settings, id: i32) -> (&'static str, TextStyle) {
+/// The text that the link `id` shows. The label of the row says what it changes; a screen reader
+/// reads that from the text of the window, which contains this one.
+fn link(settings: &Settings, id: i32) -> &'static str {
     match id {
-        ID_BROWSE => (crate::i18n::t("Change"), style::LABEL),
-        ID_CHECK_UPDATE => (crate::i18n::t("Check"), style::SMALL),
-        _ if settings.cloud_url.is_some() => (crate::i18n::t("Manage"), style::LABEL),
-        _ => (crate::i18n::t("Connect"), style::LABEL),
+        ID_BROWSE => crate::i18n::t("Change"),
+        ID_CHECK_UPDATE => crate::i18n::t("Check"),
+        _ if settings.cloud_url.is_some() => crate::i18n::t("Manage"),
+        _ => crate::i18n::t("Connect"),
     }
 }
 
+/// Whether the link `id` does nothing for now, because an update is already on its way. It is not
+/// disabled, so that it keeps the focus: the window would scroll to the control that gets it.
+fn is_resting(state: &SettingsWindowState, id: i32) -> bool {
+    id == ID_CHECK_UPDATE && state.update_status != UpdateStatus::Idle
+}
+
+/// Whether the pointer is a hand over the control `child`.
+fn is_active_link(state: &SettingsWindowState, child: HWND) -> bool {
+    let id = unsafe { GetDlgCtrlID(child) };
+    LINK_IDS.contains(&id) && !is_resting(state, id)
+}
+
 /// The controls with text in the small type.
-const SMALL_TEXT_IDS: [i32; 3] = [ID_HOTKEY_NOTE, ID_PRINT_SCREEN_NOTE, ID_UPDATE_STATUS];
+const SMALL_TEXT_IDS: [i32; 2] = [ID_HOTKEY_NOTE, ID_PRINT_SCREEN_NOTE];
 /// The controls that show a link, over which the pointer is a hand.
 const LINK_IDS: [i32; 4] = [ID_HOTKEY_RECORD, ID_BROWSE, ID_OPEN_CLOUD, ID_CHECK_UPDATE];
 
@@ -246,6 +270,13 @@ const ID_LABEL_THEME: i32 = 716;
 const ID_LABEL_LANGUAGE: i32 = 717;
 const ID_LABEL_MAGNIFIER: i32 = 718;
 const ID_LABEL_CLOUD: i32 = 719;
+
+const ID_HEADING_CAPTURE: i32 = 720;
+const ID_HEADING_SAVING: i32 = 721;
+const ID_HEADING_SHARING: i32 = 722;
+const ID_HEADING_APP: i32 = 723;
+/// The names of the groups of rows.
+const HEADING_IDS: std::ops::RangeInclusive<i32> = ID_HEADING_CAPTURE..=ID_HEADING_APP;
 
 const ALL_CONTROLS: &[i32] = &[
     ID_BROWSE,
@@ -277,14 +308,13 @@ const ALL_CONTROLS: &[i32] = &[
     ID_HOTKEY_NOTE,
     ID_PRINT_SCREEN_NOTE,
     ID_PRINT_SCREEN,
-    ID_MORE,
+    ID_HEADING_CAPTURE,
+    ID_HEADING_SAVING,
+    ID_HEADING_SHARING,
+    ID_HEADING_APP,
 ];
 
 const QUALITIES: [u8; 3] = [80, 90, 100];
-
-fn scale(value: i32, dpi: u32) -> i32 {
-    value * dpi as i32 / 96
-}
 
 /// The design pixels that have room for `value` device pixels.
 fn unscale(value: i32, dpi: u32) -> i32 {
@@ -342,7 +372,7 @@ fn create_combo(parent: HWND, id: i32) -> Result<HWND> {
 }
 
 /// Design pixels the text of note `id` needs when word-wrapped to `width`
-/// design pixels in the note's font: at least one line, 0 while it is empty.
+/// design pixels in the note's font, 0 while it is empty.
 fn measure_note(hwnd: HWND, dpi: u32, id: i32, width: i32) -> i32 {
     let Some(note) = control(hwnd, id) else {
         return 0;
@@ -373,16 +403,30 @@ fn measure_note(hwnd: HWND, dpi: u32, id: i32, width: i32) -> i32 {
         SelectObject(dc, previous);
         ReleaseDC(hwnd, dc);
     }
-    unscale(rect.bottom, dpi).max(layout::SMALL_LINE)
+    unscale(rect.bottom, dpi)
+}
+
+/// Device pixels between the top of the version's row of text and the text. Windows centers only a
+/// text of one line in its height, like the link beside it, and this one wraps.
+fn above_version(hwnd: HWND, dpi: u32) -> i32 {
+    let mut metrics = TEXTMETRICW::default();
+    let (size, weight) = form::LABEL;
+    unsafe {
+        let dc = GetDC(hwnd);
+        with_font(dc, -scale(size, dpi), weight, || {
+            let _ = GetTextMetricsW(dc, &mut metrics);
+        });
+        ReleaseDC(hwnd, dc);
+    }
+    (scale(LINE, dpi) - metrics.tmHeight) / 2
 }
 
 /// Design pixels that the text of the link `id` is wide.
 fn link_width(hwnd: HWND, state: &SettingsWindowState, id: i32) -> i32 {
-    let (text, style) = link(&state.settings, id);
-    let text: Vec<u16> = text.encode_utf16().collect();
+    let text: Vec<u16> = link(&state.settings, id).encode_utf16().collect();
     let width = unsafe {
         let dc = GetDC(hwnd);
-        let width = text_width(dc, &text, state.dpi, style);
+        let width = text_width(dc, &text, state.dpi, form::LABEL);
         ReleaseDC(hwnd, dc);
         width
     };
@@ -402,46 +446,53 @@ fn set_text(hwnd: HWND, id: i32, text: &str) {
     }
 }
 
-/// Shows the controls that the state calls for, lays them out at the scale of the window and gives
-/// the window the size its content needs. A hidden control is out of the Tab order too.
-fn relayout(hwnd: HWND, state: &mut SettingsWindowState, place: scroll::Place) {
+/// Lays the window out where it is, after its content has changed.
+fn relayout(hwnd: HWND, state: &mut SettingsWindowState) {
+    lay_out(hwnd, state, state.dpi, scroll::Place::Keep);
+}
+
+/// Shows the controls that the state calls for, each at its place at the scale of the window. That
+/// of the layout before was `previous`.
+fn lay_out(hwnd: HWND, state: &mut SettingsWindowState, previous: u32, place: scroll::Place) {
     let dpi = state.dpi;
+    let note = |id| match measure_note(hwnd, dpi, id, rows::TEXT) {
+        0 => 0,
+        height => height.max(layout::SMALL_LINE),
+    };
     let check_link = link_width(hwnd, state, ID_CHECK_UPDATE);
-    let beside_check = layout::before_link(check_link);
+    let beside_check = rows::before_link(check_link);
     let layout = layout::arrange(&layout::Measured {
-        hotkey_note: measure_note(hwnd, dpi, ID_HOTKEY_NOTE, layout::TEXT),
-        print_screen_note: measure_note(hwnd, dpi, ID_PRINT_SCREEN_NOTE, layout::TEXT),
-        version: measure_note(hwnd, dpi, ID_UPDATE_STATUS, beside_check),
+        hotkey_note: note(ID_HOTKEY_NOTE),
+        print_screen_note: note(ID_PRINT_SCREEN_NOTE),
+        version: measure_note(hwnd, dpi, ID_UPDATE_STATUS, beside_check).max(LINE),
         folder_link: link_width(hwnd, state, ID_BROWSE),
         cloud_link: link_width(hwnd, state, ID_OPEN_CLOUD),
         check_link,
-        open: state.more_open,
         jpeg: state.settings.save_format == SaveFormat::Jpeg,
         busy: state.update_status == UpdateStatus::Busy,
     });
-    let scrolled = scroll::offset(hwnd);
-    for &id in ALL_CONTROLS {
-        let Some(child) = control(hwnd, id) else {
-            continue;
-        };
-        let placed = layout.controls.iter().find(|(placed, _)| *placed == id);
-        let Some(&(_, bounds)) = placed else {
-            focus::leave(hwnd, child);
-            unsafe {
-                let _ = ShowWindow(child, SW_HIDE);
-            }
-            continue;
-        };
-        let (x, y, width, height) = layout::in_window(id, bounds, dpi);
-        unsafe {
-            let _ = MoveWindow(child, x, y - scrolled, width, height, false);
-            let _ = ShowWindow(child, SW_SHOW);
-        }
-    }
-    // The resize repaints the window, with these lines.
+    let above_version = above_version(hwnd, dpi);
+    let controls: Vec<_> = ALL_CONTROLS
+        .iter()
+        .filter_map(|&id| {
+            let bounds = layout.bounds(id).map(|bounds| {
+                let drawn = layout::is_drawn(id);
+                let (x, y, width, height) = rows::in_window(bounds, drawn, dpi);
+                let down = if id == ID_UPDATE_STATUS {
+                    above_version
+                } else {
+                    0
+                };
+                (x, y + down, width, height)
+            });
+            Some((control(hwnd, id)?, bounds))
+        })
+        .collect();
+    // The new layout is painted with these lines.
     state.lines = layout.lines;
-    let size = (scale(WIDTH, dpi), scale(layout.height, dpi));
-    scroll::resize(hwnd, size, place);
+    let content = (scale(WIDTH, dpi), scale(layout.bottom, dpi));
+    let view = Some(scale(rows::VIEW, dpi));
+    scroll::lay_out(hwnd, &controls, content, view, (previous, dpi), place);
 }
 
 /// Paints the page and the lines between the rows.
@@ -452,43 +503,13 @@ fn paint_surface(hwnd: HWND, state: &SettingsWindowState, hdc: HDC) {
         let _ = FillRect(hdc, &client, state.page_brush);
     }
     let dpi = state.dpi;
-    let color = style::palette().line;
-    let (left, right) = layout::EDGES;
+    let color = form::palette().line;
+    let (left, right) = rows::EDGES;
     let ends = (scale(left, dpi), scale(right, dpi));
     let scrolled = scroll::offset(hwnd);
     for &line in &state.lines {
-        style::line(hdc, ends, scale(line, dpi) - scrolled, dpi, color);
+        form::line(hdc, ends, scale(line, dpi) - scrolled, dpi, color);
     }
-}
-
-fn draw_progress(draw: &windows::Win32::UI::Controls::NMCUSTOMDRAW, state: &SettingsWindowState) {
-    let mut rect = RECT::default();
-    unsafe {
-        let _ = GetClientRect(draw.hdr.hwndFrom, &mut rect);
-        let _ = FillRect(draw.hdc, &rect, state.page_brush);
-    }
-    let width = rect.right - rect.left;
-    if width <= 2 {
-        return;
-    }
-    let palette = style::palette();
-    let top = scale(2, state.dpi);
-    let bottom = top + scale(3, state.dpi).max(2);
-    let corner = crate::drawing::corner_diameter(crate::theme::RADIUS_CONTROL, state.dpi);
-    let bar = |left, right, color| {
-        let rect = crate::capture::Rect::new(left, top, right, bottom);
-        crate::drawing::solid(draw.hdc, rect, corner, color);
-    };
-    bar(0, width, palette.outline);
-    let segment = (width / 5).max(scale(32, state.dpi)).min(width);
-    let travel = width - segment;
-    let phase = i32::from(state.update_frame);
-    let offset = if phase < 18 {
-        travel * phase / 18
-    } else {
-        travel * (36 - phase) / 18
-    };
-    bar(offset, offset + segment, palette.link);
 }
 
 fn draw_button(draw: &windows::Win32::UI::Controls::NMCUSTOMDRAW, state: &SettingsWindowState) {
@@ -498,34 +519,32 @@ fn draw_button(draw: &windows::Win32::UI::Controls::NMCUSTOMDRAW, state: &Settin
         let _ = GetClientRect(draw.hdr.hwndFrom, &mut rect);
         let _ = FillRect(draw.hdc, &rect, state.page_brush);
     }
-    let palette = style::palette();
-    let canvas = style::Canvas {
+    let palette = form::palette();
+    let mut look = Look::from_custom_draw(draw);
+    look.disabled |= is_resting(state, id);
+    let canvas = form::Canvas {
         hdc: draw.hdc,
         rect,
         dpi: state.dpi,
-        look: Look::from_custom_draw(draw),
+        look,
         palette: &palette,
     };
     match id {
         ID_HOTKEY_RECORD if state.recording_hotkey => {
             let prompt = crate::i18n::t("Press the new shortcut");
-            canvas.shortcut(&[prompt], (crate::i18n::t("Esc cancels"), ""), true);
+            let texts = (crate::i18n::t("Esc cancels"), "");
+            shortcut::draw(&canvas, &[prompt], texts, true);
         }
         ID_HOTKEY_RECORD => {
             let keys: Vec<&str> = state.settings.hotkey.description.split('+').collect();
             let caption = format!("{} · ", crate::i18n::t("Press to take a screenshot"));
-            canvas.shortcut(&keys, (caption.as_str(), crate::i18n::t("Change")), false);
+            let texts = (caption.as_str(), crate::i18n::t("Change"));
+            shortcut::draw(&canvas, &keys, texts, false);
         }
-        ID_PRINT_SCREEN => canvas.button(print_screen_texts(state.print_screen).1),
-        ID_MORE => canvas.disclosure(
-            fixed_text(id),
-            crate::i18n::t("format, theme, language, notifications"),
-        ),
+        ID_PRINT_SCREEN => canvas.button(print_screen_texts(state.print_screen).1, palette.text),
+        ID_UPDATE_PROGRESS => canvas.progress(state.update_frame),
         _ if TOGGLES.contains(&id) => canvas.switch(fixed_text(id)),
-        _ => {
-            let (text, style) = link(&state.settings, id);
-            canvas.link(text, style);
-        }
+        _ => canvas.link(link(&state.settings, id), palette.link),
     }
 }
 
@@ -544,6 +563,10 @@ fn create_settings_controls(hwnd: HWND) -> Result<()> {
     let value = |id, style| text(id, "", RIGHT | CENTER_VERTICALLY | style);
     let button = |id, style| create_button(hwnd, id, fixed_text(id), style);
     let toggle = |id| button(id, BS_AUTOCHECKBOX);
+    let combo = |label_id, id| {
+        label(label_id)?;
+        create_combo(hwnd, id)
+    };
 
     // BS_NOTIFY reports BN_KILLFOCUS, which ends a recording in progress.
     button(ID_HOTKEY_RECORD, BS_PUSHBUTTON | BS_NOTIFY)?;
@@ -551,33 +574,31 @@ fn create_settings_controls(hwnd: HWND) -> Result<()> {
     text(ID_PRINT_SCREEN_NOTE, "", CENTER)?;
     button(ID_PRINT_SCREEN, BS_PUSHBUTTON)?;
 
+    label(ID_HEADING_CAPTURE)?;
+    toggle(ID_WINDOW_SNAP)?;
+    combo(ID_LABEL_MAGNIFIER, ID_MAGNIFIER)?;
+
+    label(ID_HEADING_SAVING)?;
     label(ID_LABEL_FOLDER)?;
     // The name of a folder can contain an "&".
     value(ID_FOLDER_LABEL, NO_PREFIX | END_ELLIPSIS)?;
     button(ID_BROWSE, BS_PUSHBUTTON)?;
-    label(ID_LABEL_MAGNIFIER)?;
-    create_combo(hwnd, ID_MAGNIFIER)?;
+    combo(ID_LABEL_FORMAT, ID_FORMAT)?;
+    combo(ID_LABEL_QUALITY, ID_QUALITY)?;
     toggle(ID_SAVE_COPIES)?;
-    toggle(ID_START_WITH_WINDOWS)?;
+    toggle(ID_NOTIFY_AFTER_SAVE)?;
+    toggle(ID_CLOSE_AFTER_ACTION)?;
+
+    label(ID_HEADING_SHARING)?;
     label(ID_LABEL_CLOUD)?;
     value(ID_CLOUD_STATUS, 0)?;
     button(ID_OPEN_CLOUD, BS_PUSHBUTTON)?;
 
-    // A button that stays pressed tells a screen reader whether the section is open.
-    button(ID_MORE, BS_AUTOCHECKBOX | BS_PUSHLIKE)?;
-    label(ID_LABEL_FORMAT)?;
-    create_combo(hwnd, ID_FORMAT)?;
-    label(ID_LABEL_QUALITY)?;
-    create_combo(hwnd, ID_QUALITY)?;
-    toggle(ID_CLOSE_AFTER_ACTION)?;
-    toggle(ID_NOTIFY_AFTER_SAVE)?;
-    toggle(ID_WINDOW_SNAP)?;
-    label(ID_LABEL_THEME)?;
-    create_combo(hwnd, ID_THEME)?;
-    label(ID_LABEL_LANGUAGE)?;
-    create_combo(hwnd, ID_LANGUAGE)?;
+    label(ID_HEADING_APP)?;
+    combo(ID_LABEL_LANGUAGE, ID_LANGUAGE)?;
+    combo(ID_LABEL_THEME, ID_THEME)?;
+    toggle(ID_START_WITH_WINDOWS)?;
     toggle(ID_CHECK_UPDATES)?;
-
     text(ID_UPDATE_STATUS, env!("CARGO_PKG_VERSION"), 0)?;
     button(ID_CHECK_UPDATE, BS_PUSHBUTTON)?;
     create_control(
@@ -706,7 +727,7 @@ fn refresh_cloud(hwnd: HWND, settings: &Settings) {
 /// [`refresh_cloud`] in the open window, where the link takes the room that it needs.
 fn show_cloud(hwnd: HWND, state: &mut SettingsWindowState) {
     refresh_cloud(hwnd, &state.settings);
-    relayout(hwnd, state, scroll::Place::Keep);
+    relayout(hwnd, state);
 }
 
 /// The item data of the entry that stands for the stored setting in the combo box `id`.
@@ -866,11 +887,13 @@ fn set_update_status(
     }
     state.update_message = (crate::i18n::english_of(message), version.to_owned());
     refresh_update_message(owner, state);
-    if let Some(button) = control(owner, ID_CHECK_UPDATE) {
-        focus::set_enabled(owner, button, status == UpdateStatus::Idle);
-    }
+    let row = control(owner, ID_UPDATE_STATUS).filter(|row| scroll::shows(owner, *row));
     // The progress bar comes and goes with the check, and the message makes room for itself.
-    relayout(owner, state, scroll::Place::Keep);
+    relayout(owner, state);
+    if let Some(row) = row {
+        // The last row grows down out of the window with a longer message.
+        scroll::reveal(owner, row);
+    }
 }
 
 /// Shows the version of isolmaSS and the update message in the current language.
@@ -884,32 +907,9 @@ fn refresh_update_message(hwnd: HWND, state: &SettingsWindowState) {
     set_text(hwnd, ID_UPDATE_STATUS, &text);
 }
 
-/// Gives the native controls the style of the theme, and the title bar the color of the page.
-fn theme_window(hwnd: HWND) {
-    use windows::Win32::Graphics::Dwm::{
-        DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DwmSetWindowAttribute,
-    };
-    // A contrast theme has a title bar color of its own.
-    let caption = if crate::theme::high_contrast() {
-        DWMWA_COLOR_DEFAULT
-    } else {
-        style::palette().page.0
-    };
-    unsafe {
-        crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
-        // Windows 10 refuses the color and keeps its title bar.
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&raw const caption).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-    }
-}
-
 fn apply_theme(hwnd: HWND, state: &mut SettingsWindowState) {
     crate::theme::set_preference(state.settings.theme_preference);
-    theme_window(hwnd);
+    form::theme_window(hwnd);
     state.refresh_brushes();
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
@@ -1012,7 +1012,7 @@ fn apply_selection(hwnd: HWND, state: &mut SettingsWindowState, id: i32) -> Stor
     match id {
         ID_FORMAT if changed => {
             // JPEG has a quality, which is a row of its own.
-            relayout(hwnd, state, scroll::Place::Keep);
+            relayout(hwnd, state);
         }
         ID_THEME if changed => apply_theme(hwnd, state),
         ID_LANGUAGE if changed => apply_language(hwnd, state),
@@ -1081,7 +1081,7 @@ fn retranslate(hwnd: HWND, state: &mut SettingsWindowState) {
     refresh_cloud(hwnd, &state.settings);
     refresh_update_message(hwnd, state);
     fill_choice_combos(hwnd, &state.settings);
-    relayout(hwnd, state, scroll::Place::Keep);
+    relayout(hwnd, state);
 }
 
 /// Starts listening for a new shortcut on the record button.
@@ -1153,7 +1153,7 @@ fn refresh_shortcut_notes(
 /// [`refresh_shortcut_notes`] in the open window, which makes room for them.
 fn show_shortcut_notes(hwnd: HWND, state: &mut SettingsWindowState, refusal: Option<String>) {
     if refresh_shortcut_notes(hwnd, state, refusal) {
-        relayout(hwnd, state, scroll::Place::Keep);
+        relayout(hwnd, state);
     }
 }
 
@@ -1172,27 +1172,8 @@ fn switch_print_screen_option(hwnd: HWND, state: &mut SettingsWindowState) {
     show_shortcut_notes(hwnd, state, None);
 }
 
-/// Shows or hides the rows of "More settings".
-fn toggle_more(hwnd: HWND, state: &mut SettingsWindowState) {
-    state.more_open = !state.more_open;
-    set_check(hwnd, ID_MORE, state.more_open);
-    // A screen reader can press the button while a control has the focus that goes away with it.
-    let focus = Some(unsafe { GetFocus() });
-    let mut rows = layout::OPEN_ROWS.iter();
-    if !state.more_open
-        && rows.any(|(_, id)| control(hwnd, *id) == focus)
-        && let Some(button) = control(hwnd, ID_MORE)
-    {
-        unsafe {
-            let _ = SetFocus(button);
-        }
-    }
-    relayout(hwnd, state, scroll::Place::Keep);
-}
-
 fn apply_button_action(hwnd: HWND, state: &mut SettingsWindowState, id: i32) -> Stored<()> {
     match id {
-        ID_MORE => toggle_more(hwnd, state),
         ID_HOTKEY_RECORD => begin_recording(hwnd, state),
         ID_PRINT_SCREEN => switch_print_screen_option(hwnd, state),
         ID_BROWSE => match choose_folder(hwnd) {
@@ -1219,7 +1200,7 @@ fn apply_button_action(hwnd: HWND, state: &mut SettingsWindowState, id: i32) -> 
             adopt_stored(&mut state.settings);
             show_cloud(hwnd, state);
         }
-        ID_CHECK_UPDATE => {
+        ID_CHECK_UPDATE if !is_resting(state, id) => {
             let message = if crate::updater::run_manual_update_check() {
                 crate::i18n::t("Checking for the latest signed release…")
             } else {
@@ -1269,7 +1250,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_TIMER if wparam.0 == 2 => {
             if state.update_status == UpdateStatus::Busy {
-                state.update_frame = (state.update_frame + 1) % 36;
+                state.update_frame = (state.update_frame + 1) % form::PROGRESS_STEPS;
                 if let Some(progress) = control(hwnd, ID_UPDATE_PROGRESS) {
                     unsafe {
                         let _ = InvalidateRect(progress, None, false);
@@ -1284,11 +1265,7 @@ unsafe extern "system" fn settings_wnd_proc(
             if header.code == NM_CUSTOMDRAW {
                 let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
                 if draw.dwDrawStage == CDDS_PREPAINT {
-                    if draw.hdr.idFrom as i32 == ID_UPDATE_PROGRESS {
-                        draw_progress(draw, state);
-                    } else {
-                        draw_button(draw, state);
-                    }
+                    draw_button(draw, state);
                     return LRESULT(CDRF_SKIPDEFAULT as isize);
                 }
             }
@@ -1320,7 +1297,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = HDC(wparam.0 as *mut _);
-            let palette = style::palette();
+            let palette = form::palette();
             unsafe {
                 let _ = SetTextColor(hdc, palette.text);
                 let _ = SetBkColor(hdc, palette.control);
@@ -1331,11 +1308,12 @@ unsafe extern "system" fn settings_wnd_proc(
             let child = HWND(lparam.0 as *mut _);
             let id = unsafe { GetDlgCtrlID(child) };
             let hdc = HDC(wparam.0 as *mut _);
-            let palette = style::palette();
+            let palette = form::palette();
             let ink = match id {
                 ID_HOTKEY_NOTE => palette.critical,
-                ID_PRINT_SCREEN_NOTE | ID_FOLDER_LABEL | ID_CLOUD_STATUS => palette.secondary,
-                ID_UPDATE_STATUS => palette.tertiary,
+                ID_PRINT_SCREEN_NOTE | ID_FOLDER_LABEL | ID_CLOUD_STATUS | ID_UPDATE_STATUS => {
+                    palette.secondary
+                }
                 _ => palette.text,
             };
             unsafe {
@@ -1346,7 +1324,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_SETCURSOR
             if lparam.0 as u32 & 0xffff == HTCLIENT
-                && LINK_IDS.contains(&unsafe { GetDlgCtrlID(HWND(wparam.0 as *mut _)) }) =>
+                && is_active_link(state, HWND(wparam.0 as *mut _)) =>
         {
             unsafe {
                 SetCursor(LoadCursorW(HINSTANCE::default(), IDC_HAND).unwrap_or_default());
@@ -1490,10 +1468,10 @@ fn current_scale(hwnd: HWND) -> u32 {
 
 /// Draws and lays out everything at the current scale.
 fn rescale(hwnd: HWND, state: &mut SettingsWindowState, place: scroll::Place) {
-    state.dpi = current_scale(hwnd);
+    let previous = std::mem::replace(&mut state.dpi, current_scale(hwnd));
     state.refresh_fonts(hwnd);
     fit_combos(hwnd, state.dpi);
-    relayout(hwnd, state, place);
+    lay_out(hwnd, state, previous, place);
 }
 
 /// Follows a changed Windows text size; a minimized window does when it is restored.
@@ -1593,8 +1571,8 @@ fn create_window(state: &mut SettingsWindowState) -> Result<crate::ui::OwnedWind
     fit_combos(hwnd, state.dpi);
     initialize_control_values(hwnd, &state.settings);
     refresh_shortcut_notes(hwnd, state, None);
-    theme_window(hwnd);
-    relayout(hwnd, state, centered(owner));
+    form::theme_window(hwnd);
+    lay_out(hwnd, state, state.dpi, centered(owner));
     Ok(window)
 }
 
@@ -1741,33 +1719,10 @@ fn taken_shortcut(shortcut: &HotkeyConfig) -> Option<String> {
     ))
 }
 
-/// Handles the keys that the window treats in its own way, before the message loop does. Returns
-/// true when the message was consumed.
-pub fn handle_key(hwnd: HWND, message: &MSG) -> bool {
-    handle_recorded_key(hwnd, message) || press_with_enter(hwnd, message)
-}
-
-/// Lets Enter press the button that has the focus. Windows does that only for push buttons, not
-/// for the switches.
-fn press_with_enter(hwnd: HWND, message: &MSG) -> bool {
-    if message.message != WM_KEYDOWN
-        || message.wParam.0 != VK_RETURN.0 as usize
-        || !unsafe { IsChild(hwnd, message.hwnd) }.as_bool()
-        || !crate::ui::is_class(message.hwnd, "Button")
-    {
-        return false;
-    }
-    // This bit is set in the repeated messages of a key that is held down.
-    let repeated = message.lParam.0 & (1 << 30) != 0;
-    if !repeated {
-        unsafe { SendMessageW(message.hwnd, BM_CLICK, WPARAM(0), LPARAM(0)) };
-    }
-    true
-}
-
 /// Keeps shortcut recording to the shortcut button: only keys typed into it are
 /// taken, so Tab, Enter, arrows and everything in other controls keep working.
-fn handle_recorded_key(hwnd: HWND, message: &MSG) -> bool {
+/// Returns true when the message was consumed.
+pub fn handle_key(hwnd: HWND, message: &MSG) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
     };
@@ -1833,6 +1788,11 @@ mod tests {
     use super::*;
     use crate::settings::test_env::Sandbox;
     use crate::theme::tests::ForcedTheme;
+    use crate::ui::WindowKind;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetFocus, GetKeyboardState, SetKeyboardState, VIRTUAL_KEY, VK_END, VK_HOME, VK_RETURN,
+        VK_SHIFT, VK_TAB,
+    };
 
     /// [`save_settings`] without the startup registration, which no sandbox redirects.
     fn store(settings: &mut Settings) -> Stored<()> {
@@ -1899,11 +1859,6 @@ mod tests {
             }
         }
 
-        /// Presses "More settings".
-        fn toggle_more(&self) {
-            self.command(ID_MORE, BN_CLICKED);
-        }
-
         /// Selects the entry of the combo box `id` that stands for the setting after `change`.
         fn select(&self, id: i32, change: impl FnOnce(&mut Settings)) {
             let mut wanted = self.state.settings.clone();
@@ -1965,7 +1920,29 @@ mod tests {
             scroll::offset(self.window.0) + scroll::content_bottom(self.window.0)
         }
 
-        /// Tells the window about Enter in the control `id`; returns whether it took the key.
+        /// Presses Tab in the control with the focus, and the message takes its way through
+        /// [`crate::ui::window_loop`]. Shift is held for this thread only, not on the keyboard.
+        fn press_tab(&self, shift: bool) {
+            let hwnd = self.window.0;
+            let message = MSG {
+                hwnd: unsafe { GetFocus() },
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_TAB.0 as usize),
+                ..Default::default()
+            };
+            let mut before = [0u8; 256];
+            unsafe { GetKeyboardState(&mut before) }.expect("the key state");
+            let mut held = before;
+            held[usize::from(VK_SHIFT.0)] = if shift { 0x80 } else { 0 };
+            unsafe { SetKeyboardState(&held) }.expect("a key state for this thread");
+            let taken = crate::ui::dialog_key(hwnd, WindowKind::Settings, &message)
+                .expect("the key is handled");
+            let moved = unsafe { IsDialogMessageW(hwnd, &message) }.as_bool();
+            unsafe { SetKeyboardState(&before) }.expect("the previous key state");
+            assert!(!taken && moved, "Tab moves the focus and does nothing else");
+        }
+
+        /// Presses Enter in the control `id`; returns whether that pressed a button.
         fn press_enter(&self, id: i32, repeated: bool) -> bool {
             let message = MSG {
                 hwnd: control(self.window.0, id).expect("the control exists"),
@@ -1974,7 +1951,8 @@ mod tests {
                 lParam: LPARAM(if repeated { 1 << 30 } else { 0 }),
                 ..Default::default()
             };
-            handle_key(self.window.0, &message)
+            crate::ui::dialog_key(self.window.0, WindowKind::Settings, &message)
+                .expect("the key is handled")
         }
     }
 
@@ -2021,7 +1999,6 @@ mod tests {
 
         initialize_control_values(dialog.window.0, &dialog.state.settings);
         dialog.handle_posted_selections();
-        dialog.toggle_more();
         for id in COMBO_IDS {
             // Its present entry chosen again.
             dialog.command(id, CBN_SELENDOK);
@@ -2118,59 +2095,232 @@ mod tests {
         assert_eq!(Settings::load().expect("load the settings").hotkey, other);
     }
 
-    /// The controls that only "More settings" shows, for the format PNG.
-    const HIDDEN: [i32; 7] = [
-        ID_FORMAT,
-        ID_CLOSE_AFTER_ACTION,
-        ID_NOTIFY_AFTER_SAVE,
-        ID_WINDOW_SNAP,
-        ID_THEME,
-        ID_LANGUAGE,
-        ID_CHECK_UPDATES,
-    ];
-
     #[test]
-    fn more_settings_opens_below_and_closes_again() {
-        let dialog = Dialog::open(|_| {});
-        let closed = dialog.content_height();
-        for open in [false, true, false, true] {
-            if dialog.is_checked(ID_MORE) != open {
-                dialog.toggle_more();
-            }
-            // What a screen reader reads as pressed or not pressed.
-            assert_eq!(dialog.is_checked(ID_MORE), open);
-            for id in HIDDEN {
-                assert_eq!(dialog.shows(id), open, "{id}");
-            }
-            let added = scale(465 + 7 * 44, dialog.state.dpi) - scale(465, dialog.state.dpi);
-            let height = dialog.content_height() - closed;
-            let expected = if open { added } else { 0 };
-            assert!((height - expected).abs() <= 1, "{height}, not {expected}");
-        }
-        assert!(dialog.state.outcome().is_none(), "it is not a setting");
-    }
-
-    #[test]
-    fn closing_more_settings_takes_the_focus_only_from_a_control_that_goes() {
-        let dialog = Dialog::open(|_| {});
-        let stays = [ID_HOTKEY_RECORD, ID_MAGNIFIER, ID_MORE, ID_CHECK_UPDATE];
-        let goes = HIDDEN.map(|id| (id, ID_MORE));
-        for (id, expected) in stays.map(|id| (id, id)).into_iter().chain(goes) {
-            dialog.toggle_more();
-            let focused = control(dialog.window.0, id).expect("the control exists");
-            let _ = unsafe { SetFocus(focused) };
-            assert_eq!(unsafe { GetFocus() }, focused, "{id} takes the focus");
-            dialog.toggle_more();
-            let focus = unsafe { GetDlgCtrlID(GetFocus()) };
-            assert_eq!(focus, expected, "after {id}");
-        }
-    }
-
-    #[test]
-    fn the_quality_shows_only_for_jpeg_under_more_settings() {
+    fn the_settings_stand_under_their_headings_in_the_order_of_a_capture() {
         let dialog = Dialog::open(|file| file["save_format"] = "jpeg".into());
-        assert!(!dialog.shows(ID_QUALITY));
-        dialog.toggle_more();
+        let hwnd = dialog.window.0;
+        let expected = [
+            ID_HOTKEY_RECORD,
+            ID_HEADING_CAPTURE,
+            ID_WINDOW_SNAP,
+            ID_MAGNIFIER,
+            ID_HEADING_SAVING,
+            ID_BROWSE,
+            ID_FORMAT,
+            ID_QUALITY,
+            ID_SAVE_COPIES,
+            ID_NOTIFY_AFTER_SAVE,
+            ID_CLOSE_AFTER_ACTION,
+            ID_HEADING_SHARING,
+            ID_OPEN_CLOUD,
+            ID_HEADING_APP,
+            ID_LANGUAGE,
+            ID_THEME,
+            ID_START_WITH_WINDOWS,
+            ID_CHECK_UPDATES,
+            ID_CHECK_UPDATE,
+        ];
+        let mut stops = dialog.tab_stops();
+        // This one depends on an option of the Windows that runs the test.
+        stops.retain(|id| *id != ID_PRINT_SCREEN);
+        let is_heading = |id: &i32| HEADING_IDS.contains(id);
+        let settings: Vec<i32> = expected.into_iter().filter(|id| !is_heading(id)).collect();
+        assert_eq!(stops, settings, "the order of Tab, without the headings");
+        let top = |id: &i32| place(control(hwnd, *id).expect("the control exists")).top;
+        assert!(expected.is_sorted_by(|above, below| top(above) < top(below)));
+
+        for (id, name) in [
+            (ID_HEADING_CAPTURE, "Capture"),
+            (ID_HEADING_SAVING, "Copying and saving"),
+            (ID_HEADING_SHARING, "Sharing"),
+            (ID_HEADING_APP, "App"),
+        ] {
+            assert_eq!(control_text(hwnd, id), name);
+        }
+    }
+
+    /// Tells the window about a message of its own scroll bar, or about the wheel over it.
+    fn send(hwnd: HWND, msg: u32, wparam: usize) {
+        unsafe { SendMessageW(hwnd, msg, WPARAM(wparam), LPARAM(0)) };
+    }
+
+    /// One notch of the wheel towards the user.
+    const NOTCH_DOWN: usize = (-120i16 as u16 as usize) << 16;
+
+    #[test]
+    fn the_window_keeps_its_size_and_place_in_every_state() {
+        const LONG: &str =
+            "The update could not be downloaded. Check your connection and try again.";
+        let mut dialog = Dialog::open(|_| {});
+        let (hwnd, dpi) = (dialog.window.0, dialog.state.dpi);
+        let opened = place(hwnd);
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) }.expect("a client area");
+        // The scroll bar has room of its own.
+        assert_eq!(client.right, scale(420, dpi));
+        if client.bottom != scale(580, dpi) {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            assert!(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool());
+            let screen = info.rcWork.bottom - info.rcWork.top;
+            assert_eq!(opened.bottom - opened.top, screen, "the screen is too low");
+        }
+
+        let mut heights = vec![dialog.content_height()];
+        let mut check = |height: i32| {
+            assert_eq!(place(hwnd), opened);
+            heights.push(height);
+        };
+        dialog.choose(ID_FORMAT, |settings| {
+            settings.save_format = SaveFormat::Jpeg;
+        });
+        check(dialog.content_height());
+        let note = "Another app uses this shortcut. ".repeat(6);
+        show_shortcut_notes(hwnd, &mut dialog.state, Some(note));
+        check(dialog.content_height());
+        report_update_status(hwnd, LONG, UpdateStatus::Busy);
+        check(dialog.content_height());
+        assert!(heights.is_sorted_by(|a, b| a < b), "{heights:?}");
+        dialog.choose(ID_LANGUAGE, |settings| {
+            settings.language = LanguagePreference::Turkish;
+        });
+        assert_eq!(place(hwnd), opened);
+    }
+
+    #[test]
+    fn the_last_row_is_reached_with_the_scroll_bar_the_keys_and_the_wheel() {
+        let dialog = Dialog::open(|_| {});
+        let hwnd = dialog.window.0;
+        let child = |id| control(hwnd, id).expect("the control exists");
+        let (first, last) = (child(ID_HOTKEY_RECORD), child(ID_CHECK_UPDATE));
+        let shown = || (scroll::shows(hwnd, first), scroll::shows(hwnd, last));
+        let press = |key: VIRTUAL_KEY| assert!(scroll::on_key(hwnd, first, key.0.into()));
+        assert_eq!(shown(), (true, false), "the window opens at the top");
+
+        send(hwnd, WM_VSCROLL, SB_BOTTOM.0 as usize);
+        assert_eq!(shown(), (false, true));
+        press(VK_HOME);
+        assert_eq!(shown(), (true, false));
+        press(VK_END);
+        assert_eq!(shown(), (false, true));
+        press(VK_HOME);
+        for _ in 0..50 {
+            send(hwnd, WM_MOUSEWHEEL, NOTCH_DOWN);
+        }
+        assert_eq!(shown(), (false, true));
+    }
+
+    #[test]
+    fn the_wheel_over_a_closed_combo_box_scrolls_and_changes_nothing() {
+        let dialog = Dialog::open(|_| {});
+        let hwnd = dialog.window.0;
+        for id in COMBO_IDS {
+            send(hwnd, WM_VSCROLL, SB_TOP.0 as usize);
+            // One of the notches would change the value: there is an entry above or below.
+            dialog.select_next(id);
+            let before = combo_value(hwnd, id);
+            let combo = control(hwnd, id).expect("the control exists");
+            send(combo, WM_MOUSEWHEEL, NOTCH_DOWN);
+            assert!(scroll::offset(hwnd) > 0, "{id}");
+            send(combo, WM_MOUSEWHEEL, 120 << 16);
+            assert_eq!(scroll::offset(hwnd), 0, "{id}");
+            assert_eq!(combo_value(hwnd, id), before, "{id}");
+        }
+        dialog.handle_posted_selections();
+        assert!(dialog.state.outcome().is_none());
+    }
+
+    #[test]
+    fn tab_brings_every_control_into_view_in_both_directions() {
+        let dialog = Dialog::open(|file| file["save_format"] = "jpeg".into());
+        let hwnd = dialog.window.0;
+        let child = |id| control(hwnd, id).expect("the control exists");
+        let stops = dialog.tab_stops();
+        let (first, last) = (stops[0], stops[stops.len() - 1]);
+        let _ = unsafe { SetFocus(child(first)) };
+        let mut focused = scroll::follow_focus(hwnd, HWND::default());
+        let mut furthest = 0;
+        // Down to the last control, back up to the first one, and from there around the end.
+        let down = stops.iter().skip(1).map(|id| (false, *id));
+        let up = stops.iter().rev().skip(1).map(|id| (true, *id));
+        let around = [(true, last), (false, first)];
+        for (shift, id) in down.chain(up).chain(around) {
+            dialog.press_tab(shift);
+            focused = scroll::follow_focus(hwnd, focused);
+            assert_eq!(focused, child(id), "{id} with Shift: {shift}");
+            assert!(scroll::shows(hwnd, focused), "{id} with Shift: {shift}");
+            furthest = furthest.max(scroll::offset(hwnd));
+        }
+        assert!(furthest > 0);
+        assert_eq!(scroll::offset(hwnd), 0, "back at the shortcut");
+    }
+
+    #[test]
+    fn what_the_user_looks_at_stays_when_a_change_moves_the_rows() {
+        let mut dialog = Dialog::open(|_| {});
+        let hwnd = dialog.window.0;
+        let child = |id| control(hwnd, id).expect("the control exists");
+        let top = |id| place(child(id)).top;
+        let focus = |id| {
+            let _ = unsafe { SetFocus(child(id)) };
+        };
+        focus(ID_FORMAT);
+        for _ in 0..4 {
+            send(hwnd, WM_VSCROLL, SB_LINEDOWN.0 as usize);
+        }
+        let (format, below) = (top(ID_FORMAT), top(ID_SAVE_COPIES));
+        let note = "Another app uses this shortcut. ".repeat(3);
+        dialog.choose(ID_FORMAT, |settings| {
+            settings.save_format = SaveFormat::Jpeg;
+        });
+        assert_eq!(top(ID_FORMAT), format);
+        assert!(top(ID_SAVE_COPIES) > below, "the quality is between them");
+        let height = dialog.content_height();
+        show_shortcut_notes(hwnd, &mut dialog.state, Some(note));
+        assert!(dialog.content_height() > height, "the note is above them");
+        assert_eq!(top(ID_FORMAT), format);
+
+        // At the end, where the whole content can also be a rounded pixel shorter.
+        focus(ID_LANGUAGE);
+        send(hwnd, WM_VSCROLL, SB_BOTTOM.0 as usize);
+        let language = top(ID_LANGUAGE);
+        let stays = || (top(ID_LANGUAGE) - language).abs() <= 1;
+        dialog.choose(ID_LANGUAGE, |settings| {
+            settings.language = LanguagePreference::Turkish;
+        });
+        assert!(stays(), "in another language, which takes the note away");
+        dialog.choose(ID_THEME, |settings| {
+            settings.theme_preference = ThemePreference::Dark;
+        });
+        assert!(stays(), "in another theme");
+    }
+
+    #[test]
+    fn a_long_update_message_shows_in_full_and_the_link_keeps_the_focus() {
+        const LONG: &str = "The update could not be downloaded, because the connection to the server was lost. Check your connection, wait for a minute and then try again. The version that is installed goes on working until then.";
+        let dialog = Dialog::open(|_| {});
+        let hwnd = dialog.window.0;
+        let child = |id| control(hwnd, id).expect("the control exists");
+        report_update_status(hwnd, LONG, UpdateStatus::Idle);
+        assert_eq!(scroll::offset(hwnd), 0, "the user is somewhere else");
+        report_update_status(hwnd, "", UpdateStatus::Idle);
+
+        send(hwnd, WM_VSCROLL, SB_BOTTOM.0 as usize);
+        let link = child(ID_CHECK_UPDATE);
+        let _ = unsafe { SetFocus(link) };
+        for (message, status) in [("Checking", UpdateStatus::Busy), (LONG, UpdateStatus::Idle)] {
+            report_update_status(hwnd, message, status);
+            assert_eq!(unsafe { GetFocus() }, link);
+            assert!(scroll::shows(hwnd, child(ID_UPDATE_STATUS)), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_quality_shows_only_for_jpeg() {
+        let dialog = Dialog::open(|file| file["save_format"] = "jpeg".into());
         for (format, shown) in [(SaveFormat::Png, false), (SaveFormat::Jpeg, true)] {
             assert_eq!(dialog.shows(ID_QUALITY), !shown);
             let before = dialog.content_height();
@@ -2197,11 +2347,45 @@ mod tests {
             let shown = format!("{version} · {message}");
             assert_eq!(control_text(hwnd, ID_UPDATE_STATUS), shown);
             assert_eq!(dialog.shows(ID_UPDATE_PROGRESS), busy);
-            let link = control(hwnd, ID_CHECK_UPDATE).expect("the control exists");
-            assert_eq!(unsafe { IsWindowEnabled(link) }.as_bool(), !busy);
+            assert_eq!(is_resting(&dialog.state, ID_CHECK_UPDATE), busy);
             // The long message takes a second line.
             assert_eq!(dialog.content_height() > height, message == long);
         }
+    }
+
+    #[test]
+    fn the_version_stands_on_the_line_of_the_link_beside_it_at_every_scale() {
+        use crate::drawing::canvas::Canvas;
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Gdi::{DT_SINGLELINE, DT_VCENTER};
+        let dialog = Dialog::open(|_| {});
+        let hwnd = dialog.window.0;
+        for dpi in (96..=288).step_by(12) {
+            // The first and the last row of pixels of a text that is drawn from `top`.
+            let ink = |format, top| {
+                let canvas = Canvas::new(300, 100, COLORREF(0x00FF_FFFF));
+                let blank = canvas.pixels();
+                let mut text: Vec<u16> = "0.10.0".encode_utf16().collect();
+                let mut rect = RECT {
+                    left: 0,
+                    top,
+                    right: 300,
+                    bottom: top + scale(LINE, dpi),
+                };
+                with_font(canvas.hdc, -scale(14, dpi), 400, || unsafe {
+                    DrawTextW(canvas.hdc, &mut text, &mut rect, format);
+                });
+                let (_, first, _, last) = canvas.changed_since(&blank).expect("a text");
+                (first, last)
+            };
+            let version = ink(DT_WORDBREAK, above_version(hwnd, dpi));
+            assert_eq!(version, ink(DT_VCENTER | DT_SINGLELINE, 0), "{dpi} DPI");
+        }
+
+        let dpi = dialog.state.dpi;
+        let top = |id| place(control(hwnd, id).expect("the control exists")).top;
+        let line = top(ID_CHECK_UPDATE) + scale(form::PAD, dpi);
+        assert_eq!(top(ID_UPDATE_STATUS) - line, above_version(hwnd, dpi));
     }
 
     #[test]
@@ -2247,8 +2431,6 @@ mod tests {
         assert!(dialog.press_enter(ID_SAVE_COPIES, true));
         assert_eq!(stored(), !before, "the key is held down");
 
-        assert!(dialog.press_enter(ID_MORE, false));
-        assert!(dialog.state.more_open && dialog.is_checked(ID_MORE));
         assert!(!dialog.press_enter(ID_MAGNIFIER, false));
     }
 
@@ -2265,7 +2447,6 @@ mod tests {
     fn no_text_of_the_rows_is_cut_off_in_any_language() {
         let dialog = Dialog::open(|file| file["save_format"] = "jpeg".into());
         let (hwnd, dpi) = (dialog.window.0, dialog.state.dpi);
-        dialog.toggle_more();
         let fits = |id: i32, text: &str, style, taken: i32| {
             let place = place(control(hwnd, id).expect("the control exists"));
             let text: Vec<u16> = text.encode_utf16().collect();
@@ -2278,29 +2459,30 @@ mod tests {
             let room = place.right - place.left - taken;
             assert!(width <= room, "{id}: {width} in {room}");
         };
-        let ring = 2 * scale(layout::PAD, dpi);
+        let ring = 2 * scale(form::PAD, dpi);
         for language in [LanguagePreference::English, LanguagePreference::Turkish] {
             dialog.choose(ID_LANGUAGE, |settings| settings.language = language);
             for address in [None, Some("https://shots.example.workers.dev".to_owned())] {
                 Settings::save_cloud_url(address).expect("store the address");
                 dialog.command(ID_SAVE_COPIES, BN_CLICKED);
-                let (text, style) = link(&dialog.state.settings, ID_OPEN_CLOUD);
-                fits(ID_OPEN_CLOUD, text, style, ring);
+                let text = link(&dialog.state.settings, ID_OPEN_CLOUD);
+                fits(ID_OPEN_CLOUD, text, form::LABEL, ring);
                 let status = control_text(hwnd, ID_CLOUD_STATUS);
-                fits(ID_CLOUD_STATUS, &status, style::LABEL, 0);
+                fits(ID_CLOUD_STATUS, &status, form::LABEL, 0);
             }
             for id in FIXED_TEXT_IDS {
                 match id {
                     ID_BROWSE | ID_CHECK_UPDATE => {
-                        let (text, style) = link(&dialog.state.settings, id);
-                        fits(id, text, style, ring);
+                        let text = link(&dialog.state.settings, id);
+                        fits(id, text, form::LABEL, ring);
                     }
+                    _ if HEADING_IDS.contains(&id) => fits(id, fixed_text(id), form::HEADING, 0),
                     // The switch and the room before it.
                     _ if TOGGLES.contains(&id) => {
                         let switch = scale(40, dpi) + scale(12, dpi);
-                        fits(id, fixed_text(id), style::LABEL, ring + switch);
+                        fits(id, fixed_text(id), form::LABEL, ring + switch);
                     }
-                    _ => fits(id, fixed_text(id), style::LABEL, 0),
+                    _ => fits(id, fixed_text(id), form::LABEL, 0),
                 }
             }
             for id in COMBO_IDS {
@@ -2314,7 +2496,7 @@ mod tests {
                     let entry = String::from_utf16_lossy(&entry[..length as usize]);
                     let (before, after) = combo::TEXT_INSETS;
                     let taken = scale(before, dpi) + scale(after, dpi);
-                    fits(id, &entry, style::LABEL, taken);
+                    fits(id, &entry, form::LABEL, taken);
                 }
             }
         }
@@ -2327,7 +2509,7 @@ mod tests {
         dialog.choose(ID_LANGUAGE, |settings| {
             settings.language = LanguagePreference::Turkish;
         });
-        assert_eq!(control_text(hwnd, ID_MORE), "Diğer ayarlar");
+        assert_eq!(control_text(hwnd, ID_HEADING_APP), "Uygulama");
         assert_eq!(control_text(hwnd, ID_LABEL_FOLDER), "Klasör");
         assert_eq!(control_text(hwnd, ID_CLOUD_STATUS), "Bağlı değil");
         let shortcut = control_text(hwnd, ID_HOTKEY_RECORD);
@@ -2385,43 +2567,6 @@ mod tests {
         }
         assert!(unsafe { IsWindow(dialog.window.0) }.as_bool());
         assert!(dialog.state.outcome().is_none());
-    }
-
-    #[test]
-    fn tab_goes_from_the_shortcut_down_the_rows_that_show() {
-        let dialog = Dialog::open(|file| file["save_format"] = "jpeg".into());
-        let first = [
-            ID_HOTKEY_RECORD,
-            ID_BROWSE,
-            ID_MAGNIFIER,
-            ID_SAVE_COPIES,
-            ID_START_WITH_WINDOWS,
-            ID_OPEN_CLOUD,
-            ID_MORE,
-        ];
-        let more = [
-            ID_FORMAT,
-            ID_QUALITY,
-            ID_CLOSE_AFTER_ACTION,
-            ID_NOTIFY_AFTER_SAVE,
-            ID_WINDOW_SNAP,
-            ID_THEME,
-            ID_LANGUAGE,
-            ID_CHECK_UPDATES,
-        ];
-        let last = [ID_CHECK_UPDATE];
-        for expected in [
-            [&first[..], &last[..]].concat(),
-            [&first[..], &more[..], &last[..]].concat(),
-        ] {
-            let mut stops = dialog.tab_stops();
-            let top = |id: &i32| place(control(dialog.window.0, *id).expect("it exists")).top;
-            assert!(stops.is_sorted_by_key(top));
-            // This one depends on an option of the Windows that runs the test.
-            stops.retain(|id| *id != ID_PRINT_SCREEN);
-            assert_eq!(stops, expected);
-            dialog.toggle_more();
-        }
     }
 
     #[test]

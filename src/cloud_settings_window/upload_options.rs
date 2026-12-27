@@ -2,180 +2,116 @@
 //! Cloudflare window. Which expiries it offers and which passwords it takes is decided in
 //! [`crate::upload::options`]; the password goes nowhere but into the returned options.
 use super::*;
-use crate::upload::options::{Offer, ShareOptions, read_password};
+use crate::upload::options::{Offer, ShareOptions, password_refusal, read_password};
 use std::sync::mpsc::{Receiver, channel};
 use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETPASSWORDCHAR};
 
 const CLASS: PCWSTR = w!("isolmaSS_UploadOptions");
 /// The background thread has sent which expiries the Worker takes.
 const WM_OFFER: u32 = WM_APP + 216;
-const ID_UPLOAD: i32 = 1044;
-const ID_SHOW_PASSWORD: i32 = 1045;
-const ID_PASSWORD_NOTE: i32 = 1115;
-const ID_EXPIRY_LABEL: i32 = 1116;
-const ID_EXPIRY_NOTE: i32 = 1117;
-const BUTTON_WIDTH: i32 = 100;
 /// The Worker takes at most 128 UTF-8 bytes.
 const MAX_PASSWORD_UNITS: usize = 128;
 const MASK: char = '●';
+/// What Esc comes as.
+const ESCAPE: i32 = IDCANCEL.0;
+/// The controls in the order of Tab, each label right before what it names.
+const CONTROLS: &[i32] = &[
+    ID_PASSWORD_LABEL,
+    ID_PASSWORD,
+    ID_SHOW_PASSWORD,
+    ID_PASSWORD_NOTE,
+    ID_EXPIRY_LABEL,
+    ID_EXPIRY,
+    ID_EXPIRY_NOTE,
+    ID_UPLOAD,
+    ID_CANCEL,
+];
 
 struct Dialog {
+    /// What an empty password means for the connected Worker.
+    usual: &'static str,
     offer: Offer,
     answer: Option<Receiver<Offer>>,
     /// Set when the dialog closes, so that the background thread stops asking.
     cancel: Arc<AtomicBool>,
     chosen: Option<ShareOptions>,
     revealed: bool,
-    /// Push button Enter presses; it is drawn with the accent fill.
-    default_id: i32,
-    dpi: u32,
-    font: HFONT,
-    brushes: Brushes,
+    surface: Surface,
 }
 
 impl Dialog {
-    fn refresh_font(&mut self, hwnd: HWND) {
-        let previous = std::mem::replace(
-            &mut self.font,
-            crate::theme::create_ui_font(self.dpi, crate::theme::FONT_BODY_PX, 400),
-        );
-        for id in 1000..1200 {
-            if let Some(child) = control(hwnd, id) {
-                unsafe {
-                    SendMessageW(child, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
-                }
-            }
+    /// The dialog for an upload to the Worker at `origin`.
+    fn new(origin: &str) -> Self {
+        let has_password = cloudflare_setup::load_credentials(origin)
+            .is_ok_and(|credentials| credentials.share_password.is_some());
+        Self {
+            usual: if has_password {
+                crate::i18n::t("Leave it empty to use the password you saved for new uploads.")
+            } else {
+                crate::i18n::t("Leave it empty to upload without a password.")
+            },
+            offer: Offer::Asking,
+            answer: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            chosen: None,
+            revealed: false,
+            surface: Surface::new(CONTROLS),
         }
-        fit_inputs(hwnd, self.dpi);
-        delete_font(previous);
     }
 }
 
-impl Drop for Dialog {
-    fn drop(&mut self) {
-        delete_font(self.font);
-    }
-}
-
-fn delete_font(font: HFONT) {
-    if !font.is_invalid() {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        }
+/// The text that a control of the dialog opens with.
+fn first_text(id: i32) -> &'static str {
+    match id {
+        ID_PASSWORD_LABEL => crate::i18n::t("Password for this link"),
+        ID_SHOW_PASSWORD => crate::i18n::t("Show"),
+        ID_EXPIRY_LABEL => crate::i18n::t("Link expires"),
+        ID_UPLOAD => crate::i18n::t("Upload"),
+        ID_CANCEL => crate::i18n::t("Cancel"),
+        _ => "",
     }
 }
 
 /// Asks for the password and the expiry of one upload to the connected Worker. `None`: the user
 /// cancelled.
 pub fn ask(current: &Settings, owner: HWND) -> Result<Option<ShareOptions>> {
-    register(CLASS, Some(wnd_proc))?;
     crate::theme::set_preference(current.theme_preference);
     crate::i18n::set_preference(current.language);
     let origin = current.cloud_url.clone().unwrap_or_default();
-    let mut dialog = Box::new(Dialog {
-        offer: Offer::Asking,
-        answer: None,
-        cancel: Arc::new(AtomicBool::new(false)),
-        chosen: None,
-        revealed: false,
-        default_id: ID_UPLOAD,
-        dpi: 96,
-        font: HFONT::default(),
-        brushes: Brushes::new(),
-    });
-    // The editor covers every monitor, so the dialog opens on the one under the pointer.
-    let monitor = target_monitor(None);
-    let corner = work_area(monitor).map(|work| (work.left, work.top));
-    let title = wide(crate::i18n::t("Upload with password or expiry"));
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            CLASS,
-            PCWSTR(title.as_ptr()),
-            WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0),
-            corner.map_or(CW_USEDEFAULT, |(left, _)| left),
-            corner.map_or(CW_USEDEFAULT, |(_, top)| top),
-            WIDTH,
-            300,
-            owner,
-            None,
-            HINSTANCE::default(),
-            None,
-        )
-    }?;
-    let _window = crate::ui::OwnedWindow(hwnd);
+    let mut dialog = Box::new(Dialog::new(&origin));
+    let window = create_window(&mut dialog, owner)?;
+    let hwnd = window.0;
     let _suspend = crate::hotkey::OverlayInputSuspension::new();
-    unsafe {
-        let _ = EnableWindow(owner, false);
-    }
-    let _owner = OwnerGuard(owner);
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, dialog.as_mut() as *mut Dialog as isize);
-    }
-    let dpi = monitor_dpi(monitor).unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) });
-    dialog.dpi = crate::ui::dialog_dpi(hwnd, dpi, WIDTH);
-    build_controls(hwnd, &origin)?;
-    dialog.refresh_font(hwnd);
-    unsafe {
-        crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
-    }
-    show_offer(hwnd, &mut dialog, Offer::Asking);
-    fit(hwnd, dialog.dpi, centered(None, monitor));
+    let _owner = OwnerGuard::new(owner);
     ask_worker(hwnd, &mut dialog, origin);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
     crate::ui::bring_to_front(hwnd);
-    if let Some(field) = control(hwnd, ID_PASSWORD) {
-        unsafe {
-            let _ = SetFocus(field);
-        }
-    }
+    focus_on(hwnd, Some(ID_PASSWORD));
     let closed = crate::ui::window_loop(hwnd, crate::ui::WindowKind::CloudSettings);
     dialog.cancel.store(true, Ordering::Release);
     closed?;
     Ok(dialog.chosen.take())
 }
 
-fn build_controls(hwnd: HWND, origin: &str) -> Result<()> {
-    single_line_label(
-        hwnd,
-        ID_PASSWORD_LABEL,
-        crate::i18n::t("Password for this link"),
-    )?;
-    let field = edit(hwnd, ID_PASSWORD, ES_PASSWORD)?;
-    unsafe {
-        SendMessageW(
-            field,
-            EM_SETLIMITTEXT,
-            WPARAM(MAX_PASSWORD_UNITS),
-            LPARAM(0),
-        );
+/// Creates the window for `dialog`, complete but hidden.
+fn create_window(dialog: &mut Dialog, owner: HWND) -> Result<crate::ui::OwnedWindow> {
+    register(CLASS, Some(wnd_proc))?;
+    // The editor covers every monitor, so the dialog opens on the one under the pointer.
+    let monitor = target_monitor(None);
+    let title = crate::i18n::t("Upload with password or expiry");
+    let style = WINDOW_EX_STYLE::default();
+    let window = create_hidden(CLASS, title, style, Some(owner), monitor, dialog)?;
+    let hwnd = window.0;
+    dialog.surface.create_controls(hwnd, first_text)?;
+    if let Some(field) = control(hwnd, ID_PASSWORD) {
+        let limit = WPARAM(MAX_PASSWORD_UNITS);
+        unsafe { SendMessageW(field, EM_SETLIMITTEXT, limit, LPARAM(0)) };
     }
-    button(hwnd, ID_SHOW_PASSWORD, crate::i18n::t("Show"))?;
-    let usual = cloudflare_setup::load_credentials(origin)
-        .is_ok_and(|credentials| credentials.share_password.is_some());
-    label(
-        hwnd,
-        ID_PASSWORD_NOTE,
-        if usual {
-            crate::i18n::t("Leave it empty to use the password you saved for new uploads.")
-        } else {
-            crate::i18n::t("Leave it empty to upload without a password.")
-        },
-    )?;
-    single_line_label(hwnd, ID_EXPIRY_LABEL, crate::i18n::t("Link expires"))?;
-    create(
-        hwnd,
-        w!("COMBOBOX"),
-        ID_EXPIRY,
-        "",
-        WINDOW_STYLE(WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0),
-    )?;
-    label(hwnd, ID_EXPIRY_NOTE, "")?;
-    default_button(hwnd, ID_UPLOAD, crate::i18n::t("Upload"))?;
-    button(hwnd, ID_CLOSE, crate::i18n::t("Cancel"))?;
-    Ok(())
+    set_text(hwnd, ID_PASSWORD_NOTE, dialog.usual);
+    show_offer(hwnd, dialog, Offer::Asking);
+    let dpi = dialog.surface.dpi;
+    lay_out(hwnd, dialog, dpi, centered(None, monitor));
+    Ok(window)
 }
 
 /// Asks the Worker for its version and retention on a background thread.
@@ -215,67 +151,42 @@ fn show_offer(hwnd: HWND, dialog: &mut Dialog, offer: Offer) {
     if let Some(combo) = control(hwnd, ID_EXPIRY) {
         focus::set_enabled(hwnd, combo, choices.len() > 1);
     }
-    fill_combo(hwnd, ID_EXPIRY, choices.into_iter().map(|(label, _)| label));
+    send(hwnd, ID_EXPIRY, CB_RESETCONTENT, 0);
+    let labels = choices.into_iter().map(|(label, _)| label);
+    add_texts(hwnd, ID_EXPIRY, CB_ADDSTRING, labels);
+    send(hwnd, ID_EXPIRY, CB_SETCURSEL, 0);
     set_text(hwnd, ID_EXPIRY_NOTE, offer.note());
-    fit(hwnd, dialog.dpi, scroll::Place::Keep);
 }
 
-/// Lays the dialog out and gives it the size its content needs.
-fn fit(hwnd: HWND, dpi: u32, place: scroll::Place) {
-    let height = layout(hwnd, dpi);
-    scroll::resize(hwnd, (scale(WIDTH, dpi), scale(height, dpi)), place);
-}
-
-/// Positions every control; returns the client height in design pixels.
-fn layout(hwnd: HWND, dpi: u32) -> i32 {
-    let right = WIDTH - MARGIN;
-    let full = WIDTH - 2 * MARGIN;
-    let note = |id: i32, top: i32| {
-        let height = measure_current(hwnd, dpi, id, full);
-        place(hwnd, id, (MARGIN, top, full, height), dpi);
-        top + height
+/// Lays the dialog out with room for the longest text of every control whose text changes, so that
+/// it keeps its size when the Worker answers. The scale of the layout before was `previous`.
+fn lay_out(hwnd: HWND, dialog: &mut Dialog, previous: u32, place: scroll::Place) {
+    let surface = &dialog.surface;
+    let highest = |id, texts: &[&str]| {
+        let heights = texts
+            .iter()
+            .map(|text| surface.text_height(hwnd, id, text, rows::TEXT));
+        heights.max().unwrap_or_default()
     };
-    let label_top = 18;
-    place(
-        hwnd,
-        ID_PASSWORD_LABEL,
-        (MARGIN, label_top, full, LABEL),
-        dpi,
-    );
-    let field = label_top + LABEL + LABEL_GAP;
-    place_framed(
-        hwnd,
-        ID_PASSWORD,
-        (MARGIN, field, full - BUTTON_WIDTH - 8, FIELD),
-        dpi,
-    );
-    place(
-        hwnd,
-        ID_SHOW_PASSWORD,
-        (right - BUTTON_WIDTH, field, BUTTON_WIDTH, ROW + 2),
-        dpi,
-    );
-    let expiry_label = note(ID_PASSWORD_NOTE, field + FIELD + 4) + 14;
-    place(
-        hwnd,
-        ID_EXPIRY_LABEL,
-        (MARGIN, expiry_label, full, LABEL),
-        dpi,
-    );
-    let combo = expiry_label + LABEL + LABEL_GAP;
-    place(hwnd, ID_EXPIRY, (MARGIN, combo, full, 200), dpi);
-    let footer = note(ID_EXPIRY_NOTE, combo + FIELD + 4) + 14;
-    let button_top = footer + (FOOTER - ROW - 2) / 2;
-    for (id, left) in [
-        (ID_UPLOAD, right - 2 * BUTTON_WIDTH - 8),
-        (ID_CLOSE, right - BUTTON_WIDTH),
-    ] {
-        place(hwnd, id, (left, button_top, BUTTON_WIDTH, ROW + 2), dpi);
-    }
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, true);
-    }
-    footer + FOOTER
+    let password = highest(ID_PASSWORD_NOTE, &[dialog.usual, password_refusal()]);
+    let offers = [
+        Offer::Asking,
+        Offer::Within(1),
+        Offer::WorkerTooOld,
+        Offer::Unanswered,
+    ];
+    let expiry = highest(ID_EXPIRY_NOTE, &offers.map(Offer::note));
+    let link = [crate::i18n::t("Show"), crate::i18n::t("Hide")];
+    let [show, hide] = link.map(|text| surface.text_width(hwnd, text));
+    let rows = layout::upload_options([password, expiry], show.max(hide));
+    dialog.surface.lay_out(hwnd, rows, None, previous, place);
+}
+
+/// Draws and lays out everything at the scale of the screen.
+fn rescale(hwnd: HWND, dialog: &mut Dialog, place: scroll::Place) {
+    let previous = dialog.surface.dpi;
+    dialog.surface.rescale(hwnd);
+    lay_out(hwnd, dialog, previous, place);
 }
 
 /// Shows or hides the characters of the password.
@@ -295,92 +206,45 @@ fn toggle_password(hwnd: HWND, dialog: &mut Dialog) {
     set_text(hwnd, ID_SHOW_PASSWORD, text);
 }
 
+/// Says under the password what is wrong with it, or without a `refusal` what an empty one means.
+fn show_password_note(hwnd: HWND, dialog: &mut Dialog, refusal: Option<&str>) {
+    dialog.surface.mark(ID_PASSWORD_NOTE, refusal.is_some());
+    set_text(hwnd, ID_PASSWORD_NOTE, refusal.unwrap_or(dialog.usual));
+}
+
 /// Takes the choices over and closes the dialog, unless the Worker would refuse the password.
 fn submit(hwnd: HWND, dialog: &mut Dialog) {
     let field = control(hwnd, ID_PASSWORD);
     // Not trimmed: viewers have to type exactly this.
     let password = match read_password(field.map(current_text).unwrap_or_default()) {
         Ok(password) => password,
-        Err(message) => {
-            crate::ui::error(hwnd, crate::i18n::t("Image password"), message);
-            if let Some(field) = field {
-                unsafe {
-                    let _ = SetFocus(field);
-                    SendMessageW(field, EM_SETSEL, WPARAM(0), LPARAM(-1));
-                }
-            }
+        Err(refusal) => {
+            show_password_note(hwnd, dialog, Some(refusal));
+            announce(hwnd, ID_PASSWORD_NOTE);
+            select_field(hwnd, ID_PASSWORD);
             return;
         }
     };
-    let expires_in = combo_choice(hwnd, ID_EXPIRY).and_then(|index| {
-        dialog
-            .offer
-            .choices()
-            .get(index)
-            .and_then(|choice| choice.1)
-    });
+    let selected = usize::try_from(send(hwnd, ID_EXPIRY, CB_GETCURSEL, 0)).ok();
+    let expires_in = selected.and_then(|index| dialog.offer.choices().get(index)?.1);
     dialog.chosen = Some(ShareOptions {
         password,
         expires_in,
     });
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    let _ = unsafe { DestroyWindow(hwnd) };
 }
 
 fn command(hwnd: HWND, dialog: &mut Dialog, id: i32, code: u32) {
-    match id {
-        ID_PASSWORD if code == EN_SETFOCUS || code == EN_KILLFOCUS => {
-            invalidate_input_frame(hwnd, dialog.dpi, id);
+    match (id, code) {
+        (ID_PASSWORD, EN_CHANGE) => show_password_note(hwnd, dialog, None),
+        (ID_PASSWORD, EN_SETFOCUS | EN_KILLFOCUS) => dialog.surface.repaint_field(hwnd, id),
+        (ID_UPLOAD, BN_CLICKED) => submit(hwnd, dialog),
+        (ID_SHOW_PASSWORD, BN_CLICKED) => toggle_password(hwnd, dialog),
+        (ID_CANCEL, BN_CLICKED) | (ESCAPE, _) => {
+            let _ = unsafe { DestroyWindow(hwnd) };
         }
-        _ if code != 0 => {}
-        ID_UPLOAD => submit(hwnd, dialog),
-        ID_SHOW_PASSWORD => toggle_password(hwnd, dialog),
-        ID_CLOSE => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
         _ => {}
     }
-}
-
-fn follow_scale(hwnd: HWND, dialog: &mut Dialog, place: scroll::Place) {
-    let scale = current_scale(hwnd);
-    if scale != dialog.dpi {
-        dialog.dpi = scale;
-        dialog.refresh_font(hwnd);
-        fit(hwnd, scale, place);
-    }
-}
-
-fn paint(hwnd: HWND, dialog: &Dialog) {
-    let mut paint = PAINTSTRUCT::default();
-    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
-    paint_bands(hwnd, dialog.dpi, &dialog.brushes, hdc);
-    paint_input_frames(hwnd, dialog.dpi, std::iter::once(ID_PASSWORD), hdc);
-    unsafe {
-        let _ = EndPaint(hwnd, &paint);
-    }
-}
-
-/// Draws the push button that `lparam` of a `WM_NOTIFY` is about; `None` for another
-/// notification.
-fn draw_notified(dialog: &Dialog, lparam: LPARAM) -> Option<LRESULT> {
-    let header = unsafe { (lparam.0 as *const NMHDR).as_ref() }?;
-    if header.code != NM_CUSTOMDRAW {
-        return None;
-    }
-    let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-    if draw.dwDrawStage != CDDS_PREPAINT {
-        return None;
-    }
-    let id = draw.hdr.idFrom as i32;
-    let background = if matches!(id, ID_UPLOAD | ID_CLOSE) {
-        dialog.brushes.footer
-    } else {
-        dialog.brushes.content
-    };
-    draw_button(draw, dialog.dpi, id == dialog.default_id, background);
-    Some(LRESULT(CDRF_SKIPDEFAULT as isize))
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -397,66 +261,39 @@ unsafe extern "system" fn wnd_proc(
     let Some(dialog) = (unsafe { pointer.as_mut() }) else {
         return default();
     };
+    if let Some(answer) = dialog.surface.answer(hwnd, msg, wparam, lparam) {
+        return answer;
+    }
     match msg {
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            paint(hwnd, dialog);
-            LRESULT(0)
+        WM_NOTIFY => {
+            let Some(draw) = button_to_draw(lparam) else {
+                return LRESULT(0);
+            };
+            dialog.surface.draw_button(hwnd, draw, false, 0);
+            LRESULT(CDRF_SKIPDEFAULT as isize)
         }
-        WM_NOTIFY => draw_notified(dialog, lparam).unwrap_or(LRESULT(0)),
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let tokens = crate::theme::tokens();
-            let hdc = HDC(wparam.0 as *mut _);
-            unsafe {
-                let _ = SetTextColor(hdc, tokens.text);
-                let _ = SetBkColor(hdc, tokens.control_fill);
-            }
-            LRESULT(dialog.brushes.input.0 as isize)
+        WM_SETCURSOR
+            if lparam.0 as u32 & 0xffff == HTCLIENT
+                && unsafe { GetDlgCtrlID(HWND(wparam.0 as *mut _)) } == ID_SHOW_PASSWORD =>
+        {
+            show_hand();
+            LRESULT(1)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            let child = HWND(lparam.0 as *mut _);
-            let hdc = HDC(wparam.0 as *mut _);
-            let tokens = crate::theme::tokens();
-            unsafe {
-                let color = if !IsWindowEnabled(child).as_bool() {
-                    tokens.text_disabled
-                } else if matches!(GetDlgCtrlID(child), ID_PASSWORD_NOTE | ID_EXPIRY_NOTE) {
-                    tokens.text_secondary
-                } else {
-                    tokens.text
-                };
-                let _ = SetBkMode(hdc, TRANSPARENT);
-                let _ = SetTextColor(hdc, color);
+        // The theme, a contrast theme with its colors, the accent color or the text size.
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            dialog.surface.follow_theme(hwnd);
+            if dialog.surface.is_stale(hwnd) {
+                rescale(hwnd, dialog, scroll::Place::Keep);
             }
-            LRESULT(dialog.brushes.content.0 as isize)
-        }
-        // The theme, a contrast theme with its colors, or the text size.
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
-            crate::theme::invalidate_theme_cache();
-            dialog.brushes = Brushes::new();
-            unsafe {
-                crate::theme::apply_window_theme(hwnd, crate::theme::dark_controls(), false);
-                let _ = RedrawWindow(
-                    hwnd,
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-                );
-            }
-            follow_scale(hwnd, dialog, scroll::Place::Keep);
             LRESULT(0)
         }
         WM_DPICHANGED => {
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
             let place = scroll::Place::At(suggested.left, suggested.top);
-            follow_scale(hwnd, dialog, place);
+            rescale(hwnd, dialog, place);
             LRESULT(0)
         }
-        DM_GETDEFID => LRESULT(((DC_HASDEFID << 16) | dialog.default_id as u32) as isize),
-        DM_SETDEFID => {
-            move_default(hwnd, &mut dialog.default_id, wparam.0 as i32);
-            LRESULT(1)
-        }
+        DM_GETDEFID => LRESULT(((DC_HASDEFID << 16) | ID_UPLOAD as u32) as isize),
         WM_OFFER => {
             let offer = dialog.answer.as_ref().and_then(|slot| slot.try_recv().ok());
             if let Some(offer) = offer {
@@ -470,11 +307,124 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            }
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             default()
         }
         _ => default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::assert_nothing_is_cut;
+    use super::*;
+    use crate::i18n::LanguagePreference;
+    use crate::settings::test_env::Sandbox;
+    use crate::theme::ThemePreference;
+    use crate::theme::tests::ForcedTheme;
+
+    /// The dialog as the user sees it, but hidden and without a Worker that answers.
+    struct Open {
+        window: crate::ui::OwnedWindow,
+        dialog: Box<Dialog>,
+        _theme: ForcedTheme,
+        _sandbox: Sandbox,
+    }
+
+    impl Open {
+        fn new(language: LanguagePreference) -> Self {
+            let sandbox = Sandbox::new("upload_options");
+            crate::i18n::set_preference(language);
+            let theme = ForcedTheme::new(ThemePreference::System);
+            let mut dialog = Box::new(Dialog::new("https://worker.example.workers.dev"));
+            let window = create_window(&mut dialog, HWND::default()).expect("the dialog");
+            Self {
+                window,
+                dialog,
+                _theme: theme,
+                _sandbox: sandbox,
+            }
+        }
+
+        fn press(&self, id: i32) {
+            let command = WPARAM(id as usize);
+            unsafe { SendMessageW(self.window.0, WM_COMMAND, command, LPARAM(0)) };
+        }
+
+        fn is_open(&self) -> bool {
+            unsafe { IsWindow(self.window.0) }.as_bool()
+        }
+    }
+
+    #[test]
+    fn the_dialog_has_room_for_every_text_and_keeps_its_size() {
+        for language in [LanguagePreference::English, LanguagePreference::Turkish] {
+            let mut open = Open::new(language);
+            let hwnd = open.window.0;
+            let place = || {
+                let mut place = RECT::default();
+                unsafe { GetWindowRect(hwnd, &mut place) }.expect("it has a place");
+                place
+            };
+            let opened = place();
+            for offer in [
+                Offer::Asking,
+                Offer::Within(30),
+                Offer::WorkerTooOld,
+                Offer::Unanswered,
+            ] {
+                show_offer(hwnd, &mut open.dialog, offer);
+                for refusal in [None, Some(password_refusal())] {
+                    show_password_note(hwnd, &mut open.dialog, refusal);
+                    // The link says the one and the other thing.
+                    open.press(ID_SHOW_PASSWORD);
+                    assert_nothing_is_cut(hwnd, &open.dialog.surface);
+                }
+            }
+            assert_eq!(place(), opened);
+        }
+    }
+
+    #[test]
+    fn a_password_that_cannot_be_used_is_refused_in_the_dialog() {
+        let open = Open::new(LanguagePreference::English);
+        let hwnd = open.window.0;
+        let usual = shown_text(hwnd, ID_PASSWORD_NOTE);
+        set_text(hwnd, ID_PASSWORD, "short");
+        open.press(ID_UPLOAD);
+        assert!(open.is_open());
+        assert!(open.dialog.chosen.is_none());
+        assert_eq!(shown_text(hwnd, ID_PASSWORD_NOTE), password_refusal());
+        assert!(open.dialog.surface.critical.contains(&ID_PASSWORD_NOTE));
+        assert_eq!(unsafe { GetDlgCtrlID(GetFocus()) }, ID_PASSWORD);
+
+        set_text(hwnd, ID_PASSWORD, " correct horse battery ");
+        assert_eq!(shown_text(hwnd, ID_PASSWORD_NOTE), usual);
+        assert!(open.dialog.surface.critical.is_empty());
+        open.press(ID_UPLOAD);
+        assert!(!open.is_open());
+        let chosen = open.dialog.chosen.as_ref().expect("the choices");
+        // With the spaces: viewers have to type exactly this.
+        assert_eq!(chosen.password.as_deref(), Some(" correct horse battery "));
+        assert_eq!(chosen.expires_in, None);
+    }
+
+    #[test]
+    fn the_chosen_expiry_is_returned_and_esc_returns_nothing() {
+        let mut open = Open::new(LanguagePreference::English);
+        let hwnd = open.window.0;
+        let offer = Offer::Within(30);
+        show_offer(hwnd, &mut open.dialog, offer);
+        send(hwnd, ID_EXPIRY, CB_SETCURSEL, 1);
+        open.press(ID_UPLOAD);
+        let chosen = open.dialog.chosen.as_ref().expect("the choices");
+        assert_eq!(chosen.expires_in, offer.choices()[1].1);
+        assert!(chosen.expires_in.is_some());
+        drop(open);
+
+        let open = Open::new(LanguagePreference::English);
+        open.press(ESCAPE);
+        assert!(!open.is_open());
+        assert!(open.dialog.chosen.is_none());
     }
 }

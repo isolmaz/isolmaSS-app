@@ -415,14 +415,6 @@ fn select_if_valid_never_hands_an_invalid_handle_to_the_dc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn ui_text_measurement_grows_with_the_text() {
-    let (narrow, height) = measure_ui_text("W");
-    let (wide, _) = measure_ui_text("WWWWWWWW");
-    assert!(height > 0);
-    assert!(wide > narrow * 4);
-}
-
-#[test]
 fn measurements_are_cached_bounded_and_skip_large_text() {
     on_thread(|| {
         let (width, height) = measure_text("cache me", 20);
@@ -517,13 +509,10 @@ fn multi_line_measurement_falls_back_to_one_font_size_per_line_without_gdi_handl
 fn measurement_falls_back_to_the_font_size_when_gdi_has_no_handles_left() {
     let quota = GdiQuota::exhaust();
     assert_eq!(measure_text("quota probe", 17), (17, 17));
-    let body = crate::theme::FONT_BODY_PX;
-    assert_eq!(measure_ui_text("quota probe"), (body, body));
     drop(quota);
     // The fallback was not cached: with handles back, the real measurement is used.
     let (width, height) = measure_text("quota probe", 17);
     assert!(width > 17 && height >= 17, "{width}x{height}");
-    assert!(measure_ui_text("quota probe").0 > body);
 }
 
 #[test]
@@ -1079,12 +1068,6 @@ fn button(look: Look) -> (Canvas, Vec<Rgb>) {
     })
 }
 
-fn tab(look: Look) -> (Canvas, Vec<Rgb>) {
-    paint((400, 160), |hdc, brush| {
-        fluent_tab(hdc, CONTROL, &mut utf16("Hello"), DPI, look, brush)
-    })
-}
-
 /// Everything a control drew must lie inside its rectangle.
 #[track_caller]
 fn assert_within(canvas: &Canvas, blank: &[Rgb], rect: RECT) {
@@ -1224,60 +1207,6 @@ fn button_focus_ring_covers_the_outermost_pixels_only_with_keyboard_focus() {
         }
         assert_color(focused.pixel(200, 22), t.text, 4, "top edge");
         assert_within(&focused, &blank, CONTROL);
-    }
-}
-
-#[test]
-fn tab_label_is_dim_until_selected_or_hot_and_the_selected_tab_gets_an_accent_pill() {
-    for (preference, theme) in THEMES {
-        let _theme = ForcedTheme::new(preference);
-        let t = tokens_for(theme);
-        let default = Look::default();
-        for (name, look, ink, pill) in [
-            ("idle", default, t.text_secondary, false),
-            (
-                "hot",
-                Look {
-                    hot: true,
-                    ..default
-                },
-                t.text,
-                false,
-            ),
-            (
-                "selected",
-                Look {
-                    selected: true,
-                    ..default
-                },
-                t.text,
-                true,
-            ),
-        ] {
-            let (canvas, blank) = tab(look);
-            let what = format!("{theme:?} {name}");
-            assert_color(canvas.pixel(30, 25), BACKDROP, 0, &what);
-            assert!(
-                canvas.closest(40, 30, 360, 118, rgb(ink)) <= 4,
-                "{what}: label colour"
-            );
-            // The pill: 16 x 3 design px, centred 2..5 px above the bottom edge.
-            let pill_centre = canvas.pixel(200, 129);
-            if pill {
-                assert_color(pill_centre, t.accent_ink, 2, &what);
-                assert_color(canvas.pixel(170, 129), BACKDROP, 0, &what);
-            } else {
-                assert_color(pill_centre, BACKDROP, 0, &what);
-            }
-            assert_within(&canvas, &blank, CONTROL);
-        }
-        let (focused, _) = tab(Look {
-            focus: true,
-            ..default
-        });
-        assert_color(focused.pixel(20, 80), t.text, 4, "focus ring");
-        let (plain, _) = tab(default);
-        assert_color(plain.pixel(20, 80), BACKDROP, 0, "no ring without focus");
     }
 }
 

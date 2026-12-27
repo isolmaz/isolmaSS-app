@@ -1,9 +1,11 @@
-//! Test support: a dialog window that is never shown, with native child controls.
+//! Test support: a dialog window that nobody sees, with native child controls.
 use std::cell::RefCell;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_STYLE, WM_COMMAND,
-    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WINDOW_STYLE, WM_COMMAND, WNDCLASSW, WS_CAPTION,
+    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -63,6 +65,23 @@ impl TestDialog {
     pub fn button(&self, text: &str, style: WINDOW_STYLE) -> HWND {
         let style = WS_CHILD | WS_VISIBLE | style;
         create(self.window, w!("BUTTON"), text, style, (0, 0, 80, 24))
+    }
+
+    /// Shows the dialog to Windows, which paints nothing hidden, but not to the user: it is cloaked
+    /// and not activated. It is on the screen, because Windows paints nothing beside it either.
+    pub fn show_unseen(&self) {
+        let cloak = BOOL::from(true);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        unsafe {
+            DwmSetWindowAttribute(
+                self.window,
+                DWMWA_CLOAK,
+                (&raw const cloak).cast(),
+                size_of::<BOOL>() as u32,
+            )
+            .expect("the window is cloaked");
+            SetWindowPos(self.window, None, 0, 0, 0, 0, flags).expect("it is shown");
+        }
     }
 
     /// The controls and notification codes the window was told about since the last call.

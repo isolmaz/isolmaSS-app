@@ -1,8 +1,6 @@
-//! The closed combo boxes of Settings, drawn like the other controls of the window. The native
-//! control keeps its list, its keys and its accessibility.
-use super::layout::CONTROL;
-use super::{scale, style};
-use crate::capture::Rect;
+//! Combo boxes whose closed state is drawn like the other controls. The native control keeps its
+//! list, its keys and its accessibility.
+use super::{CONTROL, field, focus_inside, glyph, palette, scale};
 use crate::drawing::{Align, Look, ui_text};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -10,23 +8,24 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SetDCBrushColor,
 };
 use windows::Win32::UI::Controls::{BPBF_COMPATIBLEBITMAP, BeginBufferedPaint, EndBufferedPaint};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_GETDROPPEDSTATE, CB_GETITEMHEIGHT, CB_SETCURSEL, CB_SETITEMHEIGHT, GetClientRect,
-    GetCursorPos, GetWindowTextW, SendMessageW, UISF_HIDEFOCUS, WM_ERASEBKGND, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_QUERYUISTATE, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
-    WM_THEMECHANGED, WM_UPDATEUISTATE, WindowFromPoint,
+    GetCursorPos, GetParent, GetWindowTextW, SendMessageW, UISF_HIDEFOCUS, WM_ERASEBKGND,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_QUERYUISTATE, WM_SETFOCUS,
+    WM_SETFONT, WM_SIZE, WM_THEMECHANGED, WM_UPDATEUISTATE, WindowFromPoint,
 };
 
 const SUBCLASS_ID: usize = 1;
+const CHEVRON_DOWN: u16 = 0xe70d;
 /// What Windows adds to the item height of a closed combo box, at every DPI.
 const FRAME: i32 = 6;
 /// Room before the text, and after it for the chevron.
-pub(super) const TEXT_INSETS: (i32, i32) = (12, 36);
+pub const TEXT_INSETS: (i32, i32) = (12, 36);
 
 /// Draws the closed state of `combo` at the scale `dpi`. Called again, it takes the new scale.
-pub(super) fn attach(combo: HWND, dpi: u32) {
+pub fn attach(combo: HWND, dpi: u32) {
     unsafe {
         let _ = SetWindowSubclass(combo, Some(combo_proc), SUBCLASS_ID, dpi as usize);
     }
@@ -68,8 +67,11 @@ unsafe extern "system" fn combo_proc(
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
-        // Every change is stored at once, so the wheel must not make one in passing.
-        WM_MOUSEWHEEL if !is_open(combo) => return LRESULT(0),
+        // The wheel scrolls the window and must not change a value in passing.
+        WM_MOUSEWHEEL if !is_open(combo) => unsafe {
+            let window = GetParent(combo).unwrap_or_default();
+            return SendMessageW(window, msg, wparam, lparam);
+        },
         WM_NCDESTROY => unsafe {
             let _ = RemoveWindowSubclass(combo, Some(combo_proc), SUBCLASS_ID);
         },
@@ -107,7 +109,7 @@ fn paint(combo: HWND, dpi: u32) {
 }
 
 fn draw(combo: HWND, hdc: HDC, dpi: u32) {
-    let palette = style::palette();
+    let palette = palette();
     let mut bounds = RECT::default();
     let mut cursor = POINT::default();
     let mut text = [0u16; 64];
@@ -118,6 +120,7 @@ fn draw(combo: HWND, hdc: HDC, dpi: u32) {
         let look = Look {
             hot: WindowFromPoint(cursor) == combo,
             pressed: is_open(combo),
+            disabled: !IsWindowEnabled(combo).as_bool(),
             focus: GetFocus() == combo && cues & UISF_HIDEFOCUS == 0,
             ..Look::default()
         };
@@ -125,7 +128,12 @@ fn draw(combo: HWND, hdc: HDC, dpi: u32) {
         let _ = FillRect(hdc, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0));
         (GetWindowTextW(combo, &mut text).max(0) as usize, look)
     };
-    style::field(hdc, bounds, dpi, look, &palette);
+    field(hdc, bounds, dpi, look, &palette);
+    let (ink, chevron_ink) = if look.disabled {
+        (palette.tertiary, palette.tertiary)
+    } else {
+        (palette.text, palette.secondary)
+    };
     let (before, after) = TEXT_INSETS;
     let chevron_left = bounds.right - scale(after, dpi);
     let mut label = RECT {
@@ -134,12 +142,14 @@ fn draw(combo: HWND, hdc: HDC, dpi: u32) {
         ..bounds
     };
     let text = &mut text[..length];
-    ui_text(hdc, text, &mut label, dpi, palette.text, Align::Left);
-    let chevron = Rect::new(chevron_left, bounds.top, bounds.right, bounds.bottom);
-    let size = scale(10, dpi);
-    style::chevron(hdc, chevron, style::CHEVRON_DOWN, size, palette.secondary);
+    ui_text(hdc, text, &mut label, dpi, ink, Align::Left);
+    let chevron = RECT {
+        left: chevron_left,
+        ..bounds
+    };
+    glyph(hdc, chevron, CHEVRON_DOWN, scale(10, dpi), chevron_ink);
     if look.focus {
-        style::focus_inside(hdc, bounds, dpi, &palette);
+        focus_inside(hdc, bounds, dpi, &palette);
     }
 }
 
@@ -150,8 +160,7 @@ mod tests {
     use crate::theme::ThemePreference;
     use crate::theme::tests::ForcedTheme;
     use crate::ui::test_dialog::TestDialog;
-    use windows::Win32::Foundation::{BOOL, COLORREF};
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::{
         BitBlt, DeleteObject, GetDC, GetUpdateRect, HGDIOBJ, RDW_INVALIDATE, RDW_UPDATENOW,
         RedrawWindow, ReleaseDC, SRCCOPY, ValidateRect,
@@ -161,8 +170,7 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
         CB_ADDSTRING, CB_GETCURSEL, CBS_DROPDOWNLIST, GetWindowRect, MoveWindow, PRF_CLIENT,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, UIS_CLEAR, UIS_SET,
-        WINDOW_STYLE, WM_KILLFOCUS, WM_MOUSEMOVE,
+        UIS_CLEAR, UIS_SET, WINDOW_STYLE, WM_KILLFOCUS, WM_MOUSEMOVE,
     };
     use windows::core::w;
 
@@ -215,23 +223,6 @@ mod tests {
         canvas
     }
 
-    /// Shows the dialog to Windows, which paints nothing hidden, but not to the user: it is cloaked
-    /// and not activated. It is on the screen, because Windows paints nothing beside it either.
-    fn show_unseen(dialog: &TestDialog) {
-        let cloak = BOOL::from(true);
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        unsafe {
-            DwmSetWindowAttribute(
-                dialog.window,
-                DWMWA_CLOAK,
-                (&raw const cloak).cast(),
-                size_of::<BOOL>() as u32,
-            )
-            .expect("the window is cloaked");
-            SetWindowPos(dialog.window, None, 0, 0, 0, 0, flags).expect("it is shown");
-        }
-    }
-
     #[test]
     fn a_closed_combo_box_keeps_its_height() {
         let dialog = TestDialog::new();
@@ -269,10 +260,10 @@ mod tests {
     fn a_closed_combo_box_is_a_box_with_its_text_on_the_left_and_a_chevron() {
         let dialog = TestDialog::new();
         let combo = filled_combo(&dialog);
-        show_unseen(&dialog);
+        dialog.show_unseen();
         for preference in [ThemePreference::Light, ThemePreference::Dark] {
             let _theme = ForcedTheme::new(preference);
-            let palette = style::palette();
+            let palette = palette();
             for canvas in [printed(combo), painted(combo)] {
                 assert_color(canvas.pixel(0, 0), palette.page, 0, "behind the corner");
                 assert_color(canvas.pixel(0, 48), palette.outline, 4, "the outline");
@@ -289,11 +280,48 @@ mod tests {
     }
 
     #[test]
+    fn the_chevron_has_the_contrast_of_a_control_at_the_smallest_scale() {
+        for preference in [ThemePreference::Light, ThemePreference::Dark] {
+            let _theme = ForcedTheme::new(preference);
+            let palette = palette();
+            let canvas = Canvas::new(32, 32, palette.control);
+            let all = RECT {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32,
+            };
+            glyph(canvas.hdc, all, CHEVRON_DOWN, 10, palette.secondary);
+            let ratios = canvas.pixels().into_iter().map(|[red, green, blue]| {
+                let color = COLORREF(u32::from_le_bytes([red, green, blue, 0]));
+                crate::theme::contrast(color, palette.control)
+            });
+            let ratio = ratios.fold(1.0, f64::max);
+            assert!(ratio >= 3.0, "{preference:?}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn a_combo_box_without_a_choice_is_pale() {
+        let dialog = TestDialog::new();
+        let combo = filled_combo(&dialog);
+        let _ = unsafe { EnableWindow(combo, false) };
+        for preference in [ThemePreference::Light, ThemePreference::Dark] {
+            let _theme = ForcedTheme::new(preference);
+            let palette = palette();
+            let canvas = printed(combo);
+            let has = |ink| canvas.closest(20, 10, 340, 86, rgb(ink)) <= 4;
+            assert!(has(palette.tertiary));
+            assert!(!has(palette.text) && !has(palette.secondary));
+        }
+    }
+
+    #[test]
     fn the_focus_shows_only_with_the_keyboard_cues() {
         let _theme = ForcedTheme::new(ThemePreference::Dark);
         let dialog = TestDialog::new();
         let combo = filled_combo(&dialog);
-        let palette = style::palette();
+        let palette = palette();
         let edge = || printed(combo).pixel(0, 48);
         let show_cues = |action: u32| {
             let change = (UISF_HIDEFOCUS << 16) | action;
@@ -313,7 +341,7 @@ mod tests {
         // Small enough for the window, which cuts off what can be repainted.
         let combo = combo(&dialog, 216, CONTROL);
         attach(combo, 96);
-        show_unseen(&dialog);
+        dialog.show_unseen();
         // The part that has to be painted again after `change`.
         let repainted = |change: &dyn Fn()| {
             let _ = unsafe { ValidateRect(combo, None) };
@@ -371,7 +399,7 @@ mod tests {
         const TIMES: u32 = 300;
         let dialog = TestDialog::new();
         let combo = filled_combo(&dialog);
-        show_unseen(&dialog);
+        dialog.show_unseen();
         let objects = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
         let paint = || {
             painted(combo);

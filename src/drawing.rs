@@ -303,25 +303,6 @@ fn measure(text: &str, font_size: i32, weight: i32) -> (i32, i32) {
     measured
 }
 
-/// Size of `text` in the font [`ui_text`] draws with (body size, regular
-/// weight) at 96 DPI, for laying out controls in design pixels.
-pub fn measure_ui_text(text: &str) -> (i32, i32) {
-    let body = crate::theme::FONT_BODY_PX;
-    let dc = unsafe { CreateCompatibleDC(None) };
-    if dc.is_invalid() {
-        return (body, body);
-    }
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut size = SIZE::default();
-    with_font(dc, -body, 400, || unsafe {
-        let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
-    });
-    unsafe {
-        let _ = DeleteDC(dc);
-    }
-    (size.cx, size.cy)
-}
-
 /// Distance between the tops of two consecutive lines of annotation text.
 pub fn line_height(font_size: i32) -> i32 {
     measure_text("", font_size).1
@@ -1051,54 +1032,6 @@ pub fn fluent_button(
         ..rect
     };
     ui_text(hdc, text, &mut inner, dpi, color, Align::Center);
-    if look.focus {
-        focus_ring_inside(hdc, rect, scaled(crate::theme::RADIUS_CONTROL, dpi), dpi);
-    }
-}
-
-/// Horizontal padding on each side of a tab label, in 96-DPI pixels.
-pub const TAB_PADDING: i32 = 12;
-
-/// Windows 11 SelectorBar item: the label, with a short accent pill under
-/// the selected item.
-pub fn fluent_tab(
-    hdc: HDC,
-    rect: windows::Win32::Foundation::RECT,
-    text: &mut [u16],
-    dpi: u32,
-    look: Look,
-    background: HBRUSH,
-) {
-    let tokens = crate::theme::tokens();
-    unsafe {
-        let _ = FillRect(hdc, &rect, background);
-    }
-    let color = if look.selected || look.hot {
-        tokens.text
-    } else {
-        tokens.text_secondary
-    };
-    let mut label = windows::Win32::Foundation::RECT {
-        bottom: rect.bottom - scaled(4, dpi),
-        ..rect
-    };
-    ui_text(hdc, text, &mut label, dpi, color, Align::Center);
-    if look.selected {
-        let half = scaled(8, dpi);
-        let middle = (rect.left + rect.right) / 2;
-        rounded(
-            hdc,
-            crate::capture::Rect::new(
-                middle - half,
-                rect.bottom - scaled(5, dpi),
-                middle + half,
-                rect.bottom - scaled(2, dpi),
-            ),
-            scaled(3, dpi),
-            tokens.accent_ink,
-            tokens.accent_ink,
-        );
-    }
     if look.focus {
         focus_ring_inside(hdc, rect, scaled(crate::theme::RADIUS_CONTROL, dpi), dpi);
     }
