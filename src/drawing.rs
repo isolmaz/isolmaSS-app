@@ -25,7 +25,8 @@ impl Drop for Cache {
         }
     }
 }
-type TextMetrics = Vec<(String, i32, (i32, i32))>;
+/// Text, its font as (size, weight), and the measured size.
+type TextMetrics = Vec<(String, (i32, i32), (i32, i32))>;
 thread_local! { static METRICS: RefCell<TextMetrics> = const { RefCell::new(Vec::new()) }; }
 thread_local! { static CACHE: RefCell<Cache> = const { RefCell::new(Cache(Vec::new())) }; }
 thread_local! { static LOGGED_FAILURES: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) }; }
@@ -241,11 +242,20 @@ pub fn with_brush<T>(hdc: HDC, color: COLORREF, action: impl FnOnce() -> T) -> T
 /// Size of `text` in the annotation font: the width of its widest line and the height of
 /// all its lines. Lines are separated by `\n`; the empty text is one empty line.
 pub fn measure_text(text: &str, font_size: i32) -> (i32, i32) {
+    measure(text, font_size, 700)
+}
+
+/// Width [`label`] needs to draw `text` at `size` without cutting it.
+pub fn label_width(text: &str, size: i32) -> i32 {
+    measure(text, -size.max(1), LABEL_WEIGHT).0
+}
+
+fn measure(text: &str, font_size: i32, weight: i32) -> (i32, i32) {
     if let Some(size) = METRICS.with(|cache| {
         cache
             .borrow()
             .iter()
-            .find(|(value, size, _)| value == text && *size == font_size)
+            .find(|(value, font, _)| value == text && *font == (font_size, weight))
             .map(|(_, _, result)| *result)
     }) {
         return size;
@@ -258,7 +268,7 @@ pub fn measure_text(text: &str, font_size: i32) -> (i32, i32) {
     // Widest line and tallest line; every line is drawn in the same font.
     let mut size = SIZE::default();
     let measured_ok = with_taken(&LINE, |scratch| {
-        with_font(dc, font_size, 700, || unsafe {
+        with_font(dc, font_size, weight, || unsafe {
             let mut measured = true;
             for line in text.split('\n') {
                 scratch.load(line);
@@ -287,7 +297,7 @@ pub fn measure_text(text: &str, font_size: i32) -> (i32, i32) {
             if cache.len() == 32 {
                 cache.remove(0);
             }
-            cache.push((text.to_owned(), font_size, measured));
+            cache.push((text.to_owned(), (font_size, weight), measured));
         });
     }
     measured
@@ -741,6 +751,9 @@ fn smooth_stroke(
     }
 }
 
+/// Weight of [`label`] text, drawn and measured.
+const LABEL_WEIGHT: i32 = 600;
+
 pub fn label(
     hdc: HDC,
     rect: crate::capture::Rect,
@@ -749,7 +762,7 @@ pub fn label(
     color: COLORREF,
     centered: bool,
 ) {
-    with_font(hdc, -size.max(1), 600, || unsafe {
+    with_font(hdc, -size.max(1), LABEL_WEIGHT, || unsafe {
         let _ = SetTextColor(hdc, color);
         let _ = SetBkMode(hdc, TRANSPARENT);
         let mut wide: Vec<u16> = text.encode_utf16().collect();

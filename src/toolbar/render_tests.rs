@@ -1977,6 +1977,64 @@ fn the_pin_command_has_its_own_glyph_and_a_tooltip() {
     );
 }
 
+/// Whether `label` draws `text` whole in `room` pixels: the room looks the same as with
+/// space to spare.
+fn label_fits(text: &str, size: i32, room: i32) -> bool {
+    let drawn = |width: i32| {
+        let canvas = Canvas::new(room, 40, WHITE);
+        let rect = Rect::new(0, 0, width, 40);
+        crate::drawing::label(canvas.hdc, rect, text, size, RED, false);
+        canvas.pixels()
+    };
+    drawn(room) == drawn(2000)
+}
+
+#[test]
+fn every_tooltip_has_room_for_its_name_and_its_keys() {
+    use crate::i18n::LanguagePreference;
+    // Holds the language lock and restores the preference; the loop sets the language.
+    let _language = English::new();
+    for language in [LanguagePreference::English, LanguagePreference::Turkish] {
+        crate::i18n::set_preference(language);
+        for (dpi, expanded) in [96, 144, 192]
+            .into_iter()
+            .flat_map(|dpi| [(dpi, false), (dpi, true)])
+        {
+            // The Text tool adds the background switch, so every button is there.
+            let mut toolbar = Toolbar::layout(
+                &SELECTION,
+                VIEWPORT,
+                ToolKind::Text,
+                PRESET_COLORS[0],
+                5,
+                expanded,
+                true,
+                true,
+                false,
+                true,
+                true,
+                dpi,
+                Some(true),
+            );
+            let scale = |value: i32| value * dpi as i32 / 96;
+            for button in toolbar.buttons.clone() {
+                toolbar.hovered_item = Some(button.item);
+                let tip = toolbar.tooltip().expect("every button has a tooltip");
+                let inner = tip.bounds.width() - 2 * scale(TOOLTIP_PAD);
+                let name = (tip.text, tip.text_width.min(inner));
+                let keys_room = inner - tip.text_width - scale(TOOLTIP_SPLIT);
+                let keys = tip.keys.map(|keys| (keys, keys_room));
+                for (text, room) in std::iter::once(name).chain(keys) {
+                    assert!(
+                        label_fits(text, scale(TOOLTIP_TEXT), room),
+                        "{text:?} is cut in {room} pixels at {dpi} DPI"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn there_is_no_menu_without_buttons() {
     assert!(build_command_menu(&[]).expect("no error").is_none());

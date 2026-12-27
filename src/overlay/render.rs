@@ -95,7 +95,7 @@ impl OverlayState {
             .zip(self.toolbar.as_ref())
             .map(|(text, toolbar)| {
                 let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
-                let width = crate::drawing::measure_text(text, -scale(13)).0 + scale(12) * 2;
+                let width = crate::drawing::label_width(text, scale(13)) + scale(12) * 2;
                 let selection = self.committed_selection.unwrap_or_default();
                 place_notice(
                     (width, scale(30)),
@@ -1265,6 +1265,22 @@ mod tests {
         export.notice = Some("Copied #FEAB10".to_string());
         export.composite_export();
         assert_ne!(rgb_at(&export, probe.0, probe.1), accent);
+    }
+
+    #[test]
+    fn a_long_notice_keeps_the_air_beside_its_text() {
+        let mut state = scene();
+        state.notice =
+            Some("Text recognition is still running. Try again when it finishes.".to_string());
+        state.composite_scene();
+        let notice = state.notice_rect.expect("the notice is placed");
+        let accent = bgr(crate::theme::tokens().accent);
+        // The text starts 12 pixels from either edge; anti-aliasing reaches a little further.
+        for x in (3..10).flat_map(|inset| [notice.left + inset, notice.right - 1 - inset]) {
+            for y in notice.top + 6..notice.bottom - 6 {
+                assert_eq!(rgb_at(&state, x, y), accent, "({x}, {y}) in {notice:?}");
+            }
+        }
     }
 
     #[test]

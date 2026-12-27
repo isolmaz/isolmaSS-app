@@ -825,8 +825,7 @@ impl Toolbar {
         let text = tooltip_text(item, self.expanded)?;
         let keys = shortcut(item);
         let scale = |value: i32| (value * self.dpi as i32 / 96).max(1);
-        // `label` draws with a negative (character-height) size; measure the same way.
-        let width_of = |text: &str| crate::drawing::measure_text(text, -scale(TOOLTIP_TEXT)).0;
+        let width_of = |text: &str| crate::drawing::label_width(text, scale(TOOLTIP_TEXT));
         let text_width = width_of(text);
         let keys_width = keys.map_or(0, |keys| width_of(keys) + scale(TOOLTIP_SPLIT));
         let width = (text_width + keys_width + scale(TOOLTIP_PAD) * 2)
